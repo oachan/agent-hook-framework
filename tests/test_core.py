@@ -1,0 +1,255 @@
+import asyncio
+import unittest
+from dataclasses import replace
+
+from agent_hook_framework.core import (
+    HookDispatcher,
+    ModelRequestContext,
+    ModelResponseContext,
+    ToolRequestContext,
+    ToolResponseContext,
+)
+
+
+class DispatcherTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_dispatcher_returns_isolated_projection(self):
+        context = ModelRequestContext("model", {}, ({"content": [{"text": "original"}]},))
+        result = await HookDispatcher().before_model(context)
+        self.assertEqual(result, context)
+        result.messages[0]["content"][0]["text"] = "changed"
+        self.assertEqual(context.messages[0]["content"][0]["text"], "original")
+
+    async def test_transforms_run_in_order_and_concurrent_requests_are_isolated(self):
+        class SelectModel:
+            async def before_model(self, context):
+                return replace(context, model=f"{context.model}-selected")
+
+        class Annotate:
+            async def before_model(self, context):
+                context.messages[0]["content"].append(context.model)
+                await asyncio.sleep(0)
+                return context
+
+        dispatcher = HookDispatcher([SelectModel(), Annotate()])
+        history = ({"content": ["original"]},)
+        left, right = await asyncio.gather(
+            dispatcher.before_model(ModelRequestContext("left", {}, history)),
+            dispatcher.before_model(ModelRequestContext("right", {}, history)),
+        )
+        self.assertEqual(left.messages[0]["content"], ["original", "left-selected"])
+        self.assertEqual(right.messages[0]["content"], ["original", "right-selected"])
+        self.assertEqual(history[0]["content"], ["original"])
+
+
+class AfterModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_model_pipeline_dispatches_partial_hooks_in_order(self):
+        observed = []
+
+        class SelectModel:
+            async def before_model(self, context):
+                return replace(context, model="selected")
+
+        class NormalizeResponse:
+            async def after_model(self, context):
+                return replace(context, response={"text": context.response["text"].strip()})
+
+        class RecordResponse:
+            async def after_model(self, context):
+                observed.append((context.response["text"], context.usage["output_tokens"]))
+                context.response["text"] = "event mutation"
+                context.tool_calls[0]["arguments"]["page"] = 999
+
+        class FormatResponse:
+            async def after_model(self, context):
+                return replace(context, response={"text": context.response["text"].upper()})
+
+        dispatcher = HookDispatcher([SelectModel(), NormalizeResponse(), RecordResponse(), FormatResponse()])
+        request = await dispatcher.before_model(
+            ModelRequestContext("default", {}, (), execution_id="run", agent_id="agent", invocation_id="call")
+        )
+        raw_response = ModelResponseContext(
+            response={"text": f" {request.model} "},
+            tool_calls=({"id": "tool-call", "arguments": {"page": 1}},),
+            usage={"output_tokens": 1},
+            provider_metadata={"finish_reason": "tool_calls"},
+            execution_id=request.execution_id,
+            agent_id=request.agent_id,
+            invocation_id=request.invocation_id,
+        )
+        result = await dispatcher.after_model(raw_response)
+
+        self.assertEqual(observed, [("selected", 1)])
+        self.assertEqual(result, replace(raw_response, response={"text": "SELECTED"}))
+        self.assertEqual(raw_response.response, {"text": " selected "})
+        self.assertEqual(raw_response.tool_calls[0]["arguments"], {"page": 1})
+
+    async def test_empty_dispatcher_preserves_refusal_and_error_payloads(self):
+        dispatcher = HookDispatcher()
+        for context in (
+            ModelResponseContext(None, refusal={"reason": "provider_refusal"}),
+            ModelResponseContext(None, error={"kind": "provider_error", "details": {"retryable": False}}),
+        ):
+            with self.subTest(context=context):
+                result = await dispatcher.after_model(context)
+                self.assertEqual(result, context)
+                self.assertIsNot(result, context)
+                self.assertIsNot(result.refusal or result.error, context.refusal or context.error)
+
+    async def test_concurrent_calls_use_separate_response_projections(self):
+        class AnnotateResponse:
+            async def after_model(self, context):
+                context.response["calls"].append(context.invocation_id)
+                await asyncio.sleep(0)
+                return context
+
+        raw_response = {"calls": []}
+        dispatcher = HookDispatcher([AnnotateResponse()])
+        left, right = await asyncio.gather(
+            dispatcher.after_model(ModelResponseContext(raw_response, invocation_id="left")),
+            dispatcher.after_model(ModelResponseContext(raw_response, invocation_id="right")),
+        )
+        self.assertEqual((left.invocation_id, left.response), ("left", {"calls": ["left"]}))
+        self.assertEqual((right.invocation_id, right.response), ("right", {"calls": ["right"]}))
+        self.assertEqual(raw_response, {"calls": []})
+
+    async def test_rejects_wrong_context_type_and_changed_ids(self):
+        class WrongContext:
+            async def after_model(self, context):
+                return ModelRequestContext("model", {}, ())
+
+        class ChangeIdentity:
+            async def after_model(self, context):
+                return replace(context, invocation_id="different")
+
+        context = ModelResponseContext({"text": "original"}, invocation_id="call")
+        with self.assertRaisesRegex(TypeError, "after_model must return ModelResponseContext"):
+            await HookDispatcher([WrongContext()]).after_model(context)
+        with self.assertRaisesRegex(ValueError, "after_model cannot change call identifiers"):
+            await HookDispatcher([ChangeIdentity()]).after_model(context)
+
+
+class ToolHookTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.identity = {
+            "execution_id": "run-1",
+            "agent_id": "agent-1",
+            "invocation_id": "invocation-1",
+            "tool_call_id": "tool-call-1",
+            "tool_name": "read_page",
+        }
+
+    async def test_tool_execution_consumes_transformed_arguments_and_returns_transformed_result(self):
+        events = []
+
+        class ModelOnly:
+            async def before_model(self, context):
+                raise AssertionError("model hook ran during tool execution")
+
+        class AdjustPage:
+            async def before_tool(self, context):
+                return replace(context, arguments={"page": context.arguments["page"] + 1})
+
+        class Observe:
+            async def before_tool(self, context):
+                events.append(("request", context.invocation_id, context.arguments["page"]))
+                context.arguments["page"] = -1
+
+            async def after_tool(self, context):
+                events.append(("response", context.tool_call_id, context.result["text"]))
+                context.result_metadata["source"]["page"] = -1
+
+        class Format:
+            async def before_tool(self, context):
+                return replace(context, arguments={"page": context.arguments["page"] * 2})
+
+            async def after_tool(self, context):
+                return replace(context, result={"text": context.result["text"].upper()})
+
+        class Render:
+            async def after_tool(self, context):
+                return replace(context, result=context.result["text"] + "!")
+
+        dispatcher = HookDispatcher([ModelOnly(), AdjustPage(), Format(), Observe(), Render()])
+        request = ToolRequestContext({"page": 2}, **self.identity)
+        invocation = await dispatcher.before_tool(request)
+
+        # Stand-in for the tool Activity's execution step.
+        raw_response = ToolResponseContext(
+            {"text": f"page {invocation.arguments['page']}"},
+            result_metadata={"source": {"page": invocation.arguments["page"]}},
+            tool_name=invocation.tool_name,
+            tool_call_id=invocation.tool_call_id,
+            invocation_id=invocation.invocation_id,
+            execution_id=invocation.execution_id,
+            agent_id=invocation.agent_id,
+        )
+        result = await dispatcher.after_tool(raw_response)
+
+        self.assertEqual(request.arguments, {"page": 2})
+        self.assertEqual(invocation, replace(request, arguments={"page": 6}))
+        self.assertEqual(events, [("request", "invocation-1", 6), ("response", "tool-call-1", "PAGE 6")])
+        self.assertEqual(raw_response.result_metadata, {"source": {"page": 6}})
+        self.assertEqual(result, replace(raw_response, result="PAGE 6!"))
+
+    async def test_empty_dispatcher_returns_isolated_tool_contexts(self):
+        dispatcher = HookDispatcher()
+        request = ToolRequestContext({"filters": ["old"]}, **self.identity)
+        response = ToolResponseContext(["old"], **self.identity)
+        invocation = await dispatcher.before_tool(request)
+        outcome = await dispatcher.after_tool(response)
+        self.assertEqual(invocation, request)
+        self.assertEqual(outcome, response)
+        invocation.arguments["filters"].append("new")
+        outcome.result.append("new")
+        self.assertEqual(request.arguments, {"filters": ["old"]})
+        self.assertEqual(response.result, ["old"])
+
+    async def test_tool_hooks_protect_call_identifiers_and_context_types(self):
+        class RewriteToolCallId:
+            async def before_tool(self, context):
+                return replace(context, tool_call_id="other-call")
+
+        class RewriteInvocationId:
+            async def after_tool(self, context):
+                return replace(context, invocation_id="other-invocation")
+
+        class WrongType:
+            async def after_tool(self, context):
+                return ModelResponseContext({"text": "wrong"})
+
+        request = ToolRequestContext({}, **self.identity)
+        response = ToolResponseContext(None, **self.identity)
+        with self.assertRaisesRegex(ValueError, "before_tool cannot change call identifiers"):
+            await HookDispatcher([RewriteToolCallId()]).before_tool(request)
+        with self.assertRaisesRegex(ValueError, "after_tool cannot change call identifiers"):
+            await HookDispatcher([RewriteInvocationId()]).after_tool(response)
+        with self.assertRaisesRegex(TypeError, "after_tool must return ToolResponseContext"):
+            await HookDispatcher([WrongType()]).after_tool(response)
+
+    async def test_concurrent_tool_calls_isolate_shared_input_and_output(self):
+        class AddCallId:
+            async def before_tool(self, context):
+                context.arguments["calls"].append(context.tool_call_id)
+                await asyncio.sleep(0)
+                return context
+
+            async def after_tool(self, context):
+                context.result.append(context.invocation_id)
+                await asyncio.sleep(0)
+                return context
+
+        dispatcher = HookDispatcher([AddCallId()])
+        arguments = {"calls": []}
+        raw_result = []
+
+        async def call_tool(suffix):
+            identity = self.identity | {"tool_call_id": f"tool-{suffix}", "invocation_id": f"invocation-{suffix}"}
+            request = await dispatcher.before_tool(ToolRequestContext(arguments, **identity))
+            result = await dispatcher.after_tool(ToolResponseContext(raw_result, **identity))
+            return request.arguments, result.result
+
+        left, right = await asyncio.gather(call_tool("left"), call_tool("right"))
+        self.assertEqual(left, ({"calls": ["tool-left"]}, ["invocation-left"]))
+        self.assertEqual(right, ({"calls": ["tool-right"]}, ["invocation-right"]))
+        self.assertEqual(arguments, {"calls": []})
+        self.assertEqual(raw_result, [])

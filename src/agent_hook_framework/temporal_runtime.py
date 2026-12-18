@@ -1,0 +1,74 @@
+"""Call the Hook dispatcher from inside an existing Temporal Activity."""
+
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from typing import Any
+
+from temporalio import activity
+
+from .core import (
+    HookDispatcher,
+    ModelRequestContext,
+    ModelResponseContext,
+    ToolRequestContext,
+    ToolResponseContext,
+)
+
+
+def _activity_identity() -> dict[str, str]:
+    info = activity.info()
+    if info.workflow_run_id is None:
+        raise RuntimeError("The Activity must be scheduled by a Workflow")
+    # Activity ID is stable across Activity attempts. Run and namespace scope it
+    # to a single Workflow run, even when queues or databases are shared.
+    invocation_id = json.dumps(
+        [info.workflow_namespace, info.workflow_id, info.workflow_run_id, info.activity_id],
+        separators=(",", ":"),
+    )
+    return {"execution_id": info.workflow_run_id, "invocation_id": invocation_id}
+
+
+class ActivityHooks:
+    def __init__(self, dispatcher: HookDispatcher) -> None:
+        self._dispatcher = dispatcher
+
+    async def run_model(
+        self,
+        request: ModelRequestContext,
+        invoke: Callable[[ModelRequestContext], Awaitable[ModelResponseContext]],
+    ) -> ModelResponseContext:
+        identity = _activity_identity()
+        prepared = await self._dispatcher.before_model(replace(request, **identity))
+        response = await invoke(prepared)
+        return await self._dispatcher.after_model(replace(response, agent_id=prepared.agent_id, **identity))
+
+    async def run_tool(
+        self,
+        invoke: Callable[[ToolRequestContext], Awaitable[ToolResponseContext]],
+        *,
+        tool_name: str,
+        tool_call_id: str,
+        arguments: dict[str, Any],
+        agent_id: str | None = None,
+    ) -> ToolResponseContext:
+        identity = _activity_identity()
+        request = ToolRequestContext(
+            arguments,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            invocation_id=identity["invocation_id"],
+            execution_id=identity["execution_id"],
+            agent_id=agent_id,
+        )
+        prepared = await self._dispatcher.before_tool(request)
+        response = await invoke(prepared)
+        return await self._dispatcher.after_tool(
+            replace(
+                response,
+                agent_id=prepared.agent_id,
+                tool_name=prepared.tool_name,
+                tool_call_id=prepared.tool_call_id,
+                **identity,
+            )
+        )
