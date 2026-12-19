@@ -19,7 +19,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import PrivateAttr
 
 from agent_hook_framework.core import HookDispatcher, ModelRequestContext
-from agent_hook_framework.deepagents_adapter import from_middleware
+from agent_hook_framework.middleware import from_middleware
 
 
 IMAGE = {"type": "image", "url": "https://example.test/plot.png"}
@@ -161,6 +161,6 @@ class UnsupportedContentPoCTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(TypeError, "CustomMiddleware"):
             from_middleware(CustomMiddleware(), models=self.models)
-        with patch("agent_hook_framework.deepagents_adapter.version", return_value="0.8.0"):
+        with patch("agent_hook_framework.middleware._compat.version", return_value="0.8.0"):
             with self.assertRaisesRegex(ValueError, "0.8.0"):
                 from_middleware(UnsupportedContentMiddleware(), models=self.models)

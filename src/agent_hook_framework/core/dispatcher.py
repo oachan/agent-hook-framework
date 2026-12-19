@@ -1,72 +1,10 @@
-"""Framework-independent Hook contracts for model and tool calls."""
+"""Run registered Hooks in order on isolated call contexts."""
 
 from collections.abc import Awaitable, Callable, Iterable
 from copy import deepcopy
-from dataclasses import dataclass, field
-from typing import Any, Protocol, TypeVar, runtime_checkable
+from typing import Protocol, TypeVar, runtime_checkable
 
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class CallContext:
-    execution_id: str | None = None
-    agent_id: str | None = None
-    invocation_id: str | None = None
-
-    def _identity(self) -> tuple[str | None, ...]:
-        return self.execution_id, self.agent_id, self.invocation_id
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ModelCallContext(CallContext):
-    """Shared fields for the model request and response."""
-
-
-@dataclass(frozen=True, slots=True)
-class ModelRequestContext(ModelCallContext):
-    """One model request projection, with serialized messages and model capabilities."""
-
-    model: str
-    capability_profile: dict[str, Any]
-    messages: tuple[dict[str, Any], ...]
-    system_message: dict[str, Any] | None = None
-    tools: tuple[dict[str, Any], ...] = ()
-    parameters: dict[str, Any] | None = None
-    provider_extensions: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ModelResponseContext(ModelCallContext):
-    """Serialized output and provider details for one model invocation."""
-
-    response: dict[str, Any] | None
-    tool_calls: tuple[dict[str, Any], ...] = ()
-    usage: dict[str, Any] | None = None
-    provider_metadata: dict[str, Any] | None = None
-    refusal: dict[str, Any] | None = None
-    error: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ToolCallContext(CallContext):
-    """Tool routing information and the identifiers supplied by the caller."""
-
-    tool_name: str
-    tool_call_id: str
-    invocation_id: str = field()
-
-    def _identity(self) -> tuple[str | None, ...]:
-        return self.execution_id, self.agent_id, self.invocation_id, self.tool_call_id
-
-
-@dataclass(frozen=True, slots=True)
-class ToolRequestContext(ToolCallContext):
-    arguments: dict[str, Any]
-
-
-@dataclass(frozen=True, slots=True)
-class ToolResponseContext(ToolCallContext):
-    result: Any
-    result_metadata: dict[str, Any] | None = None
+from .contexts import CallContext, ModelRequestContext, ModelResponseContext, ToolRequestContext, ToolResponseContext
 
 
 @runtime_checkable

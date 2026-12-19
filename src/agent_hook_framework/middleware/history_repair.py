@@ -7,7 +7,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, uuid5
 
-from .deepagents_adapter import _require_supported_deepagents
+from ._compat import require_supported_deepagents
 
 if TYPE_CHECKING:
     from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
@@ -40,7 +40,7 @@ def repair_tool_call_history(
     statuses: Mapping[str, ToolCallStatus],
 ) -> HistoryRepair:
     """Repair confirmed terminal gaps, returning a new snapshot for the caller to commit."""
-    _require_supported_deepagents()
+    require_supported_deepagents()
 
     from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
     from langchain_core.messages import AIMessage, ToolMessage, message_to_dict, messages_from_dict

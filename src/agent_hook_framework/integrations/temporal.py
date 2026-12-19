@@ -1,13 +1,13 @@
 """Call the Hook dispatcher from inside an existing Temporal Activity."""
 
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
 from temporalio import activity
 
-from .core import (
+from ..core import (
     HookDispatcher,
     ModelRequestContext,
     ModelResponseContext,
@@ -37,11 +37,33 @@ class ActivityHooks:
         self,
         request: ModelRequestContext,
         invoke: Callable[[ModelRequestContext], Awaitable[ModelResponseContext]],
+        *,
+        fallbacks: Mapping[str, dict[str, Any]] | None = None,
     ) -> ModelResponseContext:
+        from langchain_core.exceptions import ModelRefusalError
+
         identity = _activity_identity()
-        prepared = await self._dispatcher.before_model(replace(request, **identity))
-        response = await invoke(prepared)
-        return await self._dispatcher.after_model(replace(response, agent_id=prepared.agent_id, **identity))
+        model_profiles = dict(fallbacks or {})
+        model_profiles.pop(request.model, None)
+        candidates = [(request.model, request.capability_profile), *model_profiles.items()]
+        attempted = set()
+        refusal = None
+        for model, profile in candidates:
+            prepared = await self._dispatcher.before_model(
+                replace(request, model=model, capability_profile=profile, **identity)
+            )
+            if prepared.model in attempted:
+                continue
+            attempted.add(prepared.model)
+            try:
+                response = await invoke(prepared)
+                return await self._dispatcher.after_model(
+                    replace(response, agent_id=prepared.agent_id, model=prepared.model, **identity)
+                )
+            except ModelRefusalError as exc:
+                refusal = exc
+        assert refusal is not None
+        raise refusal
 
     async def run_tool(
         self,
@@ -51,6 +73,7 @@ class ActivityHooks:
         tool_call_id: str,
         arguments: dict[str, Any],
         agent_id: str | None = None,
+        model: str | None = None,
     ) -> ToolResponseContext:
         identity = _activity_identity()
         request = ToolRequestContext(
@@ -60,6 +83,7 @@ class ActivityHooks:
             invocation_id=identity["invocation_id"],
             execution_id=identity["execution_id"],
             agent_id=agent_id,
+            model=model,
         )
         prepared = await self._dispatcher.before_tool(request)
         response = await invoke(prepared)
@@ -69,6 +93,7 @@ class ActivityHooks:
                 agent_id=prepared.agent_id,
                 tool_name=prepared.tool_name,
                 tool_call_id=prepared.tool_call_id,
+                model=prepared.model,
                 **identity,
             )
         )

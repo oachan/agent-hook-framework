@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
 
+from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import message_to_dict, messages_from_dict
 from temporalio import activity
@@ -14,8 +15,10 @@ from temporalio.client import Client
 from temporalio.exceptions import ApplicationError
 from temporalio.worker import Worker
 
-from .core import HookDispatcher, ModelRequestContext, ModelResponseContext, ToolRequestContext, ToolResponseContext
-from .example_workflow import (
+from ..core import HookDispatcher, ModelRequestContext, ModelResponseContext, ToolRequestContext, ToolResponseContext
+from ..middleware.tool_exclusion import ToolExcludedError
+from ..integrations.temporal import ActivityHooks
+from .workflow import (
     MODEL_ACTIVITY,
     TOOL_ACTIVITY,
     ExampleWorkflow,
@@ -24,7 +27,6 @@ from .example_workflow import (
     ToolCall,
     ToolOutput,
 )
-from .temporal_runtime import ActivityHooks
 
 
 class SqliteNoteTool:
@@ -85,21 +87,26 @@ class ExampleActivities:
 
     @activity.defn(name=MODEL_ACTIVITY)
     async def model(self, call: ModelCall) -> ModelOutput:
-        response = await self._hooks.run_model(
-            ModelRequestContext(
-                call.model,
-                self._models[call.model].profile or {},
-                tuple(call.messages),
-                agent_id=call.agent_id,
-                system_message=call.system_message,
-                tools=tuple(call.tools or ()),
-                parameters=call.parameters,
-            ),
-            self._invoke_model,
+        context = ModelRequestContext(
+            call.model,
+            self._models[call.model].profile or {},
+            tuple(call.messages),
+            agent_id=call.agent_id,
+            system_message=call.system_message,
+            tools=tuple(call.tools or ()),
+            parameters=call.parameters,
+            session_id=call.session_id,
         )
+        try:
+            response = await self._hooks.run_model(
+                context, self._invoke_model,
+                fallbacks={name: self._models[name].profile or {} for name in call.fallback_models or ()},
+            )
+        except ModelRefusalError as exc:
+            raise ApplicationError(str(exc), type="ModelRefusal", non_retryable=True) from exc
         return ModelOutput(
             response.response, list(response.tool_calls), response.usage,
-            response.provider_metadata, response.refusal, response.error,
+            response.provider_metadata, response.refusal, response.error, response.model,
         )
 
     async def _invoke_model(self, request: ModelRequestContext) -> ModelResponseContext:
@@ -121,10 +128,13 @@ class ExampleActivities:
 
     @activity.defn(name=TOOL_ACTIVITY)
     async def tool(self, call: ToolCall) -> ToolOutput:
-        response = await self._hooks.run_tool(
-            self._tool, tool_name=call.tool_name, tool_call_id=call.tool_call_id,
-            arguments=call.arguments, agent_id=call.agent_id,
-        )
+        try:
+            response = await self._hooks.run_tool(
+                self._tool, tool_name=call.tool_name, tool_call_id=call.tool_call_id,
+                arguments=call.arguments, agent_id=call.agent_id, model=call.model,
+            )
+        except ToolExcludedError as exc:
+            return ToolOutput(message_to_dict(exc.to_tool_message()), {"status": "error"})
         return ToolOutput(response.result, response.result_metadata)
 
 

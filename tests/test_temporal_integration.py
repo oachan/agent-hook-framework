@@ -27,10 +27,10 @@ from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 
 from agent_hook_framework.core import HookDispatcher, ToolRequestContext
-from agent_hook_framework.deepagents_adapter import from_middleware
-from agent_hook_framework.example_hooks import NoteGuardrail, ObserveCompletion, RetrievalHook
-from agent_hook_framework.example_worker import SqliteNoteTool, create_worker
-from agent_hook_framework.example_workflow import ExampleInput, ExampleWorkflow, ModelCall, ToolCall
+from agent_hook_framework.middleware import from_middleware
+from agent_hook_framework.examples.hooks import NoteGuardrail, ObserveCompletion, RetrievalHook
+from agent_hook_framework.examples.worker import SqliteNoteTool, create_worker
+from agent_hook_framework.examples.workflow import ExampleInput, ExampleWorkflow, ModelCall, ToolCall
 
 
 class RecordingModel(BaseChatModel):
@@ -142,7 +142,7 @@ class WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "text", messages_to_dict([HumanMessage(content="Find an example")]), "agent",
             system_message=message_to_dict(SystemMessage(content="Existing instructions")),
         )
-        with self.assertLogs("agent_hook_framework.example_hooks", "WARNING") as logs:
+        with self.assertLogs("agent_hook_framework.examples.hooks", "WARNING") as logs:
             result, _ = await self.execute(ExampleInput([call], self.note), hooks)
         blocks = self.models["text"]._requests[0][0][0]["data"]["content"]
         self.assertEqual([block["text"] for block in blocks], ["Existing instructions", "Retrieved references:\nReference material"])

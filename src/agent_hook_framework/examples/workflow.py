@@ -1,6 +1,6 @@
-"""Local reference Workflow and its serialized Activity contracts."""
+"""Example Workflow and its serialized Activity contracts."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any
 
@@ -19,6 +19,8 @@ class ModelCall:
     system_message: dict[str, Any] | None = None
     tools: list[dict[str, Any]] | None = None
     parameters: dict[str, Any] | None = None
+    session_id: str | None = None
+    fallback_models: list[str] | None = None
 
 
 @dataclass
@@ -29,6 +31,7 @@ class ModelOutput:
     provider_metadata: dict[str, Any] | None
     refusal: dict[str, Any] | None
     error: dict[str, Any] | None
+    model: str | None = None
 
 
 @dataclass
@@ -37,6 +40,7 @@ class ToolCall:
     tool_call_id: str
     arguments: dict[str, Any]
     agent_id: str
+    model: str | None = None
 
 
 @dataclass
@@ -70,5 +74,8 @@ class ExampleWorkflow:
             results.append(await workflow.execute_activity(MODEL_ACTIVITY, call, result_type=ModelOutput, **options))
         tool = None
         if request.tool is not None:
-            tool = await workflow.execute_activity(TOOL_ACTIVITY, request.tool, result_type=ToolOutput, **options)
+            call = request.tool
+            if call.model is None and results:
+                call = replace(call, model=results[-1].model)
+            tool = await workflow.execute_activity(TOOL_ACTIVITY, call, result_type=ToolOutput, **options)
         return ExampleOutput(results, tool)

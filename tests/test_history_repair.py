@@ -6,7 +6,7 @@ from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, message_to_dict, messages_to_dict
 from langgraph.runtime import Runtime
 
-from agent_hook_framework.history_repair import ToolCallStatus, repair_tool_call_history
+from agent_hook_framework.middleware import ToolCallStatus, repair_tool_call_history
 
 
 def tool_call(call_id):
@@ -91,6 +91,6 @@ class ToolHistoryRepairTests(unittest.TestCase):
                 repair_tool_call_history(self.middleware, messages_to_dict(messages), statuses={})
 
     def test_version_gate_is_shared_with_request_adapters(self):
-        with patch("agent_hook_framework.deepagents_adapter.version", return_value="0.8.0"):
+        with patch("agent_hook_framework.middleware._compat.version", return_value="0.8.0"):
             with self.assertRaisesRegex(ValueError, "Unsupported Deep Agents version"):
                 repair_tool_call_history(self.middleware, [], statuses={})

@@ -8,7 +8,7 @@ from typing import Any
 from langchain_core.messages import SystemMessage, message_to_dict, messages_from_dict
 from temporalio.exceptions import ApplicationError, is_cancelled_exception
 
-from .core import ModelRequestContext, ModelResponseContext, ToolRequestContext, ToolResponseContext
+from ..core import ModelRequestContext, ModelResponseContext, ToolRequestContext, ToolResponseContext
 
 logger = logging.getLogger(__name__)
 

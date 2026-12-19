@@ -1,0 +1,73 @@
+"""Typed contexts for model and tool calls."""
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CallContext:
+    execution_id: str | None = None
+    agent_id: str | None = None
+    invocation_id: str | None = None
+
+    def _identity(self) -> tuple[str | None, ...]:
+        return self.execution_id, self.agent_id, self.invocation_id
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ModelCallContext(CallContext):
+    """Shared fields for the model request and response."""
+
+
+@dataclass(frozen=True, slots=True)
+class ModelRequestContext(ModelCallContext):
+    """One model request projection, with serialized messages and model capabilities."""
+
+    model: str
+    capability_profile: dict[str, Any]
+    messages: tuple[dict[str, Any], ...]
+    system_message: dict[str, Any] | None = None
+    tools: tuple[dict[str, Any], ...] = ()
+    parameters: dict[str, Any] | None = None
+    provider_extensions: dict[str, Any] | None = None
+    session_id: str | None = field(default=None, kw_only=True)
+
+    def _identity(self) -> tuple[str | None, ...]:
+        return self.execution_id, self.agent_id, self.invocation_id, self.session_id
+
+
+@dataclass(frozen=True, slots=True)
+class ModelResponseContext(ModelCallContext):
+    """Serialized output and provider details for one model invocation."""
+
+    response: dict[str, Any] | None
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    usage: dict[str, Any] | None = None
+    provider_metadata: dict[str, Any] | None = None
+    refusal: dict[str, Any] | None = None
+    error: dict[str, Any] | None = None
+    model: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ToolCallContext(CallContext):
+    """Tool routing information and the identifiers supplied by the caller."""
+
+    tool_name: str
+    tool_call_id: str
+    invocation_id: str = field()
+    model: str | None = None
+
+    def _identity(self) -> tuple[str | None, ...]:
+        return self.execution_id, self.agent_id, self.invocation_id, self.tool_call_id, self.model
+
+
+@dataclass(frozen=True, slots=True)
+class ToolRequestContext(ToolCallContext):
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResponseContext(ToolCallContext):
+    result: Any
+    result_metadata: dict[str, Any] | None = None

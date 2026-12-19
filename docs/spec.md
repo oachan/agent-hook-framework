@@ -34,6 +34,8 @@
 - 邏輯呼叫 ID 的來源與穩定範圍，以及目標工具如何原子去重或取回前次成功結果。這兩點會影響 `INT-2` 是否能在正式環境驗收。
 - 公司使用的 Deep Agents／LangChain 版本、模型選擇順序與 capability profile 來源。版本未確認時，本機對照只支持該次實驗環境的結論。
 
-`PatchToolCallsMiddleware` 已在模擬環境定義 resume 行為。恢復 adapter 接受完整歷史和同一快照的工具狀態，僅修補已取消或中斷的工具呼叫，以及無執行狀態且有 ID 的格式錯誤呼叫。回傳快照、待處理呼叫與模型可執行狀態。正式持久化依平台的版本化寫入機制整合。 [恢復契約](README.md#恢復時修補工具歷史)
+`PatchToolCallsMiddleware` 已在模擬環境定義 resume 行為。恢復 adapter 接受完整歷史和同一快照的工具狀態，僅修補已取消或中斷的工具呼叫，以及無執行狀態且有 ID 的格式錯誤呼叫。回傳快照、待處理呼叫與模型可執行狀態。正式持久化依平台的版本化寫入機制整合。 [恢復契約](../README.md#恢復時修補工具歷史)
 
-`MemoryMiddleware` 的 backend／session 隔離，以及其他 runtime 能力，另行評估。
+`MemoryMiddleware` 在 session 啟動時從指定 backend 載入快照，`before_model` 使用唯讀的 `session_id` 進行綁定檢查後，將記憶投影到當次 system prompt。以本機命名空間與模擬 Activity 驗證隔離及重複注入。正式環境的授權、持久化與更新時機由 session 層和 backend 管理。 [載入與注入契約](../README.md#載入並注入-session-memory)
+
+本機 Deep Agents runtime 在模型與工具呼叫邊界使用同一份 Hook Core。檔案、技能、子代理、摘要、審批與待辦延續原生 backend、狀態更新與 checkpoint 語義。審批工具的參數調整必須發生在 review 前，工具執行沿用已審查的內容。 [Runtime 用法](../README.md#本機-deep-agents-runtime) · [驗收清單](plan.md#6-常用-deep-agents-middleware-驗收清單)
