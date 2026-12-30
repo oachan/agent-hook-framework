@@ -138,6 +138,40 @@ class Redaction(unittest.TestCase):
         self.assertEqual(data, original)
         self.assertEqual(redact(redact(data)), redact(data))
 
+    def test_a_split_never_protects_less_than_the_whole_text(self):
+        patterns = {"order": r"(?<=ID: )\d+", "price": r"\d+(?= TWD)", "password": 'password: "[^"]+"', "token": r"token=\{[^}]*\}"}
+        for text in (
+            r"note\n0912345678 end", r"x \u8a71A123456789 end", 'Result: {"note": "\\n4111111111111111"} end', "ID: 12345 end",
+            "pay 12345 TWD", 'the password: "hunter2" end', 'a token={"k": 1} end', "bob@example.com amy@example.com",
+        ):
+            whole = redact(text, patterns=patterns)
+            self.assertIn("[REDACTED_", whole)
+            for first in range(len(text) + 1):
+                for second in range(first, len(text) + 1):
+                    texts = [text[:first], text[first:second], text[second:]]
+                    blocks = [{"type": "text", "text": part} for part in texts]
+                    for changed in (redact_content(blocks, patterns=patterns), redact(blocks, patterns=patterns)):
+                        joined = "".join(block["text"] for block in changed)
+                        # A piece that looks complete by itself may be replaced as well, so compare what is left.
+                        for secret in ("0912345678", "A123456789", "41111111", "12345", "hunter2", '"k"', "example"):
+                            self.assertNotIn(secret, joined, texts)
+
+    def test_only_blocks_that_share_a_match_are_merged(self):
+        def cited(text, source):
+            return {"type": "text", "text": text, "citations": [source]}
+
+        self.assertEqual(
+            redact_content([cited("one ", 1), cited("bob@exam", 2), cited("ple.com", 3), cited(" two", 4)]),
+            [cited("one ", 1), {"type": "text", "text": "[REDACTED_EMAIL]", "citations": [2, 3]}, cited(" two", 4)],
+        )
+
+    def test_other_values_in_json_stay_as_they_were(self):
+        rest = '"n": 1e400, "p": 12345678901234567890.123, "z": 1.10, "half": "\\ud83d", "none": null, "yes": true'
+        self.assertEqual(
+            redact(' {"to": "bob@example.com", ' + rest + "}\n"), ' {"to": "[REDACTED_EMAIL]", ' + rest + "}\n",
+        )
+        redact('{"to": "bob@example.com", "half": "\\ud83d"}').encode()
+
     def test_content_blocks_keep_what_the_provider_checks(self):
         signed = {"type": "thinking", "thinking": "bob@example.com", "signature": "s"}
         self.assertEqual(redact_content([
@@ -481,6 +515,49 @@ class PlatformPermissions(unittest.TestCase):
                         self.assertEqual(needs.ALL - offered, lost)
                         checked += 1
         self.assertGreater(checked, 300)
+
+    def test_contradicting_evidence_is_not_ignored(self):
+        whole = observe_platform(SimulatedPlatform(needs.ALL))
+        received = whole.model_received
+        original = probe.tool_result(probe.word(probe.ARGUMENT))
+
+        def results(change):
+            return [change(item) if item["role"] == "tool" else item for item in received]
+
+        def more(messages, count):
+            """The same conversation with more calls."""
+            extra = [{**call, "tool_calls": [{**call["tool_calls"][0], "id": f"x{index}"}]} if call["role"] == "assistant"
+                     else {**call, "tool_call_id": f"x{index}"} for index in range(count) for call in messages[1:3]]
+            return [*messages, *extra]
+
+        messages, result, call = needs.MODIFY_MESSAGES, needs.MODIFY_RESULT, needs.MODIFY_CALL
+        cases = {
+            "second task": ({"model_received": [*received, {"role": "user", "content": probe.TASK}]}, {messages}),
+            "task in another role": ({"model_received": [*received, {"role": "developer", "content": probe.TASK}]}, {messages}),
+            "original reply without a call": (
+                {"model_received": [*received, {"role": "assistant", "content": probe.word(probe.REPLY)}]}, {messages}),
+            "original arguments in the provider's own field": ({"model_received": [
+                {**item, "additional_kwargs": {"arguments": '{"text": "probe-argument-original"}'}}
+                if item["role"] == "assistant" else item for item in received]}, {messages}),
+            "original prompt as a message": (
+                {"model_received": [{"role": "system", "content": probe.SYSTEM_PROMPT}, *received]}, {needs.MODIFY_PROMPT}),
+            "original result next to the changed one": ({"model_received": results(lambda item: {**item, "content": [
+                {"type": "text", "text": item["content"]}, {"type": "json", "json": original}]})}, {messages, result}),
+            "tool ran with the original argument": ({"model_received": results(lambda item: {
+                **item, "content": item["content"].replace("argument-changed", "argument-original")})}, {call}),
+            "fewer runs than results": ({"model_received": more(received, 2), "last_messages": more(whole.last_messages, 2)}, {call}),
+            "hook saw only recent calls": (
+                {"model_received": more(received, 2), "tool_received": whole.tool_received * 2}, {needs.READ_HISTORY}),
+            "blank IDs": ({
+                "refused_calls": [{**item, "id": " "} for item in whole.refused_calls],
+                "refusal_received": [{**item, "tool_call_id": " "} if item["role"] == "tool" else {
+                    **item, "tool_calls": [{**one, "id": " "} for one in item["tool_calls"]],
+                } if item["role"] == "assistant" else item for item in whole.refusal_received],
+            }, {needs.REFUSE_CALL}),
+        }
+        for name, (change, lost) in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(needs.ALL - probe.judge(replace(whole, **change)).offered, lost)
 
     def test_evidence_may_be_text_blocks(self):
         whole = observe_platform(SimulatedPlatform(needs.ALL))

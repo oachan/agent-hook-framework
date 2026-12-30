@@ -3,7 +3,7 @@
 import json
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 
@@ -66,24 +66,28 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
 
     A whole number is checked by its digits, also as a float such as ``4111111111111111.0``, and becomes the label.
     Dictionary keys are covered, and stay distinct. Text that is JSON is treated as the data it holds, and written
-    again only when something was replaced. Repeated keys in it are all checked, and then numbered.
+    again only when something was replaced. Repeated keys in it are all checked, and then numbered. Text blocks in a
+    list are checked as the one text that a model reads.
     """
     if isinstance(value, str):
         if value.lstrip()[:1] in ("{", "[", '"'):
             try:
-                data = json.loads(value, object_pairs_hook=_keep_repeated)
+                data = json.loads(value, object_pairs_hook=_keep_repeated, parse_float=_Float)
                 changed = redact(data, kinds, patterns)
-                return value if changed == data else json.dumps(changed, ensure_ascii=False)
+                start, end = len(value) - len(value.lstrip()), len(value.rstrip())
+                return value if changed == data else value[:start] + _write_json(changed) + value[end:]
             except (ValueError, RecursionError):
                 pass  # Not JSON, or nested too deeply: check it as text.
         return _cover(value, _spans(value, kinds, patterns))
-    if type(value) is int or type(value) is float and math.isfinite(value) and value.is_integer():
+    if type(value) is int or isinstance(value, float) and math.isfinite(value) and value.is_integer():
         if abs(value) >= 10**100:
             return value  # Longer than any supported format, and Python limits how long a number it writes out.
         text = str(int(value))
         changed = redact(text, kinds, patterns)
         return value if changed == text else changed
     if isinstance(value, (list, tuple)):
+        if any(isinstance(item, dict) and _text(item) is not None for item in value):
+            return _redact_blocks(value, redact, kinds, patterns)
         return [redact(item, kinds, patterns) for item in value]
     if isinstance(value, dict):
         result: dict[Any, Any] = {}
@@ -107,17 +111,7 @@ def redact_content(content: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns:
     """
     if not isinstance(content, list):
         return redact(content, kinds, patterns)
-    result: list[Any] = []
-    run: list[Any] = []  # Consecutive text blocks. A model reads them as one text.
-    for block in content:
-        text = _text(block)
-        if text is None or _is_json(text):
-            result += _redact_run(run, kinds, patterns)
-            run = []
-            result.append(_block(block, kinds, patterns) if isinstance(block, dict) else redact(block, kinds, patterns))
-        else:
-            run.append(block)
-    return result + _redact_run(run, kinds, patterns)
+    return _redact_blocks(content, _block, kinds, patterns)
 
 
 def redact_message(
@@ -143,7 +137,9 @@ def redact_message(
     return changed
 
 
-def _block(block: dict[str, Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> dict[str, Any]:
+def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
+    if not isinstance(block, dict):
+        return redact(block, kinds, patterns)
     if block.get("type") in _SIGNED:
         return block
     media, call = block.get("type") in _MEDIA, block.get("type") in _CALLS
@@ -193,29 +189,94 @@ def _is_json(text: str) -> bool:
     return True
 
 
-def _redact_run(run: list[Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> list[Any]:
-    """Redact consecutive text blocks. They stay separate unless a match, or JSON, is split between them."""
+def _redact_blocks(
+    blocks: Sequence[Any], redact_one: Callable[..., Any], kinds: Sequence[str], patterns: Mapping[str, str] | None,
+) -> list[Any]:
+    """Redact each block with ``redact_one``, but the text of consecutive text blocks as one text."""
+    result: list[Any] = []
+    run: list[Any] = []
+    for block in blocks:
+        if _text(block) is None:
+            result += _redact_run(run, redact_one, kinds, patterns)
+            run = []
+            result.append(redact_one(block, kinds, patterns))
+        else:
+            run.append(block)
+    return result + _redact_run(run, redact_one, kinds, patterns)
+
+
+def _redact_run(
+    run: list[Any], redact_one: Callable[..., Any], kinds: Sequence[str], patterns: Mapping[str, str] | None,
+) -> list[Any]:
+    """Redact consecutive text blocks. Only those that share a match, or together form JSON, are merged."""
+    blocks = [redact_one(block, kinds, patterns) for block in run]
+    if len(run) < 2:
+        return blocks
     texts = [_text(block) or "" for block in run]
     whole = "".join(texts)
-    blocks = [_block(block, kinds, patterns) if isinstance(block, dict) else redact(block, kinds, patterns) for block in run]
-    if len(run) > 1 and _is_json(whole):
+    if _is_json(whole):
         changed = redact(whole, kinds, patterns)
         return blocks if changed == whole else [_merge(blocks, changed)]
-    # Matches in the whole text count, and so do those that are visible only in one block.
-    spans, edges = _spans(whole, kinds, patterns), [0]
-    for text in texts:
-        spans += [(start + edges[-1], end + edges[-1], name) for start, end, name in _spans(text, kinds, patterns)]
+    # Matches that are visible in one block alone count too. JSON in one block is redacted as data first.
+    alone, edges = [], [0]
+    for index, text in enumerate(texts):
+        is_json = _is_json(text)
+        if is_json:
+            text = texts[index] = redact(text, kinds, patterns)
+        found = {(start + edges[-1], end + edges[-1], name) for start, end, name in _spans(text, kinds, patterns)}
+        alone.append((is_json, found))
         edges.append(edges[-1] + len(text))
-    if any(start < edge < end for start, end, _ in spans for edge in edges):
-        return [_merge(blocks, _cover(whole, spans))]
-    return blocks
+    whole = "".join(texts)
+    spans = set(_spans(whole, kinds, patterns))
+    for is_json, found in alone:
+        spans = spans - found if is_json else spans | found
+    joined = _join(spans)
+    result, first = [], 0
+    for last, edge in enumerate(edges[1:]):
+        if last + 1 < len(run) and any(start < edge < end for start, end, _ in joined):
+            continue
+        begin = edges[first]
+        inside = [(start - begin, end - begin, name) for start, end, name in joined if begin <= start and end <= edge]
+        text = _cover(whole[begin:edge], inside)
+        if last > first:
+            result.append(_merge(blocks[first:last + 1], text))
+        else:
+            result.append({**blocks[last], "text": text} if isinstance(blocks[last], dict) else text)
+        first = last + 1
+    return result
 
 
 def _merge(blocks: list[Any], text: str) -> dict[str, Any]:
-    merged = {"type": "text"}
+    merged: dict[str, Any] = {"type": "text"}
     for block in blocks:
-        merged.update(block if isinstance(block, dict) else {})
+        for key, item in block.items() if isinstance(block, dict) else ():
+            both_lists = isinstance(item, list) and isinstance(merged.get(key), list)  # Such as citations.
+            merged[key] = merged[key] + item if both_lists else item
     return {**merged, "text": text}
+
+
+class _Float(float):
+    """A number in JSON that is written again exactly as it was."""
+
+    def __new__(cls, text: str) -> "_Float":
+        number = super().__new__(cls, text)
+        number.text = text
+        return number
+
+
+def _write_json(value: Any) -> str:
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_write_json(key)}: {_write_json(item)}" for key, item in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_write_json, value)) + "]"
+    if isinstance(value, _Float):
+        return value.text
+    text = json.dumps(value, ensure_ascii=False)
+    try:
+        text.encode()
+    except UnicodeEncodeError:  # Half of an emoji can only be written as an escape.
+        return json.dumps(value)
+    return text
 
 
 def _keep_repeated(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -251,16 +312,20 @@ def _spans(text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None) 
     return spans
 
 
-def _cover(text: str, spans: list[tuple[int, int, str]]) -> str:
-    """Replace the matches. Those that overlap become one label, named after the first and longest."""
+def _join(spans: Iterable[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """Sort the matches. Those that overlap become one, named after the first and longest."""
     joined: list[tuple[int, int, str]] = []
-    for start, end, name in sorted(spans, key=lambda span: (span[0], -span[1])):
+    for start, end, name in sorted(spans, key=lambda span: (span[0], -span[1], span[2])):
         if joined and start < joined[-1][1]:
             joined[-1] = (joined[-1][0], max(joined[-1][1], end), joined[-1][2])
         else:
             joined.append((start, end, name))
+    return joined
+
+
+def _cover(text: str, spans: Iterable[tuple[int, int, str]]) -> str:
     parts, position = [], 0
-    for start, end, name in joined:
+    for start, end, name in _join(spans):
         parts += [text[position:start], _label(name)]
         position = end
     return "".join([*parts, text[position:]])

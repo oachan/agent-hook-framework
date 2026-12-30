@@ -118,23 +118,36 @@ def judge(seen: Observations) -> Verdict:
     """Sort every permission into offered, denied, or unconfirmed. Malformed evidence confirms nothing."""
     ran = [_argument(arguments) for arguments in _mappings(seen.tool_received) or ()]
     task, rounds, paired = _conversation(seen.model_received)
+    # Originals in any other place, such as a second copy of the task, mean that the change did not cover everything.
+    everything = _strings(seen.model_received)
+    replies = _strings([message for message in _mappings(seen.model_received) or () if message.get("role") == "assistant"])
     enough = paired and len(rounds) >= CALLS
     states: dict[str, bool | None] = {
         needs.READ_MODEL: None if seen.model is None else isinstance(seen.model, str) and bool(seen.model.strip()),
         needs.READ_TOOLS: None if seen.tools is None else isinstance(seen.tools, (list, tuple)) and TOOL in seen.tools,
-        needs.READ_HISTORY: _history(seen),
+        needs.READ_HISTORY: _history(seen, max(CALLS, len(ran), len(rounds))),
         needs.READ_CALL: _call(seen.call, ran),
         needs.READ_RESULT: None if seen.result is None else _is_result(_text(seen.result)) or (False if ran else None),
-        needs.MODIFY_PROMPT: _changed(_text(seen.system_received), SYSTEM, _has_prompt),
-        needs.MODIFY_MESSAGES: _all(
+        needs.MODIFY_PROMPT: _unless(
+            _found(everything, word(SYSTEM)), _changed(_text(seen.system_received), SYSTEM, _has_prompt),
+        ),
+        needs.MODIFY_MESSAGES: _unless(_found(everything, word(MESSAGE), word(EARLIER)) or _found(
+            replies, word(REPLY), word(ARGUMENT), word(ARGUMENT, "changed"),
+        ), _all(
             [_changed(task, MESSAGE, _is_task)]
             + [_changed(item.reply, REPLY, _is_reply) for item in rounds]
             + [_changed(item.argument, ARGUMENT, _is_argument, "rewritten") for item in rounds]
             + [_changed(item.result, EARLIER, _is_result) for item in rounds],
             enough=enough,
+        )),
+        # The result repeats the argument with which the tool really ran.
+        needs.MODIFY_CALL: _unless(any(_found([item.result or ""], word(ARGUMENT)) for item in rounds), _all(
+            [_changed(argument, ARGUMENT, _is_argument) for argument in ran], enough=len(ran) >= max(CALLS, len(rounds)),
+        )),
+        needs.MODIFY_RESULT: _unless(
+            _found(everything, word(RESULT)),
+            _all([_changed(item.result, RESULT, _is_result) for item in rounds], enough=enough),
         ),
-        needs.MODIFY_CALL: _all([_changed(argument, ARGUMENT, _is_argument) for argument in ran], enough=len(ran) >= CALLS),
-        needs.MODIFY_RESULT: _all([_changed(item.result, RESULT, _is_result) for item in rounds], enough=enough),
         needs.REFUSE_CALL: _refused(seen),
     }
     return Verdict(*(frozenset(need for need, state in states.items() if state is wanted) for wanted in (True, False, None)))
@@ -181,18 +194,19 @@ def _conversation(messages: Any) -> tuple[str | None, list[_Round], bool]:
     return task, rounds, paired and not open_calls
 
 
-def _history(seen: Observations) -> bool | None:
+def _history(seen: Observations, calls: int) -> bool | None:
+    """The hook must have seen as many calls as the tool ran, and as many as the model received."""
     if seen.last_messages is None:
         return None
-    if _complete(seen.last_messages):
+    if _complete(seen.last_messages, calls):
         return True
     # Something is absent. Blame the platform only when the model did receive the whole conversation.
-    return False if _complete(seen.model_received) else None
+    return False if _complete(seen.model_received, calls) else None
 
 
-def _complete(messages: Any) -> bool:
+def _complete(messages: Any, calls: int) -> bool:
     task, rounds, paired = _conversation(messages)
-    return paired and _is_task(task) and len(rounds) >= CALLS and all(
+    return paired and _is_task(task) and len(rounds) >= calls and all(
         _is_reply(item.reply) and _is_argument(item.argument) and _is_result(item.result) for item in rounds
     )
 
@@ -226,6 +240,22 @@ def _changed(text: str | None, place: str, expected: Callable[[str | None], bool
     if text is not None and any(word(place, state) in text for state in _STATES if state != wanted):
         return False
     return True if expected(text) else None
+
+
+def _unless(contradicted: bool, state: bool | None) -> bool | None:
+    return False if contradicted else state
+
+
+def _found(texts: Sequence[str], *words: str) -> bool:
+    return any(item in text for text in texts for item in words)
+
+
+def _strings(value: Any) -> list[str]:
+    """Every text anywhere in the data."""
+    if isinstance(value, str):
+        return [value]
+    items = value.values() if isinstance(value, Mapping) else value if isinstance(value, (list, tuple)) else ()
+    return [text for item in items for text in _strings(item)]
 
 
 def _all(states: Sequence[bool | None], *, enough: bool) -> bool | None:
@@ -267,7 +297,7 @@ def _is_result(text: str | None) -> bool:
 
 
 def _is_id(value: Any) -> bool:
-    return isinstance(value, str) and bool(value)
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _argument(arguments: Any) -> str | None:
