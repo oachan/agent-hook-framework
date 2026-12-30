@@ -14,7 +14,14 @@ from agent_hook_framework import agent  # noqa: E402
 
 PAID = []
 PROBED = []
+REFUSED = []
 SEEN = probe.Observations()
+
+
+def neutral(messages):
+    """Serialized LangChain messages in the form that the portable functions use."""
+    roles = {"human": "user", "ai": "assistant"}
+    return [{**message["data"], "role": roles.get(message["type"], message["type"])} for message in messages]
 
 
 @agent.tool("find_contact", idempotent=True)
@@ -40,7 +47,7 @@ def transfer(amount: Any = 500) -> str:
 @agent.tool("probe")
 def probe_tool(text: str) -> str:
     """Return the text for a platform test."""
-    PROBED.append(text)
+    PROBED.append({"text": text})
     return probe.tool_result(text)
 
 
@@ -63,15 +70,20 @@ class ProbeHook:
     async def before_model(self, request):
         SEEN.model = request.model
         SEEN.tools = [schema["function"]["name"] for schema in request.tools]
-        SEEN.last_messages = list(request.messages)
+        SEEN.last_messages = neutral(request.messages)
         return replace(
-            request, messages=tuple(probe.rewrite(request.messages, "before_model")),
+            request,
+            messages=tuple(
+                probe.rewrite(message, "before_model.assistant" if message["type"] == "ai" else "before_model")
+                for message in request.messages
+            ),
             system_message=probe.rewrite(request.system_message, "before_model"),
         )
 
     async def before_tool(self, request):
         SEEN.call = {"tool": request.tool_name, "arguments": request.arguments}
         if self.refuse:
+            REFUSED.append({"tool": request.tool_name})
             raise agent.ToolError(probe.REFUSAL)
         return replace(request, arguments=probe.rewrite(request.arguments, "before_tool"))
 

@@ -1,5 +1,6 @@
 """The same portable logic on ``agent.profile()`` (real Temporal and PostgreSQL) and on LangChain's ``create_agent``."""
 
+import json
 import os
 import unittest
 from copy import deepcopy
@@ -148,6 +149,50 @@ class PortableHooks(PortabilityRuntimeCase):
         # The record keeps the task as given.
         self.assertEqual(found["with"], {"model": set(), "task": {"task"}, "result": set()})
 
+    async def test_a_nested_value_of_the_wrong_type_cannot_be_configured(self):
+        for build in (ours.ToolRulesHook, native.ToolRulesMiddleware):
+            for values in ([[1]], [{"a": 1}]):
+                with self.assertRaisesRegex(ValueError, "one_of"):
+                    build([{"tool": "transfer", "argument": "amount", "one_of": values}])
+
+    async def test_tasks_that_are_json_reach_neither_model_unchecked(self):
+        for text in (
+            '{"contact": "bob@example.com", "contact": "none"}', '{"card": 4111111111111111.0, "phone": 886912345678.0}',
+        ):
+            with self.subTest(text=text):
+                (on_profile, _), _ = await self.on_profile(text, [ours.RedactHook()])
+                on_langchain, _ = await self.on_langchain(text, [native.RedactMiddleware()])
+                self.assertEqual(on_profile, on_langchain)
+                self.assertEqual(len(on_profile), 1)
+                for secret in ("bob@example.com", "4111111111111111", "886912345678"):
+                    self.assertNotIn(secret, str(on_profile))
+
+    async def test_split_text_and_raw_calls_match_on_both_platforms(self):
+        call = {"name": "mail", "args": {"to": "ref-001"}, "id": "ref-001", "type": "tool_call"}
+        raw = {"id": "ref-001", "type": "function", "function": {"name": "mail", "arguments": '{"to": "ref-001"}'}}
+        messages = [
+            HumanMessage([{"type": "text", "text": "Write to bob@"}, {"type": "text", "text": "example.com"}]),
+            AIMessage("", tool_calls=[call], additional_kwargs={"tool_calls": [raw]}),
+            ToolMessage("sent to ref-001", name="mail", tool_call_id="ref-001"),
+        ]
+        settings = ["email"], {"reference": r"ref-\d+"}
+        expected = [native.RedactMiddleware(*settings)._message(message) for message in messages]
+        request = ModelRequestContext("m", {}, tuple(messages_to_dict(messages)))
+        human, ai, tool = messages_from_dict(list((await ours.RedactHook(*settings).before_model(request)).messages))
+        self.assertEqual([human, ai, tool], expected)
+        self.assertEqual(human.text, "Write to [REDACTED_EMAIL]")
+        kept = ai.additional_kwargs["tool_calls"][0]
+        self.assertEqual({ai.tool_calls[0]["id"], kept["id"], tool.tool_call_id}, {"ref-001"})
+        self.assertEqual(ai.tool_calls[0]["args"], json.loads(kept["function"]["arguments"]))
+        self.assertEqual((ai.tool_calls[0]["args"]["to"], tool.content), ("[REDACTED_REFERENCE]", "sent to [REDACTED_REFERENCE]"))
+
+    async def test_arguments_are_recorded_as_the_model_wrote_them(self):
+        task = self.new_script(("pay", {"amount": 1, "email": "bob@example.com"}))
+        (requests, _), result = await self.on_profile(task, [ours.RedactHook()])
+        self.assertNotIn("bob@example.com", str(requests))
+        self.assertEqual(result.messages[1]["data"]["tool_calls"][0]["args"]["email"], "bob@example.com")
+        self.assertNotIn("bob@example.com", result.messages[2]["data"]["content"])
+
     async def test_other_message_fields_are_covered_on_both_platforms(self):
         blocks = [{"type": "file", "name": "bob@example.com", "base64": "Ym9i", "mime_type": "text/plain"}]
         broken = [{"name": "mail", "args": '{"to": "bob@example.com"', "id": "c", "error": None, "type": "invalid_tool_call"}]
@@ -189,21 +234,22 @@ class PortableHooks(PortabilityRuntimeCase):
             if len(results) == probe.CALLS or results and probe.REFUSAL in results[-1].text:
                 return AIMessage("done")
             call = runtime_app.call("probe", f"c{len(results)}", text=probe.word(probe.ARGUMENT))
-            return AIMessage("", tool_calls=[call])
+            return AIMessage(probe.word(probe.REPLY), tool_calls=[call])
 
         runtime_app.SCRIPTS[key] = reply
         self.addCleanup(runtime_app.SCRIPTS.pop, key)
         for refuse in (False, True):
             app.PROBED.clear()
+            app.REFUSED.clear()
             await agent.profile(
                 system_prompt=probe.SYSTEM_PROMPT, tools=[app.probe_tool], hooks=[app.ProbeHook(refuse)],
             ).run(f"{key}: {probe.TASK}")
-            received = runtime_app.REQUESTS.pop(key)[-1][0]
-            if not refuse:
-                seen = deepcopy(app.SEEN)
-                seen.tool_received, seen.model_received = list(app.PROBED), received
+            system, *received = app.neutral(runtime_app.REQUESTS.pop(key)[-1][0])
+            if refuse:
+                seen.refused_calls, seen.refusal_runs, seen.refusal_received = app.REFUSED, len(app.PROBED), received
             else:
-                seen.refusal_runs, seen.refusal_received = len(app.PROBED), received
+                seen = deepcopy(app.SEEN)
+                seen.tool_received, seen.system_received, seen.model_received = list(app.PROBED), system["content"], received
         self.assertEqual(probe.judge(seen).offered, ours.OFFERED)
 
     async def test_a_platform_that_only_observes_stops_the_capabilities_that_cannot_work(self):

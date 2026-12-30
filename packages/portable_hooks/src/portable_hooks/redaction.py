@@ -1,6 +1,7 @@
 """Replace personal data that follows a pattern. Names, addresses, and other free text are not recognized."""
 
 import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -36,7 +37,9 @@ DEFAULT_KINDS = tuple(KINDS)
 _SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
 _MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
 _MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
-_FIXED = {"type", "id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
+_FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
+_CALLS = {"tool_use", "server_tool_use", "tool_call", "server_tool_call", "function_call"}  # Their name is a tool.
+_PROTOCOL_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)_*$")
 
 
 def check_settings(kinds: Sequence[str], patterns: Mapping[str, str]) -> None:
@@ -61,25 +64,27 @@ def check_settings(kinds: Sequence[str], patterns: Mapping[str, str]) -> None:
 def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None) -> Any:
     """Return a copy of plain data with every match replaced by a label such as ``[REDACTED_EMAIL]``.
 
-    A number that matches as a whole becomes the label too. Dictionary keys are covered, and stay distinct. Text that
-    is JSON is treated as the data it holds, and written again only when something was replaced.
+    A whole number is checked by its digits, also as a float such as ``4111111111111111.0``, and becomes the label.
+    Dictionary keys are covered, and stay distinct. Text that is JSON is treated as the data it holds, and written
+    again only when something was replaced. Repeated keys in it are all checked, and then numbered.
     """
     if isinstance(value, str):
         if value.lstrip()[:1] in ("{", "[", '"'):
             try:
-                data = json.loads(value)
-            except (ValueError, RecursionError):
-                pass
-            else:
+                data = json.loads(value, object_pairs_hook=_keep_repeated)
                 changed = redact(data, kinds, patterns)
                 return value if changed == data else json.dumps(changed, ensure_ascii=False)
+            except (ValueError, RecursionError):
+                pass  # Not JSON, or nested too deeply: check it as text.
         for kind in kinds:
             value = _replace(value, kind)
         for name, pattern in (patterns or {}).items():
             value = re.sub(pattern, lambda match: _label(name), value)
         return value
-    if isinstance(value, int) and not isinstance(value, bool):
-        text = str(value)
+    if type(value) is int or type(value) is float and math.isfinite(value) and value.is_integer():
+        if abs(value) >= 10**100:
+            return value  # Longer than any supported format, and Python limits how long a number it writes out.
+        text = str(int(value))
         changed = redact(text, kinds, patterns)
         return value if changed == text else changed
     if isinstance(value, (list, tuple)):
@@ -106,7 +111,16 @@ def redact_content(content: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns:
     """
     if not isinstance(content, list):
         return redact(content, kinds, patterns)
-    return [_block(block, kinds, patterns) if isinstance(block, dict) else redact(block, kinds, patterns) for block in content]
+    result: list[Any] = []
+    run: list[Any] = []  # Consecutive text blocks. A model reads them as one text.
+    for block in content:
+        changed = _block(block, kinds, patterns) if isinstance(block, dict) else redact(block, kinds, patterns)
+        if _text(changed) is None:
+            result += [*_join(run, kinds, patterns), changed]
+            run = []
+        else:
+            run.append(changed)
+    return result + _join(run, kinds, patterns)
 
 
 def redact_message(
@@ -115,13 +129,17 @@ def redact_message(
     """Return the fields of a message that may hold personal data, redacted.
 
     Uses ``content``, ``name``, ``additional_kwargs``, and the ``args`` in ``tool_calls`` and ``invalid_tool_calls``,
-    where present. An author name with personal data is removed, since providers accept only plain names.
+    where present. Identifiers that pair a call with its result stay the same everywhere. An author name with personal data is removed, since providers accept only plain names.
     """
     changed: dict[str, Any] = {"content": redact_content(message.get("content"), kinds, patterns)}
     if message.get("name") and redact(message["name"], kinds, patterns) != message["name"]:
         changed["name"] = None
     if message.get("additional_kwargs"):
-        changed["additional_kwargs"] = redact(message["additional_kwargs"], kinds, patterns)
+        changed["additional_kwargs"] = {
+            key: _raw_call(item, kinds, patterns) if key in ("tool_calls", "function_call")
+            else item if _PROTOCOL_KEY.search(key) else redact(item, kinds, patterns)
+            for key, item in message["additional_kwargs"].items()
+        }
     for field in ("tool_calls", "invalid_tool_calls"):
         if message.get(field):
             changed[field] = [{**call, "args": redact(call["args"], kinds, patterns)} for call in message[field]]
@@ -131,11 +149,13 @@ def redact_message(
 def _block(block: dict[str, Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> dict[str, Any]:
     if block.get("type") in _SIGNED:
         return block
-    media = block.get("type") in _MEDIA
+    media, call = block.get("type") in _MEDIA, block.get("type") in _CALLS
     result = {}
     for key, item in block.items():
-        if key in _FIXED or media and key in _MEDIA_DATA and isinstance(item, str):
+        if key in _FIXED or call and key == "name" or media and key in _MEDIA_DATA and isinstance(item, str):
             result[key] = item
+        elif key == "content":  # Blocks inside a tool result.
+            result[key] = redact_content(item, kinds, patterns)
         elif media and isinstance(item, dict):
             result[key] = _block({**item, "type": block["type"]}, kinds, patterns)
             if "type" not in item:
@@ -144,6 +164,50 @@ def _block(block: dict[str, Any], kinds: Sequence[str], patterns: Mapping[str, s
                 result[key]["type"] = item["type"]
         else:
             result[key] = redact(item, kinds, patterns)
+    return result
+
+
+def _raw_call(call: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
+    """Redact the arguments of tool calls in the provider's own form: a list, one call, or its ``function`` part."""
+    if isinstance(call, list):
+        return [_raw_call(item, kinds, patterns) for item in call]
+    if not isinstance(call, dict):
+        return redact(call, kinds, patterns)
+    return {
+        key: item if key in _FIXED or key in ("name", "index")
+        else _raw_call(item, kinds, patterns) if key == "function" else redact(item, kinds, patterns)
+        for key, item in call.items()
+    }
+
+
+def _text(block: Any) -> str | None:
+    if isinstance(block, dict):
+        block = block.get("text") if block.get("type") == "text" else None
+    return block if isinstance(block, str) else None
+
+
+def _join(run: list[Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> list[Any]:
+    """Merge redacted text blocks when personal data is split between them; otherwise keep them as they are."""
+    text = "".join(map(_text, run))
+    changed = redact(text, kinds, patterns)
+    if len(run) < 2 or changed == text:
+        return run
+    merged = {"type": "text"}
+    for block in run:
+        merged.update(block if isinstance(block, dict) else {})
+    return [{**merged, "text": changed}]
+
+
+def _keep_repeated(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Python keeps only the last of several equal keys, but a model reads them all."""
+    result: dict[str, Any] = {}
+    names = {key for key, _ in pairs}
+    for key, item in pairs:
+        name, count = key, 1
+        while name in result:
+            count += 1
+            name = f"{key}#{count}" if f"{key}#{count}" not in names else name
+        result[name] = item
     return result
 
 

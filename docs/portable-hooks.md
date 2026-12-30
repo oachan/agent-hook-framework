@@ -50,7 +50,7 @@ uv pip install -e packages/portable_hooks
 uv run --no-sync python -m agent_hook_framework.worker --app 你的模組 --app portable_hooks.adapters.agent_profile
 ```
 
-核心函式可以單獨試用，不需要服務或其他套件：
+核心函式可以單獨試用，只需要 Python 3.11 以上：
 
 ```sh
 PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import redact; print(redact("請寄到 bob@example.com"))'
@@ -65,12 +65,21 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 
 [`probe.py`](../packages/portable_hooks/src/portable_hooks/probe.py) 用合成暗語分辨平台的 Hook 可以讀什麼、改什麼、能不能擋：
 
-1. 提供一個無害的工具，回傳 `probe.tool_result(text)`。
-2. 用 `probe.SYSTEM_PROMPT` 與 `probe.TASK` 執行一次任務，各掛點把收到的內容交給 `probe.rewrite(內容, 掛點名稱)`，再回傳結果。
-3. 再執行一次，在工具執行前以 `probe.REFUSAL` 為原因拒絕呼叫。
-4. 把觀察到的內容交給 `probe.judge()`，結果分成可用（`offered`）、不可用（`denied`）與無法確認（`unconfirmed`）。
+1. 註冊名為 `probe.TOOL` 的無害工具，記下每次收到的參數，並回傳 `probe.tool_result(text)`。
+2. 用 `probe.SYSTEM_PROMPT` 與 `probe.TASK` 執行一次任務。各掛點把收到的內容交給 `probe.rewrite(內容, 掛點)`，再回傳結果。模型呼叫前，assistant 訊息的掛點用 `before_model.assistant`，其他內容用 `before_model`。
+3. 再執行一次，在工具執行前以 `probe.REFUSAL` 為原因拒絕每次呼叫，並記下拒絕了哪些呼叫。
+4. 把觀察到的內容填進 `probe.Observations`，交給 `probe.judge()`。
 
-`offered` 可以直接當成接合層的權限清單。模型沒有照任務回答時，結果是「無法確認」，不會當成可用。探測對話只有七則訊息，平台若只顯示更長的一段最近對話，探測不出來，要直接向平台組確認。
+| 結果 | 意思 |
+| --- | --- |
+| `offered` | 有完整證據，可以直接當成接合層的權限清單 |
+| `denied` | 有證據顯示平台沒有提供，或只提供一部分 |
+| `unconfirmed` | 沒有觀察到，或證據不完整。不能當成可用 |
+
+- 能否修改，要看模型與工具實際收到的內容，所以需要測試模型或平台的請求紀錄。模型自己的回答不算證據。拿不到這些紀錄時，修改權限會是 `unconfirmed`。
+- 修改訊息的權限會分別檢查使用者訊息、assistant 文字、歷史中的工具參數與工具結果，少一項就不算。
+- 拒絕的權限要同時有三項證據：Hook 真的拒絕過呼叫、工具執行零次、原因以該次呼叫的結果送到模型。
+- 探測對話在最後回答前只有七則訊息，平台若只顯示更長的一段最近對話，探測不出來，要直接向平台組確認。
 
 `probe.shape()` 只留下欄位名稱與型別，可用來回報平台實際傳來的格式，分享前仍要看過一次。在正式平台執行前，要先取得平台組同意。
 
@@ -78,11 +87,16 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 
 ## 行為與限制
 
-JSON 格式的文字會先解析再遮蔽，結果仍是有效的 JSON，但空白排版可能改變。訊息作者名稱含有個資時會移除。
+遮蔽時的處理方式：
+
+- JSON 格式的文字會先解析再遮蔽，結果仍是有效的 JSON，但空白排版可能改變。重複的欄位都會檢查，遮蔽後以 `#2` 這類編號區分。
+- 數字依完整的位數比對，`4111111111111111.0` 這類整數值的浮點數也算。開頭的 0 已經遺失的手機號碼（例如 `912345678`）認不出來。
+- 相鄰的文字區塊會合起來檢查，個資跨區塊時合併成一塊。中間隔著圖片等其他內容時不會合併，因此抓不到。
+- 工具名稱，以及配對呼叫與結果的識別，都保持原樣。訊息作者名稱含有個資時會移除。
 
 `agent.profile()` 與 LangChain 上，模型收到的內容和工具執行次數相同。已知差異：
 
-- `agent.profile()` 的工具結果先遮蔽再保存，但任務原文仍以原樣保存。LangChain 的紀錄取決於 checkpointer。
+- `agent.profile()` 保存的紀錄中，只有工具結果是遮蔽後的內容。任務原文，以及模型回覆和其中的工具參數，都以原樣保存。LangChain 的紀錄取決於 checkpointer。
 - 動態提示詞的 `model` 條件，在 `agent.profile()` 比對註冊名稱（例如 `default`），在 LangChain 比對供應商的模型名稱。兩邊名稱不同時，要各自設定。
 
 與 LangChain 內建 middleware 的差異：
@@ -94,13 +108,13 @@ JSON 格式的文字會先解析再遮蔽，結果仍是有效的 JSON，但空�
 
 - 遮蔽只認得固定格式，抓不到姓名與地址，也不處理 system prompt、圖片與檔案的內容，以及模型的推理內容。不能當成唯一的個資保護。
 - 模型看不到遮蔽前的內容，所以無法把原始 Email 或卡號填進工具參數。
-- `ToolRulesHook` 檢查的是當下的參數，要放在會修改參數的 Hook 後面，否則改寫後的參數不會再檢查。規則裡的參數沒有提供或型別不對時，一律拒絕。
+- `ToolRulesHook` 檢查的是當下的參數，要放在會修改參數的 Hook 後面，否則改寫後的參數不會再檢查。規則裡的參數沒有提供或型別不對時，一律拒絕。`one_of` 只接受文字、數字、布林與 `None`，型別也要相同，例如 `1` 不等於 `1.0`。
 - Hook 出錯時，平台可能選擇放行。權限仍要由工具或後端把關。
 - token 數由文字估算，不含圖片、system prompt 與工具定義。
 
 ## 重跑驗證
 
-核心邏輯與模擬平台的測試不需要服務：
+核心邏輯與模擬平台的測試不需要服務。Python 需要 3.11 以上，系統的 `python3` 較舊時改用 `uv run --no-project --python 3.11 python`：
 
 ```sh
 PYTHONPATH=tests python3 -m unittest -v test_portable_hooks

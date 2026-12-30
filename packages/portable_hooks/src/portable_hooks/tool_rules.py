@@ -1,5 +1,6 @@
 """Decide whether a tool call may run. A rule that cannot be checked refuses the call."""
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -12,6 +13,8 @@ def check_settings(rules: Sequence[Mapping[str, Any]]) -> None:
         raise ValueError("Give at least one rule")
     for index, rule in enumerate(rules):
         label = f"rules[{index}]"
+        if not isinstance(rule, Mapping):
+            raise ValueError(f"{label} must be a dictionary")
         if unknown := sorted(set(rule) - {"tool", "argument", "reason", *_LIMITS}):
             raise ValueError(f"{label} has unknown keys: {', '.join(unknown)}")
         if not isinstance(rule.get("tool"), str) or not rule["tool"]:
@@ -21,10 +24,15 @@ def check_settings(rules: Sequence[Mapping[str, Any]]) -> None:
         limits = [key for key in _LIMITS if key in rule]
         if bool(limits) != ("argument" in rule):
             raise ValueError(f"{label} needs both an argument and a limit, or neither to block the tool")
+        if "argument" in rule and (not isinstance(rule["argument"], str) or not rule["argument"]):
+            raise ValueError(f"{label} argument must be a name")
         if any(not _is_number(rule[key]) for key in limits if key != "one_of"):
             raise ValueError(f"{label} max and min must be numbers")
         if "one_of" in rule and (not isinstance(rule["one_of"], list) or not rule["one_of"]):
             raise ValueError(f"{label} one_of must be a list with at least one value")
+        # Python counts [True] and [1] as equal, so only values whose type can be compared directly are supported.
+        if not all(item is None or type(item) in (str, bool, int) or _is_number(item) for item in rule.get("one_of", ())):
+            raise ValueError(f"{label} one_of may hold only text, finite numbers, booleans, and None")
 
 
 def check_tool_call(tool: str, arguments: Mapping[str, Any], rules: Sequence[Mapping[str, Any]]) -> str | None:
@@ -60,4 +68,4 @@ def _problem(tool: str, arguments: Mapping[str, Any], rule: Mapping[str, Any]) -
 
 
 def _is_number(value: Any) -> bool:
-    return type(value) in (int, float) and value == value  # NaN compares false with every limit.
+    return type(value) is int or type(value) is float and math.isfinite(value)

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 SOURCE = Path(__file__).parents[1] / "packages" / "portable_hooks" / "src"
@@ -20,6 +21,7 @@ from portable_hooks import (  # noqa: E402
     prompt_needs,
     redact,
     redact_content,
+    redact_message,
     redaction,
     require,
     results_to_clear,
@@ -73,6 +75,42 @@ class Redaction(unittest.TestCase):
                 self.assertNotIn(secret, inside)
             self.assertEqual(redact(redact(text)), redact(text))
         self.assertEqual(redact('{"a":  1}'), '{"a":  1}')
+
+    def test_repeated_json_keys_are_all_checked(self):
+        text = '{"to": "bob@example.com", "to": "none", "to#2": 1}'
+        self.assertEqual(json.loads(redact(text)), {"to": "[REDACTED_EMAIL]", "to#3": "none", "to#2": 1})
+        self.assertEqual(redact('{"a": 1, "a": 2}'), '{"a": 1, "a": 2}')
+
+    def test_numbers_are_checked_by_their_digits(self):
+        for number in (4111111111111111, 4111111111111111.0):
+            self.assertEqual(redact(number), "[REDACTED_CREDIT_CARD]")
+            self.assertEqual(redact(f'{{"card": {number}}}'), '{"card": "[REDACTED_CREDIT_CARD]"}')
+        self.assertEqual(redact(886912345678.0), "[REDACTED_TW_MOBILE]")
+        for number in (912345678, 1.5, float("inf"), 10**5000, True):
+            self.assertIs(redact(number), number)
+
+    def test_text_that_is_split_between_blocks(self):
+        cache = {"cache_control": {"type": "ephemeral"}}
+        first, second = {"type": "text", "text": "Card 4111 1111"}, {"type": "text", "text": " 1111 1111.", **cache}
+        image = {"type": "image", "base64": "eA=="}
+        self.assertEqual(redact_content([image, first, second]), [
+            image, {"type": "text", "text": "Card [REDACTED_CREDIT_CARD].", **cache},
+        ])
+        whole = [{"type": "text", "text": "a"}, "b", {"type": "text", "text": "c"}]
+        self.assertEqual(redact_content(whole), whole)
+
+    def test_identifiers_stay_equal_in_every_form(self):
+        rule = ([], {"reference": r"ref-\d+"})
+        block = {"type": "tool_use", "id": "ref-1", "name": "ref-2", "input": {"id": "ref-3"}}
+        self.assertEqual(redact_content([block], *rule), [{**block, "input": {"id": "[REDACTED_REFERENCE]"}}])
+        changed = redact_message({"content": "", "additional_kwargs": {
+            "function_call": {"name": "ref-2", "arguments": '{"id": "ref-3"}'}, "note": "ref-4",
+            "__openai_function_call_ids__": {"ref-1": "ref-5"},
+        }}, *rule)["additional_kwargs"]
+        self.assertEqual(changed, {
+            "function_call": {"name": "ref-2", "arguments": '{"id": "[REDACTED_REFERENCE]"}'}, "note": "[REDACTED_REFERENCE]",
+            "__openai_function_call_ids__": {"ref-1": "ref-5"},
+        })
 
     def test_similar_text_is_kept(self):
         for text in ("4111111111111112", "A123456788", "order 20261230", "1798641439246191", "user@host", "A1234567890"):
@@ -165,10 +203,21 @@ class ToolRules(unittest.TestCase):
         self.assertIn("must be given", check_tool_call("pay", {"currency": "TWD"}, rules))
         self.assertIn("not allowed", check_tool_call("delete", {}, rules))
 
+    def test_one_of_compares_types_exactly(self):
+        rules = [{"tool": "t", "argument": "a", "one_of": [1, "x", None, 2.5]}]
+        tool_rules.check_settings(rules)
+        for value in (1, "x", None, 2.5):
+            self.assertIsNone(check_tool_call("t", {"a": value}, rules))
+        for value in (True, 1.0, "1", [1], {"a": 1}):
+            self.assertIsNotNone(check_tool_call("t", {"a": value}, rules))
+
     def test_rules_that_would_never_apply_are_rejected(self):
         for rule in (
             {}, {"tool": "pay", "maximum": 1}, {"tool": "pay", "max": 1}, {"tool": "pay", "argument": "amount"},
             {"tool": "pay", "argument": "a", "max": "1"}, {"tool": "pay", "argument": "a", "one_of": []},
+            {"tool": "pay", "argument": "a", "one_of": [[1]]}, {"tool": "pay", "argument": "a", "one_of": [{"b": 1}]},
+            {"tool": "pay", "argument": "a", "one_of": [float("nan")]}, {"tool": "pay", "argument": "a", "max": float("inf")},
+            {"tool": "pay", "argument": [], "max": 1}, {"tool": "pay", "argument": "", "max": 1}, "pay",
         ):
             with self.subTest(rule=rule), self.assertRaises(ValueError):
                 tool_rules.check_settings([rule])
@@ -204,10 +253,11 @@ class SimulatedPlatform:
     """A platform with a flat event format of its own. ``allowed`` is what it really lets a hook do.
 
     ``window`` is how many messages a hook sees without the full history. ``roles`` are those that it may change.
+    ``hidden`` roles are not shown, and ``show`` limits what is shown of a message.
     """
 
-    def __init__(self, allowed, window=1, roles=("user", "assistant", "tool")):
-        self.allowed, self.window, self.roles = allowed, window, roles
+    def __init__(self, allowed, window=1, roles=("user", "assistant", "tool"), hidden=(), show=lambda message: message):
+        self.allowed, self.window, self.roles, self.hidden, self.show = allowed, window, roles, hidden, show
 
     def model(self, event, hook):
         shown = {key: value for key, value in event.items() if {
@@ -215,13 +265,17 @@ class SimulatedPlatform:
         }.get(key) in (None, *self.allowed)}
         if needs.READ_HISTORY not in self.allowed:
             shown["messages"] = event["messages"][-self.window:]
+        shown["messages"] = [self.show(message) for message in shown["messages"] if message["role"] not in self.hidden]
         patch = hook(deepcopy(shown)) or {}
         if needs.MODIFY_PROMPT in self.allowed:
             event = {**event, "system": patch.get("system", event["system"])}
         if needs.MODIFY_MESSAGES in self.allowed and "messages" in patch:
-            start = len(event["messages"]) - len(shown["messages"])
-            changed = [new if new["role"] in self.roles else old for old, new in zip(event["messages"][start:], patch["messages"])]
-            event = {**event, "messages": [*event["messages"][:start], *changed]}
+            patched = iter(patch["messages"])
+            start = len(event["messages"]) - len(shown["messages"]) if needs.READ_HISTORY not in self.allowed else 0
+            event = {**event, "messages": [
+                old if index < start or old["role"] in self.hidden else new if (new := next(patched))["role"] in self.roles else old
+                for index, old in enumerate(event["messages"])
+            ]}
         return event
 
     def before_tool(self, name, arguments, hook):
@@ -235,43 +289,57 @@ class SimulatedPlatform:
         return result if changed is None or needs.MODIFY_RESULT not in self.allowed else changed
 
 
-def probe_platform(platform):
+def observe_platform(platform):
     """Drive the probe the way a platform would, with a model that repeats what it was given."""
     seen = probe.Observations()
 
     def on_model(event):
-        seen.model, seen.tools, seen.last_messages = event.get("model"), event.get("tools", ()), event["messages"]
-        return {key: probe.rewrite(event[key], "before_model") for key in ("system", "messages")}
+        seen.model, seen.tools, seen.last_messages = event.get("model", ""), event.get("tools", ()), event["messages"]
+        return {"system": probe.rewrite(event["system"], "before_model"), "messages": [
+            probe.rewrite(message, "before_model.assistant" if message["role"] == "assistant" else "before_model")
+            for message in event["messages"]
+        ]}
 
     def on_call(event):
         seen.call = event
         return probe.rewrite(event, "before_tool")
 
+    def on_refused_call(event):
+        refused.append(event or {"tool": probe.TOOL})
+        return {"deny": probe.REFUSAL}
+
     def on_result(result):
-        seen.result = result
+        seen.result = result or ""
         return probe.rewrite(result, "after_tool")
 
     def run(on_call):
         ran = []
-        event = {"model": "m", "tools": ["probe"], "system": probe.SYSTEM_PROMPT, "messages": [{"role": "user", "content": probe.TASK}]}
+        event = {"model": "m", "tools": [probe.TOOL], "system": probe.SYSTEM_PROMPT, "messages": [{"role": "user", "content": probe.TASK}]}
         for index in range(probe.CALLS):
             platform.model(event, on_model)
             requested = {"text": probe.word(probe.ARGUMENT)}
-            arguments, denied = platform.before_tool("probe", requested, on_call)
-            if denied is None:
+            arguments, answer = platform.before_tool(probe.TOOL, requested, on_call)
+            if answer is None:
                 ran.append(arguments)
-                denied = platform.after_tool(probe.tool_result(arguments["text"]), on_result)
+                answer = platform.after_tool(probe.tool_result(arguments["text"]), on_result)
+            call = {"id": str(index), "name": probe.TOOL, "args": requested}
             event["messages"] += [
-                {"role": "assistant", "content": "", "tool_calls": [{"id": str(index), "name": "probe", "args": requested}]},
-                {"role": "tool", "content": denied, "tool_call_id": str(index)},
+                {"role": "assistant", "content": probe.word(probe.REPLY), "tool_calls": [call]},
+                {"role": "tool", "content": answer, "tool_call_id": str(index)},
             ]
         return ran, platform.model(event, on_model)
 
-    seen.tool_received, seen.model_received = run(on_call)
+    refused = []
+    seen.tool_received, received = run(on_call)
+    seen.system_received, seen.model_received = received["system"], received["messages"]
     first = deepcopy(seen)
-    ran, first.refusal_received = run(lambda event: {"deny": probe.REFUSAL})
-    first.refusal_runs = len(ran)
-    return probe.judge(first)
+    ran, received = run(on_refused_call)
+    first.refused_calls, first.refusal_runs, first.refusal_received = refused, len(ran), received["messages"]
+    return first
+
+
+def probe_platform(platform):
+    return probe.judge(observe_platform(platform))
 
 
 class PlatformPermissions(unittest.TestCase):
@@ -297,10 +365,39 @@ class PlatformPermissions(unittest.TestCase):
         with self.assertRaises(KeyError):
             probe.rewrite("x", "somewhere")
 
-    def test_a_model_that_ignored_the_task_confirms_nothing(self):
-        verdict = probe.judge(probe.Observations(model="m", tools=["probe"], model_received="Hello!", refusal_runs=0))
-        self.assertEqual(verdict.offered, {needs.READ_MODEL, needs.READ_TOOLS})
-        self.assertLessEqual({need for need in needs.ALL if not need.endswith(":read")}, verdict.unconfirmed)
+    def test_every_role_and_field_counts(self):
+        for roles in (("user", "tool"), ("user", "assistant"), ("assistant", "tool")):
+            with self.subTest(roles=roles):
+                verdict = probe_platform(SimulatedPlatform(needs.ALL, roles=roles))
+                self.assertEqual((verdict.offered, verdict.denied), (needs.ALL - {needs.MODIFY_MESSAGES}, {needs.MODIFY_MESSAGES}))
+        no_arguments = SimulatedPlatform(needs.ALL, show=lambda message: {
+            **message, "tool_calls": [{**call, "args": {}} for call in message.get("tool_calls", ())],
+        })
+        for platform in (SimulatedPlatform(needs.ALL, hidden=("assistant",)), no_arguments):
+            self.assertFalse(probe_platform(platform).offered & {needs.READ_HISTORY, needs.MODIFY_MESSAGES})
+
+    def test_nothing_observed_is_unconfirmed(self):
+        self.assertEqual(probe.judge(probe.Observations()).unconfirmed, needs.ALL)
+
+    def test_free_text_and_missing_evidence_confirm_nothing(self):
+        whole = observe_platform(SimulatedPlatform(needs.ALL))
+        self.assertEqual(probe.judge(whole).offered, needs.ALL)
+        answer = " ".join(probe.word(place, "changed") for place in (probe.MESSAGE, probe.RESULT, probe.EARLIER))
+        unpaired = [message for message in whole.refusal_received if message["role"] != "assistant"]
+        for change, need in (
+            ({"refused_calls": None}, needs.REFUSE_CALL), ({"refused_calls": []}, needs.REFUSE_CALL),
+            ({"refusal_received": "did not see probe-refused"}, needs.REFUSE_CALL),
+            ({"refusal_received": unpaired}, needs.REFUSE_CALL),
+            ({"call": {"tool": probe.TOOL, "arguments": {}, "description": probe.word(probe.ARGUMENT)}, "tool_received": None}, needs.READ_CALL),
+            ({"model_received": answer}, needs.MODIFY_MESSAGES), ({"model_received": answer}, needs.MODIFY_RESULT),
+            ({"model_received": whole.model_received[:3]}, needs.MODIFY_MESSAGES),
+            ({"last_messages": whole.last_messages[:3], "model_received": None}, needs.READ_HISTORY),
+        ):
+            with self.subTest(change=change):
+                self.assertIn(need, probe.judge(replace(whole, **change)).unconfirmed)
+        hidden = {"tool": probe.TOOL, "arguments": {}, "description": probe.word(probe.ARGUMENT)}
+        self.assertIn(needs.READ_CALL, probe.judge(replace(whole, call=hidden)).denied)
+        self.assertIn(needs.REFUSE_CALL, probe.judge(replace(whole, refusal_runs=1)).denied)
 
     def test_an_observing_platform_enables_only_what_it_can_support(self):
         offered = probe_platform(SimulatedPlatform(self.READS)).offered
