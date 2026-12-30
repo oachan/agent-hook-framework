@@ -21,7 +21,7 @@ audited = agent.profile(**combine(skills("skills"), hooks=[Audit()], tools=[look
 - 兩份能力帶有同名 Tool 時，`agent.profile()` 會拒絕，不會覆蓋。需要多個技能來源時，請先合成一份 `Skills`。
 - `agent.profile(skills=[...])` 是另一個功能：它把指引全文直接放進每次請求。
 
-可執行範例（服務與 Worker 的啟動方式同技能範例）：
+可執行範例（先照[技能實驗](skills-experiment.md#試跑)啟動服務與 Worker）：
 
 ```sh
 uv run --no-sync python -m agent_hook_framework.examples.on_demand_skills.two_agents
@@ -76,9 +76,9 @@ uv run --no-sync python -m agent_hook_framework.examples.on_demand_skills.two_ag
 
 ```sh
 uv sync --locked --extra runtime --extra deepagents --extra temporal
-PYTHONPATH=tests .venv/bin/python -m unittest -v test_capabilities
+PYTHONPATH=tests uv run --no-sync python -m unittest -v test_capabilities
 # 完整流程：先啟動服務並載入 dev.env
-PYTHONPATH=tests .venv/bin/python -m unittest -v test_skills_runtime
+PYTHONPATH=tests uv run --no-sync python -m unittest -v test_skills_runtime
 ```
 
 [`combine()`](../src/agent_hook_framework/capabilities.py) · [Skills 能力](../src/agent_hook_framework/skills.py) · [封裝測試](../tests/test_capabilities.py) · [完整流程測試](../tests/test_skills_runtime.py)

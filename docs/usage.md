@@ -1,0 +1,199 @@
+# 使用說明
+
+用 `agent.profile()` 組合 Hook、Tool 與 skill，再用 `run()` 執行。第一次使用請先照 [README](../README.md#五分鐘試跑) 試跑一次。
+
+## 寫 Hook、Tool 與模型
+
+把定義放在可匯入的模組最上層，啟動 Worker 時用 `--app` 指定這個模組。
+
+```python
+from dataclasses import dataclass, replace
+from agent_hook_framework import agent
+
+
+@agent.hook("order.mask_field", version=1)
+@dataclass(frozen=True)
+class MaskField:
+    field: str = "address"
+
+    async def after_tool(self, context):
+        if not isinstance(context.result, dict) or self.field not in context.result:
+            return None  # 只觀察，不修改
+        return replace(context, result={**context.result, self.field: "***"})
+
+
+@agent.tool("lookup_order", idempotent=True)
+async def lookup_order(order_id: str) -> dict:
+    """查詢一筆訂單。"""  # 模型依這段文字判斷何時使用
+    ...
+
+
+@agent.tool("read_document", idempotent=True)
+@dataclass(frozen=True)
+class ReadDocument:
+    allowed: list[str]  # 每個 profile 各有自己的設定
+
+    async def __call__(self, name: str) -> str:
+        """讀取一份文件。"""
+        if name not in self.allowed:
+            raise agent.ToolError(f"{name} 不在允許清單內")
+        ...
+
+
+agent.skill("order_summary", "依序說明訂單編號、狀態，最後才列出地址。")
+
+
+@agent.model("default")
+def build_model():
+    return ChatAnthropic(model="...")  # 任何 LangChain chat model
+```
+
+**Hook**
+
+- 可用的掛點是 `before_model`、`after_model`、`before_tool`、`after_tool`，每個掛點收到的資料見[架構](architecture.md#四個掛點)。
+- 回傳修改後的同型別 Context 會改變後續資料，回傳 `None` 表示只觀察。
+- 多個 Hook 依清單順序執行，後面的 Hook 看到前面修改後的結果。
+- Hook 的行為改變時增加 `version`。
+
+**Tool**
+
+- 不需要設定時寫成函式，需要時寫成 frozen dataclass 並實作 `__call__`。
+- `idempotent=True` 表示重複執行沒有害處，失敗時最多嘗試三次。沒有標示的 Tool 只執行一次。
+- 會阻塞的 Tool 請寫成一般函式 `def`。`async def` 內阻塞超過 20 秒，會被當成 Worker 中斷。
+- 可預期的失敗請拋出 `agent.ToolError`，訊息會回給模型，任務繼續。
+
+**設定**
+
+- Hook 與 Tool 的設定只能是文字、數字、布林、`None`、list，以及以文字為鍵的 dict。
+- 設定會存進 PostgreSQL，不要放金鑰。
+
+## 建立與執行 Agent
+
+```python
+assistant = agent.profile(
+    system_prompt="只根據查詢結果回答。",
+    skills=["order_summary"],
+    tools=[lookup_order, ReadDocument(allowed=["faq"])],
+    hooks=[MaskField("phone")],
+)
+result = await assistant.run("訂單 A123 到貨了嗎？")
+```
+
+| 參數 | 預設 | 說明 |
+| --- | --- | --- |
+| `name` | `"agent"` | 方便辨識的名稱 |
+| `model` | `"default"` | 以 `@agent.model(名稱)` 註冊的模型 |
+| `system_prompt` | 空字串 | 固定的角色與限制 |
+| `skills` | 無 | 以 `agent.skill()` 註冊的名稱，全文依序接在 system prompt 後面 |
+| `tools` | 無 | 已註冊的函式、dataclass 實例，或只安裝在 Worker 上的 Tool 名稱 |
+| `hooks` | 無 | 已註冊的 Hook 實例 |
+| `model_settings` | 無 | 可設定 `temperature`（0 到 2）與 `max_output_tokens` |
+| `max_turns` | `8` | 模型最多可呼叫的輪數 |
+
+每次 `run()` 是一個獨立任務。結果包含：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `text` | 答案 |
+| `messages` | 保存的對話，不含 `before_model` 對當次請求的修改 |
+| `turns` | 使用的輪數 |
+| `run_id` | 任務識別 |
+
+## 選擇 skill 的載入方式
+
+| 方式 | 模型看到的內容 | 適合 |
+| --- | --- | --- |
+| `agent.skill()` 搭配 `skills=[...]` | 每輪都有全文 | 少量、每次都要遵守的指引 |
+| `skills()` 能力 | 每輪只有名稱與簡述，需要時才讀全文 | 數量多或篇幅長的指引 |
+
+兩種方式各自獨立，用其中一種註冊的 skill 不會出現在另一種。
+
+### 按需載入
+
+每個技能一個 `skills/<名稱>/SKILL.md`，檔頭需有 `name` 與 `description`，與 Deep Agents 的目錄格式相同。
+
+```python
+from agent_hook_framework import agent
+from agent_hook_framework.skills import skills
+
+assistant = agent.profile(**skills("skills", only=["order_summary"]))
+```
+
+- Worker 的 `--app` 模組要匯入 `agent_hook_framework.skills`，Hook 與 Tool 才會註冊。技能內容隨任務傳送，新增或修改技能不必重啟 Worker。
+- 匯入後 `read_skill` 這個 Tool 名稱即被占用，自己的 Tool 請用其他名稱。
+- `only` 是這個 profile 的允許清單，省略時允許整個目錄。名稱打錯時會在建立時列出可用名稱。
+- `description` 是模型判斷要不要讀取的唯一依據，請寫「何時使用」。
+- 技能也可直接寫在程式裡：`skills(Skills([Skill("order_summary", "何時使用", "完整指引")]))`。從目錄讀取需要 PyYAML，已隨 `runtime` 與 `deepagents` extra 安裝。
+- 技能全文會隨每次任務存進 PostgreSQL，不要放機密。
+
+可執行的範例與各種組合的比較見[技能實驗](skills-experiment.md)。
+
+## 組合能力
+
+`skills()` 這類函式會同時提供 Hook 與 Tool，稱為能力。要再加上自己的 Hook 或 Tool 時，用 `combine()`：
+
+```python
+from agent_hook_framework.capabilities import combine
+from agent_hook_framework.skills import skills
+
+assistant = agent.profile(
+    **combine(skills("skills"), hooks=[MaskField("phone")], tools=[lookup_order]),
+)
+```
+
+能力的 Hook 先執行，自己的 Hook 在後。兩份能力帶有同名 Tool 時會報錯。順序調整、同名處理與如何封裝自己的能力，見[能力封裝](capability-packaging.md)。
+
+## 遮蔽 Tool 結果
+
+`FilterResultHook` 以正規表示式遮蔽 Tool 的結果：
+
+```python
+from agent_hook_framework.skills import FilterResultHook
+
+hooks = [FilterResultHook([r"09\d{2}-\d{3}-\d{3}"], tools=["lookup_order"])]
+```
+
+- 省略 `tools` 時套用到所有 Tool。
+- 不處理字典的鍵與 `result_metadata`。
+- 需要觀察遮蔽後結果的 Hook 要排在它後面。排在前面的 Hook 仍看得到原文。
+- Worker 的 `--app` 模組同樣要匯入 `agent_hook_framework.skills`。
+
+## 執行環境設定
+
+| 環境變數 | 用途 | 沒設定時 |
+| --- | --- | --- |
+| `TEMPORAL_ADDRESS` | Temporal 位址 | 報錯 |
+| `TEMPORAL_NAMESPACE`、`TEMPORAL_API_KEY`、`TEMPORAL_TLS_*` | [Temporal 官方設定](https://docs.temporal.io/references/client-environment-configuration) | Temporal 預設值 |
+| `AGENT_HOOK_QUEUE` | 對應裝有這個應用模組的 Worker | 報錯 |
+| `AGENT_HOOK_STORE` | PostgreSQL 位址 | 報錯 |
+| `AGENT_HOOK_START_TIMEOUT` | 等待 Worker 接手的秒數 | 10 |
+
+應用端與 Worker 使用同一組設定。同一個 queue 的 Worker 要載入相同的模組。資料表由 Worker 首次啟動時建立。本機服務的設定在 [`dev.env`](../dev.env)。
+
+## 錯誤
+
+所有錯誤都繼承 `agent.AgentError`。任務建立後的錯誤帶有 `run_id`。
+
+| 錯誤 | 意思 |
+| --- | --- |
+| `ProfileError` | Hook、Tool 或參數不合格，訊息指出位置 |
+| `RuntimeNotConfigured` | 缺少或填錯環境變數，或沒有安裝 `runtime` extra |
+| `RuntimeUnavailable` | 連不上服務，或沒有 Worker 接手；沒有執行任何步驟 |
+| `CapabilityUnavailable` | Worker 沒有載入 profile 用到的能力 |
+| `HookFailed` | Hook 拋錯，`hook` 與 `point` 指出是哪一個、在哪個掛點 |
+| `ModelFailed`、`ToolFailed` | 重試後仍失敗，或結果無法使用 |
+| `TurnLimitExceeded` | 用完 `max_turns` 仍要求 Tool |
+| `RunOutcomeUnknown` | 無法確認 Tool 或任務是否完成，重試前請先查證 |
+
+模型要求沒有掛載的 Tool、參數不符，或 Tool 拋出 `agent.ToolError` 時，錯誤會以同一個 call ID 回給模型，任務繼續。
+
+## 目前限制
+
+- 同一輪的 Tool 依序執行。
+- 不支援附件、串流、跨任務對話與模型的 `thinking_level`。
+- 有副作用的 Tool 沒有去重。執行途中中斷時會回報 `RunOutcomeUnknown`。
+- 不支援人工審批。Hook 可以拒絕執行，但任務會隨即結束，無法暫停後恢復。
+- [`from_middleware(...)`](middleware.md) 產生的 Hook 不能掛到 `agent.profile()`。
+- 只有一個資料庫範圍，沒有租戶隔離，也沒有自動清理。
+- 以 `agent.skill()` 註冊的 skill 與沒有設定的 Tool 沒有版本。部署新內容後，執行中的任務會使用新內容。
+- 尚未用真實模型測試。
