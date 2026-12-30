@@ -45,7 +45,7 @@ PYTHONPATH=tests uv run --no-sync python -m unittest -v test_core
 | --- | --- |
 | Hook Core | `test_core` |
 | Profile 檢查與執行 | `test_agent_profile`、`test_agent_runtime` |
-| 技能與邊界案例 | `test_skills`、`test_boundaries`、`test_skills_runtime` |
+| 能力、技能與邊界案例 | `test_capabilities`、`test_skills`、`test_boundaries`、`test_skills_runtime` |
 | Deep Agents adapter | `test_deepagents_adapter`、`test_middleware_compatibility`、`test_history_repair`、`test_session_memory` |
 | 本機 Deep Agents | `test_local_agent` |
 | 實驗 Worker | `test_temporal_integration` |

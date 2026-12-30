@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | Hook Core | 四個掛點、Context 與 Dispatcher，只用標準函式庫 | [`core/`](../src/agent_hook_framework/core) |
 | Profile 與執行環境 | 檢查定義、Agent 迴圈、儲存與 Worker | [`agent.py`](../src/agent_hook_framework/agent.py)、[`runtime/`](../src/agent_hook_framework/runtime)、[`worker.py`](../src/agent_hook_framework/worker.py) |
-| 技能與結果過濾 | 以 Hook 與 Tool 組成的能力 | [`skills.py`](../src/agent_hook_framework/skills.py) |
+| 能力 | 把 Hook 與 Tool 組成一份，並提供技能與結果過濾 | [`capabilities.py`](../src/agent_hook_framework/capabilities.py)、[`skills.py`](../src/agent_hook_framework/skills.py) |
 | Deep Agents 整合 | middleware adapter 與本機 runtime | [`middleware/`](../src/agent_hook_framework/middleware)、[`integrations/`](../src/agent_hook_framework/integrations) |
 
 `agent.profile()` 與 Deep Agents 整合共用同一份 Hook Core，但註冊 Hook 的方式不同，見 [Deep Agents 整合](middleware.md#與-agentprofile-的關係)。

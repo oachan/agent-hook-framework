@@ -104,7 +104,7 @@ result = await assistant.run("訂單 A123 到貨了嗎？")
 | 方式 | 模型看到的內容 | 適合 |
 | --- | --- | --- |
 | `agent.skill()` 搭配 `skills=[...]` | 每輪都有全文 | 少量、每次都要遵守的指引 |
-| `Skills` 的目錄 Hook 與讀取 Tool | 每輪只有名稱與簡述，需要時才讀全文 | 數量多或篇幅長的指引 |
+| `skills()` 能力 | 每輪只有名稱與簡述，需要時才讀全文 | 數量多或篇幅長的指引 |
 
 兩種方式各自獨立，用其中一種註冊的 skill 不會出現在另一種。
 
@@ -114,24 +114,34 @@ result = await assistant.run("訂單 A123 到貨了嗎？")
 
 ```python
 from agent_hook_framework import agent
-from agent_hook_framework.skills import Skills
+from agent_hook_framework.skills import skills
 
-skills = Skills.from_directory("skills").select("order_summary")
-
-assistant = agent.profile(
-    hooks=[skills.catalog_hook()],
-    tools=[skills.read_tool()],
-)
+assistant = agent.profile(**skills("skills", only=["order_summary"]))
 ```
 
 - Worker 的 `--app` 模組要匯入 `agent_hook_framework.skills`，Hook 與 Tool 才會註冊。技能內容隨任務傳送，新增或修改技能不必重啟 Worker。
 - 匯入後 `read_skill` 這個 Tool 名稱即被占用，自己的 Tool 請用其他名稱。
-- `select()` 就是這個 profile 的允許清單。名稱打錯時會在建立時列出可用名稱。
+- `only` 是這個 profile 的允許清單，省略時允許整個目錄。名稱打錯時會在建立時列出可用名稱。
 - `description` 是模型判斷要不要讀取的唯一依據，請寫「何時使用」。
-- 技能也可直接寫在程式裡：`Skills([Skill("order_summary", "何時使用", "完整指引")])`。`from_directory()` 需要 PyYAML，已隨 `runtime` 與 `deepagents` extra 安裝。
+- 技能也可直接寫在程式裡：`skills(Skills([Skill("order_summary", "何時使用", "完整指引")]))`。從目錄讀取需要 PyYAML，已隨 `runtime` 與 `deepagents` extra 安裝。
 - 技能全文會隨每次任務存進 PostgreSQL，不要放機密。
 
 可執行的範例與各種組合的比較見[技能實驗](skills-experiment.md)。
+
+## 組合能力
+
+`skills()` 這類函式會同時提供 Hook 與 Tool，稱為能力。要再加上自己的 Hook 或 Tool 時，用 `combine()`：
+
+```python
+from agent_hook_framework.capabilities import combine
+from agent_hook_framework.skills import skills
+
+assistant = agent.profile(
+    **combine(skills("skills"), hooks=[MaskField("phone")], tools=[lookup_order]),
+)
+```
+
+能力的 Hook 先執行，自己的 Hook 在後。兩份能力帶有同名 Tool 時會報錯。順序調整、同名處理與如何封裝自己的能力，見[能力封裝](capability-packaging.md)。
 
 ## 遮蔽 Tool 結果
 

@@ -46,6 +46,7 @@ uv run --no-sync python -m agent_hook_framework.examples.order_support.run --sho
 | 想做的事 | 文件 |
 | --- | --- |
 | 寫 Hook、Tool、skill，查參數、環境設定與錯誤 | [使用說明](docs/usage.md) |
+| 把 Hook 與 Tool 封裝成可重用的能力 | [能力封裝](docs/capability-packaging.md) |
 | 了解目標、Hook 契約與執行方式 | [架構](docs/architecture.md) |
 | 沿用 Deep Agents middleware，或在本機執行 Deep Agents | [Deep Agents 整合](docs/middleware.md) |
 | 修改本專案、執行測試 | [開發說明](docs/development.md) |
