@@ -8,6 +8,7 @@ dependencies = []
 deepagents = ["deepagents==0.7.53"]
 temporal = ["temporalio==1.38.0"]
 runtime = ["asyncpg==0.32.0", "langchain-core>=1.9.5,<2", "temporalio==1.38.0"]
+mcp = ["mcp==2.4.1"]
 
 [build-system]
 requires = ["hatchling"]

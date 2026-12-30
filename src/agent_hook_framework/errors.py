@@ -22,7 +22,7 @@ class RuntimeUnavailable(AgentError):
 
 
 class CapabilityUnavailable(AgentError):
-    """The Worker lacks a hook, tool, skill, or model named by the profile."""
+    """The Worker, or an external tool server, does not offer something that the profile needs."""
 
 
 class HookFailed(AgentError):
@@ -48,6 +48,10 @@ class TurnLimitExceeded(AgentError):
 
 class RunOutcomeUnknown(AgentError):
     """The run or one of its tools may have taken effect, but that cannot be confirmed."""
+
+
+class ToolNotRun(Exception):
+    """Raise when a tool certainly did not start, so that a tool with side effects is not reported as unknown."""
 
 
 class ToolError(Exception):

@@ -6,7 +6,7 @@ import sys
 import typing
 from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from ..core import ToolContext
 from ..errors import ProfileError
@@ -23,8 +23,35 @@ class ToolDefinition:
     context_parameter: str | None = None  # Filled by the runtime and hidden from the model.
 
 
+@dataclass(frozen=True, slots=True)
+class ExternalTool:
+    """A tool that is described by data instead of a Python signature, such as one offered by an MCP server.
+
+    ``source`` names the builder that the Worker uses to call it. The description and the JSON Schema are stored
+    with each run, so the tool does not change under an existing profile.
+    """
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    source: str
+    config: dict[str, Any]
+    idempotent: bool = False
+
+
+class ToolRunner(Protocol):
+    """What a source supplies on the Worker for one external tool."""
+
+    def problem(self, arguments: dict[str, Any]) -> str | None:
+        """Say why the arguments do not fit, in words that the model can act on."""
+
+    async def call(self, arguments: dict[str, Any]) -> Any:
+        """Raise ``ToolError`` for a known failure and ``ToolNotRun`` when the tool certainly did not start."""
+
+
 HOOKS: dict[tuple[str, int], type] = {}
 TOOLS: dict[str, ToolDefinition] = {}
+SOURCES: dict[str, Callable[[ExternalTool], ToolRunner]] = {}
 SKILLS: dict[str, str] = {}
 MODELS: dict[str, Callable[[], Any]] = {}
 
@@ -183,6 +210,10 @@ def tool_reference(item: object, position: int) -> dict[str, Any]:
         if definition is not None and isinstance(definition.target, type):
             raise ProfileError(f"tools[{position}] {item} takes settings; pass {definition.target.__name__}(...)")
         return {"name": item, "config": {}}
+    if isinstance(item, ExternalTool):
+        reference = {field.name: getattr(item, field.name) for field in fields(item)}
+        _require_plain(reference, f"tools[{position}] {item.name}")
+        return json.loads(json.dumps(reference))
     if isinstance(item, type):
         raise ProfileError(f"tools[{position}] is a class; pass an instance such as {item.__name__}(...)")
     if inspect.isfunction(item):

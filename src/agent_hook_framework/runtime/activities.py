@@ -13,7 +13,6 @@ from langchain_core.messages import (
     message_to_dict,
     messages_from_dict,
 )
-from pydantic import ValidationError
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
@@ -26,6 +25,7 @@ from ..errors import (
     RunOutcomeUnknown,
     ToolError,
     ToolFailed,
+    ToolNotRun,
 )
 from ..integrations.temporal import ActivityHooks
 from .catalog import Catalog, ResolvedProfile
@@ -182,20 +182,17 @@ class AgentActivities:
             raise HookFailed(
                 f"A hook replaced a repeatable tool with {tool.name}, which is not safe to repeat", point="before_tool",
             )
-        unknown = set(request.arguments) - set(tool.native.args)
-        if unknown:
-            raise _Rejected(f"Error: {tool.name} does not accept {', '.join(sorted(unknown))}.")
-        try:
-            tool.native.args_schema.model_validate(request.arguments)
-        except ValidationError as exc:
-            problems = "; ".join(f"{'.'.join(map(str, item['loc']))}: {item['msg']}" for item in exc.errors())
-            raise _Rejected(f"Error: invalid arguments for {tool.name}. {problems}") from exc
+        problem = tool.problem(request.arguments)
+        if problem:
+            raise _Rejected(f"Error: {problem}")
 
         metadata = {"status": "success"}
         try:
-            result = await tool.native.ainvoke(request.arguments)
+            result = await tool.call(request.arguments)
         except ToolError as exc:
             result, metadata = str(exc), {"status": "error"}
+        except ToolNotRun as exc:
+            raise ToolFailed(f"Tool {tool.name} was not run: {exc}") from exc
         except Exception as exc:
             detail = f"Tool {tool.name} failed: {type(exc).__name__}: {exc}"
             raise (ToolFailed if tool.idempotent else RunOutcomeUnknown)(detail) from exc
