@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from agent_hook_framework import agent
-from agent_hook_framework.skills import READ_SKILL, Skills
+from agent_hook_framework.skills import READ_SKILL, SKILL_FILE, Skills
 
 MODEL = "skills-demo"
 SKILLS = Skills.from_directory(Path(__file__).parent / "skills")
@@ -36,21 +36,31 @@ class DemoModel(SimpleChatModel):
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
         tools = {tool["function"]["name"] for tool in kwargs.get("tools", [])}
-        name = None if isinstance(messages[-1], ToolMessage) else self._choose(messages)
-        if name and READ_SKILL in tools:
-            call = {"name": READ_SKILL, "args": {"name": name}, "id": "read-1"}
+        args = self._next_file(messages) if isinstance(messages[-1], ToolMessage) else self._choose(messages)
+        if args and READ_SKILL in tools:
+            reads = sum(isinstance(message, ToolMessage) for message in messages)
+            call = {"name": READ_SKILL, "args": args, "id": f"read-{reads + 1}"}
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
         return super()._generate(messages, stop, run_manager, **kwargs)
 
     @staticmethod
-    def _choose(messages) -> str | None:
+    def _next_file(messages) -> dict | None:
+        """Follow the first supporting file that the instructions just read point to."""
+        request = messages[-2].tool_calls[0]["args"]
+        path = re.search(r"[\w/-]+\.md", messages[-1].text)
+        if "file" in request or messages[-1].status == "error" or path is None or path[0] == SKILL_FILE:
+            return None
+        return {"name": request["name"], "file": path[0]}
+
+    @staticmethod
+    def _choose(messages) -> dict | None:
         task = messages[-1].text
         if named := re.search(r"[a-z]+_[a-z_]+", task):
-            return named[0]
+            return {"name": named[0]}
         catalog = "\n".join(message.text for message in messages if isinstance(message, SystemMessage))
         for name, description in re.findall(r"^- (\w+): (.+)$", catalog, re.M):
             if _pairs(description) & _pairs(task):
-                return name
+                return {"name": name}
         return None
 
 

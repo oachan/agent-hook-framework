@@ -8,8 +8,10 @@ skills. ``Skills`` offers the hook and the tool separately, for the rare agent t
 The Worker's ``--app`` module must import this module, which registers the hooks and the tool.
 """
 
+import logging
+import posixpath
 import re
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -18,22 +20,36 @@ from . import agent
 from .capabilities import Capability
 from .core import ModelRequestContext, ToolResponseContext
 
+logger = logging.getLogger(__name__)
+
 READ_SKILL = "read_skill"
+SKILL_FILE = "SKILL.md"
+MAX_FILE_BYTES = 100_000  # A file is stored with every run and returned to the model in one piece.
 
 
 @dataclass(frozen=True, slots=True)
 class Skill:
-    """``description`` tells the model when to use the skill. ``instructions`` stay hidden until read."""
+    """``description`` tells the model when to use the skill. ``instructions`` stay hidden until read.
+
+    ``files`` maps relative paths, such as ``reference/codes.md``, to the text of supporting files.
+    """
 
     name: str
     description: str
     instructions: str = field(repr=False)
+    files: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         for key in ("name", "description", "instructions"):
             value = getattr(self, key)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"Skill {self.name!r}: {key} must be a non-empty string")
+        for path, text in self.files.items():
+            if not isinstance(path, str) or not isinstance(text, str):
+                raise ValueError(f"Skill {self.name!r}: files must map paths to text")
+            if path != posixpath.normpath(path) or path.startswith("/") or path.split("/")[0] in (".", "..", SKILL_FILE):
+                raise ValueError(f"Skill {self.name!r}: {path!r} must be a plain path inside the skill")
+        object.__setattr__(self, "files", dict(self.files))
 
 
 class Skills:
@@ -48,7 +64,11 @@ class Skills:
 
     @classmethod
     def from_directory(cls, path: str | Path) -> "Skills":
-        """Load every ``<path>/<name>/SKILL.md``, the layout that Deep Agents uses. Needs PyYAML."""
+        """Load every ``<path>/<name>/SKILL.md``, the layout that Deep Agents uses. Needs PyYAML.
+
+        Other text files in a skill's directory become its supporting files. Hidden files are ignored. Files that
+        are not UTF-8 text or are over ``MAX_FILE_BYTES`` are left out with a warning.
+        """
         root = Path(path)
         files = sorted(root.glob("*/SKILL.md"))
         if not files:
@@ -69,7 +89,10 @@ class Skills:
         return SkillCatalogHook({skill.name: skill.description for skill in self}, tool_name=tool_name)
 
     def read_tool(self) -> "ReadSkill":
-        return ReadSkill({skill.name: skill.instructions for skill in self})
+        return ReadSkill(
+            {skill.name: skill.instructions for skill in self},
+            {skill.name: dict(skill.files) for skill in self if skill.files},
+        )
 
 
 def skills(source: Skills | str | Path, *, only: Sequence[str] | None = None) -> Capability:
@@ -85,20 +108,36 @@ def skills(source: Skills | str | Path, *, only: Sequence[str] | None = None) ->
 @agent.tool(READ_SKILL, idempotent=True)
 @dataclass(frozen=True)
 class ReadSkill:
-    """Map names to full instructions. These are the only skills the tool can reach, with or without the hook."""
+    """Map names to full instructions, and to supporting files by relative path.
+
+    The tool looks names and paths up here and never opens a file, so nothing else is reachable, with or
+    without the hook.
+    """
 
     instructions: dict[str, str] = field(repr=False)
+    files: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "instructions", dict(self.instructions))
+        object.__setattr__(self, "files", {name: dict(files) for name, files in self.files.items()})
 
-    async def __call__(self, name: str) -> str:
-        """Read the full instructions of a skill by its exact name. Do this before a task the skill covers."""
+    async def __call__(self, name: str, file: str = SKILL_FILE) -> str:
+        """Read the full instructions of a skill by its exact name. Do this before a task the skill covers.
+
+        When the instructions refer to a supporting file, call again with its relative path as `file`.
+        """
         if name not in self.instructions:
             # Unknown and forbidden names look the same, so the reply does not reveal other skills.
             allowed = ", ".join(self.instructions) or "none"
             raise agent.ToolError(f"Skill {name!r} is not available. Available skills: {allowed}.")
-        return self.instructions[name]
+        files, path = self.files.get(name, {}), posixpath.normpath(file)
+        if path == SKILL_FILE:
+            listing = f"\n\nSupporting files: {', '.join(files)}" if files else ""
+            return self.instructions[name] + listing
+        if path not in files:
+            available = ", ".join([SKILL_FILE, *files])
+            raise agent.ToolError(f"Skill {name!r} has no file {file!r}. Available files: {available}.")
+        return files[path]
 
 
 @agent.hook("skills.catalog")
@@ -196,6 +235,27 @@ def _parse(file: Path) -> Skill:
     if header.get("name") != file.parent.name:
         raise ValueError(f"{file}: name must match its directory, {file.parent.name!r}")
     try:
-        return Skill(header["name"], header.get("description"), match[2].strip())
+        return Skill(header["name"], header.get("description"), match[2].strip(), _supporting_files(file.parent))
     except ValueError as exc:
         raise ValueError(f"{file}: {exc}") from exc
+
+
+def _supporting_files(root: Path) -> dict[str, str]:
+    files = {}
+    for item in sorted(root.rglob("*")):
+        path = item.relative_to(root)
+        hidden = any(part.startswith(".") or part == "__pycache__" for part in path.parts)
+        if hidden or path.as_posix() == SKILL_FILE or not item.is_file():
+            continue
+        if item.stat().st_size > MAX_FILE_BYTES:
+            logger.warning("Left out %s: larger than %d bytes", item, MAX_FILE_BYTES)
+            continue
+        try:
+            text = item.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            text = "\0"
+        if "\0" in text:  # PostgreSQL cannot store it, and text files do not contain it.
+            logger.warning("Left out %s: not UTF-8 text", item)
+            continue
+        files[path.as_posix()] = text
+    return files
