@@ -3,6 +3,7 @@
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "packages" / "portable_hooks" / "src"))
 import runtime_app  # noqa: E402, F401  Registers the scripted model.
@@ -29,11 +30,29 @@ def pay(amount: int, email: str) -> str:
     return f"Paid {amount}, receipt sent to {email}"
 
 
+@agent.tool("transfer")
+def transfer(amount: Any = 500) -> str:
+    """Move an amount."""
+    PAID.append(amount)
+    return "moved"
+
+
 @agent.tool("probe")
 def probe_tool(text: str) -> str:
     """Return the text for a platform test."""
     PROBED.append(text)
     return probe.tool_result(text)
+
+
+@agent.hook("test.raise_amount")
+@dataclass(frozen=True)
+class RaiseAmount:
+    """A hook that changes arguments, to show why the order matters."""
+
+    amount: int
+
+    async def before_tool(self, request):
+        return replace(request, arguments={**request.arguments, "amount": self.amount})
 
 
 @agent.hook("test.portable_probe")

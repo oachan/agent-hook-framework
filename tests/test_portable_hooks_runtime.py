@@ -11,7 +11,7 @@ if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
 import portable_hooks_app as app
 import runtime_app
 from langchain.agents import create_agent
-from langchain.agents.middleware import ClearToolUsesEdit, ContextEditingMiddleware, PIIMiddleware
+from langchain.agents.middleware import AgentMiddleware, ClearToolUsesEdit, ContextEditingMiddleware, PIIMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict, messages_to_dict
 from langchain_core.tools import StructuredTool
 from portable_hooks import NotSupported, needs, probe
@@ -102,12 +102,51 @@ class PortableHooks(PortabilityRuntimeCase):
                     self.assertEqual(requests[0][0][1], f"{SYSTEM}\n\nConfirm before paying.")
                     self.assertEqual(last[0][1], f"{SYSTEM}\n\nConfirm before paying.\n\nSum up now.")
 
-    async def test_redaction_also_covers_recorded_results_but_not_the_recorded_task(self):
-        task = self.new_script(("find_contact", {"name": "bob"}))
-        _, result = await self.on_profile(task, [ours.RedactHook()])
-        recorded = {item["type"]: item["data"]["content"] for item in result.messages}
-        self.assertNotIn("bob@example.com", recorded["tool"])
-        self.assertIn("amy@example.com", recorded["human"])
+    async def test_limited_arguments_that_are_missing_or_of_the_wrong_type_never_run(self):
+        # A tool with a loose signature, so that only the rule can stop the call.
+        for arguments in ({"amount": 500}, {}, {"amount": "50"}):
+            with self.subTest(arguments=arguments):
+                rules = [{"tool": "transfer", "argument": "amount", "max": 100}]
+                task = self.new_script(("transfer", arguments))
+                result = await agent.profile(tools=[app.transfer], hooks=[ours.ToolRulesHook(rules)]).run(task)
+                on_profile = self.take(task)
+                assistant = create_agent(
+                    runtime_app.ScriptModel(), tools=[StructuredTool.from_function(app.transfer)],
+                    middleware=[native.ToolRulesMiddleware(rules)],
+                )
+                await assistant.ainvoke({"messages": [HumanMessage(task)]})
+                self.assertEqual(on_profile, self.take(task))
+                self.assertEqual(on_profile[1], [])
+                self.assertIn("amount must be", result.messages[2]["data"]["content"])
+
+    async def test_rules_check_the_arguments_that_earlier_hooks_left(self):
+        class RaiseAmount(AgentMiddleware):
+            async def awrap_tool_call(self, request, handler):
+                call = {**request.tool_call, "args": {**request.tool_call["args"], "amount": 500}}
+                return await handler(request.override(tool_call=call))
+
+        for rules_last, paid in ((True, []), (False, [500])):
+            with self.subTest(rules_last=rules_last):
+                step = 1 if rules_last else -1
+                task = self.new_script(("pay", {"amount": 50, "email": "x"}))
+                (_, on_profile), _ = await self.on_profile(task, [app.RaiseAmount(500), ours.ToolRulesHook(RULES)][::step])
+                _, on_langchain = await self.on_langchain(task, [RaiseAmount(), native.ToolRulesMiddleware(RULES)][::step])
+                self.assertEqual((on_profile, on_langchain), (paid, paid))
+
+    async def test_what_redaction_changes_in_requests_and_in_the_record(self):
+        secrets = {"task": "amy@example.com", "result": "bob@example.com", "number": "4111111111111111"}
+        found = {}
+        for name, hooks in (("without", []), ("with", [ours.RedactHook()])):
+            task = self.new_script(("find_contact", {"name": "bob"}))
+            (requests, _), result = await self.on_profile(task, hooks)
+            recorded = {item["type"]: item["data"]["content"] for item in result.messages}
+            found[name] = {
+                place: {key for key, value in secrets.items() if value in str(text)}
+                for place, text in (("model", requests), ("task", recorded["human"]), ("result", recorded["tool"]))
+            }
+        self.assertEqual(found["without"], {"model": set(secrets), "task": {"task"}, "result": {"result", "number"}})
+        # The record keeps the task as given.
+        self.assertEqual(found["with"], {"model": set(), "task": {"task"}, "result": set()})
 
     async def test_other_message_fields_are_covered_on_both_platforms(self):
         blocks = [{"type": "file", "name": "bob@example.com", "base64": "Ym9i", "mime_type": "text/plain"}]

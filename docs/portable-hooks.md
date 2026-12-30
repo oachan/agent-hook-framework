@@ -27,11 +27,34 @@ assistant = agent.profile(
 )
 ```
 
-執行前先安裝套件，並讓 Worker 載入接合層：
+同一份設定也可以用在 LangChain：
+
+```python
+from langchain.agents import create_agent
+from portable_hooks.adapters.langchain import PromptMiddleware, RedactMiddleware, ToolRulesMiddleware
+
+assistant = create_agent(
+    model, tools=[pay],
+    middleware=[
+        RedactMiddleware(patterns={"employee": r"EMP-\d+"}),
+        PromptMiddleware([{"text": "付款前先向使用者確認。", "tool": "pay"}]),
+        ToolRulesMiddleware([{"tool": "pay", "argument": "amount", "max": 100, "reason": "單筆上限是 100。"}]),
+    ],
+)
+```
+
+使用 `agent.profile()` 前先安裝套件，並讓 Worker 載入接合層：
 
 ```sh
 uv pip install -e packages/portable_hooks
 uv run --no-sync python -m agent_hook_framework.worker --app 你的模組 --app portable_hooks.adapters.agent_profile
+```
+
+核心函式可以單獨試用，不需要服務或其他套件：
+
+```sh
+PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import redact; print(redact("請寄到 bob@example.com"))'
+# 請寄到 [REDACTED_EMAIL]
 ```
 
 ## 缺少權限時拒絕啟用
@@ -71,9 +94,28 @@ JSON 格式的文字會先解析再遮蔽，結果仍是有效的 JSON，但空�
 
 - 遮蔽只認得固定格式，抓不到姓名與地址，也不處理 system prompt、圖片與檔案的內容，以及模型的推理內容。不能當成唯一的個資保護。
 - 模型看不到遮蔽前的內容，所以無法把原始 Email 或卡號填進工具參數。
-- `ToolRulesHook` 檢查的是當下的參數，要放在會修改參數的 Hook 後面。規則裡的參數沒有提供或型別不對時，一律拒絕。
+- `ToolRulesHook` 檢查的是當下的參數，要放在會修改參數的 Hook 後面，否則改寫後的參數不會再檢查。規則裡的參數沒有提供或型別不對時，一律拒絕。
 - Hook 出錯時，平台可能選擇放行。權限仍要由工具或後端把關。
 - token 數由文字估算，不含圖片、system prompt 與工具定義。
+
+## 重跑驗證
+
+核心邏輯與模擬平台的測試不需要服務：
+
+```sh
+PYTHONPATH=tests python3 -m unittest -v test_portable_hooks
+```
+
+兩個環境的對照需要 Docker：
+
+```sh
+docker compose up -d
+uv sync --locked --extra runtime --extra deepagents --extra temporal --extra mcp
+set -a; . ./dev.env; set +a
+PYTHONPATH=tests uv run --no-sync python -m unittest -v test_portable_hooks_runtime
+```
+
+模型是腳本替身，資料都是合成的。
 
 ## 新增平台
 
