@@ -2,7 +2,7 @@
 
 對應 [issue #8](https://github.com/oachan/agent-hook-framework/issues/8)「研究與實驗」第 3 項。
 
-結論：只靠前後 Hook 無法完整保留 wrap 語義。`ToolRetryMiddleware` 這類「重複呼叫單一工具」的 middleware 可以原封不動放進 Tool，呼叫次數、副作用與最後的錯誤訊息都和原生相同。需要暫停、圖狀態或 `Command` 的工具則應保留原 runtime。
+結論：只靠前後 Hook 無法完整保留 wrap 語義。`ToolRetryMiddleware` 這類「重複呼叫單一工具」的 middleware 可以原封不動放進 Tool，呼叫次數、副作用與最後的錯誤訊息都和原生相同。需要暫停、圖狀態或 `Command` 的工具則應保留原 runtime。包住模型呼叫的 middleware 可以放進註冊的模型，備援模型值得這樣做，重試則不需要。
 
 ## 做法
 
@@ -78,6 +78,26 @@
 | 中斷 | 整個委派是一個步驟，只嘗試一次。中途中斷時結果未知，已完成的內層呼叫無法接續 | 程式推論 |
 | 部署 | Worker 要安裝並鎖定 Deep Agents 版本 | 程式推論 |
 
+## 包住模型呼叫的 middleware
+
+Tool 包不到外層的模型呼叫，但 `@agent.model` 註冊的模型可以。實驗寫一個約 25 行的模型包裝，在裡面執行未修改的 `ModelRetryMiddleware` 與 `ModelFallbackMiddleware`，Agent 迴圈不變。
+
+| 情況 | 做法 | 模型呼叫 | before／after | 結果 |
+| --- | --- | --- | --- | --- |
+| 前兩次失敗 | 原生重試 | 3 | 3／1 | 成功 |
+| | 重試放進模型 | 3 | 1／1 | 成功 |
+| | 不用 middleware | 3 | 3／1 | 成功，由 Temporal 重試 |
+| 持續失敗 | 原生重試 | 3 | 3／0 | 錯誤訊息成為答案 |
+| | 重試放進模型 | 3 | 1／1 | 錯誤訊息成為答案 |
+| | 重試放進模型，`on_failure="error"` | 9 | 3／0 | `ModelFailed`，兩層重試相乘 |
+| | 不用 middleware | 3 | 3／0 | `ModelFailed` |
+| 主模型持續失敗 | 原生備援 | 主 1、備援 1 | 2／1 | 成功 |
+| | 備援放進模型 | 主 1、備援 1 | 1／1 | 成功 |
+
+- **重試不必再包**：執行環境已經會重試模型步驟。預設的 `on_failure="continue"` 還會讓失敗看起來像正常答案。
+- **備援有用，但 Hook 不知道換了模型**：Hook 依主模型的能力準備請求。實測主模型支援圖片、備援不支援時，Hook 只看到前者。備援模型的能力應與主模型相同。
+- **`Command` 會遺失**：原生的 middleware 可以在模型或工具回應時一併修改圖狀態。封裝後模型的回答與工具的結果都還在，狀態修改沒有地方存放。
+
 ## 判定
 
 | 行為 | 判定 | 最低需求 |
@@ -87,8 +107,10 @@
 | 跳過並回傳替代結果 | 完整保留 | middleware 放進 Tool，或 Hook 加替身工具 |
 | 一個 middleware 套用到所有工具 | 部分保留 | 每個工具都要各自包裝 |
 | 工具內暫停與恢復 | 無法保留 | 原 runtime 與持久 checkpoint |
-| 讀寫圖狀態、回傳 `Command` | 未驗證 | 推論需要原 runtime，因為 Tool 內沒有圖狀態 |
-| 包住模型呼叫的 middleware | 未驗證 | 本實驗只測工具呼叫。Tool 包不到外層模型呼叫 |
+| 回傳 `Command` 修改圖狀態 | 無法保留 | 原 runtime。訊息內容可以保留 |
+| 讀取圖狀態 | 未驗證 | 推論需要原 runtime，因為 Tool 與模型內沒有圖狀態 |
+| 模型失敗時換備援 | 部分保留 | middleware 放進註冊的模型。Hook 只看到主模型 |
+| 模型重試 | 部分保留 | 同上，但建議直接用執行環境的重試 |
 
 ## 給執行環境的建議
 
@@ -104,9 +126,9 @@
 
 ```sh
 uv sync --locked --extra runtime --extra deepagents
-PYTHONPATH=tests uv run --no-sync python -m unittest -v test_wrap_runtime
+PYTHONPATH=tests uv run --no-sync python -m unittest -v test_wrap_runtime test_experiments_runtime
 ```
 
 輸出中的 traceback 是刻意製造的失敗，以最後的 `OK` 為準。
 
-[封裝與 Hook](../tests/wrap_app.py) · [測試](../tests/test_wrap_runtime.py)
+[封裝與 Hook](../tests/wrap_app.py) · [測試](../tests/test_wrap_runtime.py) · [模型 middleware 的封裝](../tests/experiment_app.py) · [測試](../tests/test_experiments_runtime.py)

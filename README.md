@@ -51,4 +51,4 @@ uv run --no-sync python -m agent_hook_framework.examples.order_support.run --sho
 | 沿用 Deep Agents middleware，或在本機執行 Deep Agents | [Deep Agents 整合](docs/middleware.md) |
 | 修改本專案、執行測試 | [開發說明](docs/development.md) |
 
-研究與歷史紀錄：[技能目錄與按需載入實驗](docs/skills-experiment.md) · [六項能力的移植盤點](docs/portability-inventory.md) · [wrap middleware 封裝實驗](docs/wrap-experiment.md) · [第一階段完成紀錄](docs/plan.md)
+研究與歷史紀錄：[技能目錄與按需載入實驗](docs/skills-experiment.md) · [六項能力的移植盤點](docs/portability-inventory.md) · [wrap middleware 封裝實驗](docs/wrap-experiment.md) · [對話壓縮、Memory 與子 Agent 實驗](docs/capability-experiments.md) · [第一階段完成紀錄](docs/plan.md)

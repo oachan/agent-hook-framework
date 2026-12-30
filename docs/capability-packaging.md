@@ -67,10 +67,16 @@ uv run --no-sync python -m agent_hook_framework.examples.on_demand_skills.two_ag
 | 圖文轉換 | 足夠 | 不需要 | 最終模型的能力資訊 | 已實測 |
 | 工具排除 | 隱藏並攔截 | 可自行拒絕 | 無 | 已實測 |
 | 人工審批 | 只能拒絕 | 不足 | 暫停、保存待審參數與恢復 | 已實測拒絕，恢復需流程控制 |
-| Memory | 注入快照 | 更新記憶 | 跨任務儲存 | 推論 |
-| TodoList | 顯示清單 | 更新清單 | 跨輪狀態 | 推論 |
-| Summarization | 裁切當次請求 | 不適用 | 額外模型呼叫與改寫保存的歷史 | 推論 |
-| SubAgent | 不足 | 委派入口 | 子任務執行與隔離 | 推論 |
+| TodoList | 重複最新清單 | 更新清單 | 無，清單取自對話紀錄。跨任務沿用才需要儲存 | 已實測，[`todos()`](usage.md#待辦清單) |
+| Summarization，模型寫摘要 | 提醒並裁切當次請求 | 收下摘要 | 無，但模型可以不理會提醒 | 已實測，[`compaction()`](usage.md#壓縮長對話) |
+| Summarization，自動產生 | 裁切當次請求 | 不需要 | 摘要模型，以及保存摘要與截斷位置的儲存 | 已實測 |
+| Memory | 顯示記憶 | 更新記憶 | 跨任務儲存，以及經過驗證的使用者或專案範圍 | 已實測 |
+| SubAgent | 列出子 Agent | 委派入口 | 中斷後重新等待子任務的方法 | 已實測，含中斷 |
+| 模型重試與備援 | 不足 | 不適用 | 放進註冊的模型，見 [wrap 實驗](wrap-experiment.md#包住模型呼叫的-middleware) | 已實測 |
+
+已實測的項目見[技能實驗](skills-experiment.md)、[移植盤點](portability-inventory.md)與[能力實驗](capability-experiments.md)，模型都是固定腳本。
+
+狀態只屬於單次任務時，可以讓模型把它寫在 Tool 參數裡，再由 Hook 從對話紀錄取回，不需要儲存服務。`compaction()` 與 `todos()` 都用這個方法。
 
 ## 做成套件交給其他專案
 
@@ -126,17 +132,36 @@ uv pip install dist/*.whl 'agent-hook-framework[runtime]' --find-links dist
 
 - **只改寫模型看到的內容**：打包成 Hook。
 - **資料固定，需要時才取用**：打包成 Hook 加 Tool，例如 `skills()`。
+- **狀態只屬於單次任務**：打包成 Hook 加 Tool，狀態放在對話紀錄，例如 `compaction()`。
 - **重試或跳過單一工具**：把原本的 middleware 放進 Tool。
+- **模型失敗時換備援模型**：把 middleware 放進註冊的模型。
 - **需要暫停與恢復、委派、跨任務對話或圖狀態**：保留原 runtime，不建議移植。
 
-| 做法 | 作者要改的程式 | 接收者要做的事 | 執行期依賴 | 額外模型呼叫 | 維護（推論） |
+| 做法 | 作者要改的程式 | 接收者要做的事 | 執行期依賴 | 額外模型呼叫 | 維護 |
 | --- | --- | --- | --- | --- | --- |
 | 直接打包資源，用 `skills()` | 加一個入口函式，技能檔不改 | 安裝套件、Worker 加 `--app`、提供模型 | `runtime` extra | 與原生相同，讀一份全文或附檔多一輪 | 技能改版要重新發佈，兩端一起更新 |
 | middleware 放進 Tool | 每個工具各包一層 | 同上 | 另加提供該 middleware 的套件 | 無 | 升級該套件後重跑對照 |
+| middleware 放進註冊的模型 | 寫一層模型包裝，每個模型各註冊一次 | 同上 | 另加提供該 middleware 的套件 | 重試與備援只在失敗時增加 | 同上 |
 | Tool 內執行原 runtime | 寫委派 Tool。要恢復須自備 checkpointer | 同上，內層 Hook 另外掛 | 另加 Deep Agents | 實測案例由 2 次變成 4 次 | 兩個 runtime 各自升級與除錯 |
 | 具名 adapter `from_middleware()` | 不改 middleware | 自行呼叫 Dispatcher，**不能**掛到 `agent.profile()` | 鎖定 Deep Agents 0.7.53 | 無 | 使用內部函式，每次升級都要重跑對照 |
 
-呼叫次數來自[技能實驗](skills-experiment.md)與 [wrap 實驗](wrap-experiment.md)，模型是固定腳本。沒有量測 token、延遲與維護工時。哪些能力需要附帶服務，見[移植盤點](portability-inventory.md)。
+呼叫次數來自[技能實驗](skills-experiment.md)與 [wrap 實驗](wrap-experiment.md)，模型是固定腳本。沒有量測真實 token、延遲與維護工時。哪些能力需要附帶服務，見[移植盤點](portability-inventory.md)。
+
+### 維護成本量測
+
+以一次實際升級量測：Deep Agents 0.7.53 升到 0.7.58，LangChain 1.7.0 升到 1.7.1，`langchain-core` 1.9.5 升到 1.9.8，`langchain-anthropic` 1.9.1 升到 1.9.3。升級只在副本進行，本專案的版本沒有改變。
+
+| 做法 | 接合程式（非空白行） | 升級時要改的程式 |
+| --- | --- | --- |
+| 直接打包資源 | 11 行，整個套件入口 | 0 |
+| `compaction()` 與 `todos()` | 不使用 Deep Agents | 0 |
+| middleware 放進 Tool | 共用 11 行，每個工具再加約 9 行 | 0 |
+| middleware 放進註冊的模型 | 共用 25 行，每個模型再加約 3 行 | 0 |
+| 具名 adapter 與本機 Deep Agents | 約 560 行 | 1 個檔案，2 個版本號 |
+
+- 不改任何程式就跑完整測試，出現 71 筆失敗（含子測試）。全部來自 adapter 與本機 Deep Agents 的版本檢查，它會先拒絕未驗證的版本。
+- 改完上述 2 個版本號，以及測試中的 1 個版本號後，完整測試通過，沒有發現行為差異。
+- 這是同一個次版本內的一次升級，不能推論大版本也一樣。維護工時沒有量測。
 
 ## 重跑
 
