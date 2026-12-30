@@ -48,13 +48,29 @@ tools = [skills.read_tool()]
 - Tool 能帶每個 Profile 各自的設定。若 Tool 只是全域函式，無法套用不同的允許清單。
 - `after_tool` 能改寫回傳模型的結果，且平台在此之前不記錄原始輸出。
 
-尚未執行：真實模型的 C、D 對照（含 token 與誤用率），以及圖文轉換、工具排除、人工審批三個邊界案例。
+尚未執行：真實模型的 C、D 對照（含 token 與誤用率），以及在真平台重跑下列邊界案例。
+
+## 邊界案例
+
+同一個測試替身，模型固定要求被限制的工具。
+
+| 案例 | 模擬結果 | 判定 |
+| --- | --- | --- |
+| 圖文轉換 | 文字模型收到替代文字，多模態模型收到原圖，兩者都與原生 middleware 送出的內容相同，歷史保留原圖 | Hook 足夠，前提是可改寫訊息並看得到最終模型能力 |
+| 圖文轉換，Hook 唯讀 | 原圖仍送給文字模型 | 需平台補足 |
+| 圖文轉換，缺模型能力資訊 | Hook 報錯，模型不會被呼叫 | 需平台補足 |
+| 工具排除，只隱藏宣告 | 模型仍可硬呼叫：工具進入 1 次，寫入 1 次 | 隱藏不等於授權 |
+| 工具排除，`before_tool` 攔截 | 進入 0 次，寫入 0 次，以同一 call ID 回傳錯誤 | Hook 足夠，前提是平台把 Hook 的拒絕轉成工具錯誤 |
+| 工具排除，Tool 自行拒絕 | 進入 1 次，寫入 0 次 | Tool 足夠防止寫入，但不等於攔截 |
+| 人工審批 | Hook 能拒絕執行（進入 0 次），但任務隨即結束，沒有可供核准後恢復的狀態 | 需平台提供暫停、保存待審參數與恢復。拒絕不等於審批 |
+
+原生審批的暫停、修改與恢復由[既有測試](../tests/test_local_agent.py)驗證。
 
 ## 重跑
 
 ```sh
 uv sync --locked --extra deepagents
-PYTHONPATH=src:tests .venv/bin/python -m unittest -v test_skills
+PYTHONPATH=src:tests .venv/bin/python -m unittest -v test_skills test_boundaries
 ```
 
-[實作](../src/agent_hook_framework/skills.py) · [測試](../tests/test_skills.py) · [測試替身](../tests/profile_double.py)
+[實作](../src/agent_hook_framework/skills.py) · [主實驗測試](../tests/test_skills.py) · [邊界測試](../tests/test_boundaries.py) · [測試替身](../tests/profile_double.py)

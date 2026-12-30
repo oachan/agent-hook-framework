@@ -33,18 +33,21 @@ class Trace:
 
 
 class ProfileDouble:
-    def __init__(self, model, *, hooks=(), tools=(), system_prompt="Answer briefly."):
+    def __init__(
+        self, model, *, hooks=(), tools=(), system_prompt="Answer briefly.", model_name="stub", capabilities=None,
+    ):
         self._model = model
+        self._model_name, self._capabilities = model_name, capabilities or {}
         self._dispatcher = HookDispatcher(hooks)
         self._tools = {_name(tool): tool for tool in tools}
         self._schemas = tuple(_schema(name, tool) for name, tool in self._tools.items())
         self._system = {"type": "system", "data": {"content": system_prompt}}
 
-    async def run(self, task: str) -> Trace:
+    async def run(self, task: str | list) -> Trace:
         trace = Trace(history=[{"type": "human", "data": {"content": task}}])
         for turn in range(MAX_TURNS):
             request = await self._dispatcher.before_model(ModelRequestContext(
-                "stub", {}, tuple(trace.history), system_message=self._system, tools=self._schemas,
+                self._model_name, self._capabilities, tuple(trace.history), system_message=self._system, tools=self._schemas,
                 invocation_id=f"model-{turn}",
             ))
             trace.requests.append(deepcopy(request))
@@ -60,18 +63,19 @@ class ProfileDouble:
             if turn + 1 == MAX_TURNS:
                 return trace
             for call in response.tool_calls:
-                content, status = await self._call_tool(trace, call)
+                content, status = await self._call_tool(trace, call, response.model)
                 trace.history.append({"type": "tool", "data": {
                     "content": content, "name": call["name"], "tool_call_id": call["id"], "status": status,
                 }})
         return trace
 
-    async def _call_tool(self, trace, call):
+    async def _call_tool(self, trace, call, model):
         if call["name"] not in self._tools:
             return f"Error: {call['name']} is not a valid tool.", "error"
         try:
             request = await self._dispatcher.before_tool(ToolRequestContext(
                 call["args"], tool_name=call["name"], tool_call_id=call["id"], invocation_id=call["id"],
+                model=model,
             ))
             trace.tool_entries.append((request.tool_name, request.arguments))
             result = self._tools[request.tool_name](**request.arguments)
@@ -79,7 +83,7 @@ class ProfileDouble:
             trace.raw_results.append(result)
             response = await self._dispatcher.after_tool(ToolResponseContext(
                 result, tool_name=request.tool_name, tool_call_id=request.tool_call_id,
-                invocation_id=request.invocation_id,
+                invocation_id=request.invocation_id, model=model,
             ))
         except Exception as exc:
             return f"Error: {exc}", "error"
