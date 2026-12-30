@@ -35,9 +35,9 @@ uv run --no-sync python -m agent_hook_framework.examples.on_demand_skills.two_ag
 | --- | --- |
 | 設定 | `source`：技能目錄或 `Skills`。`only`：允許清單，省略時允許整個來源 |
 | 提供的行為 | 每次請求加入一份技能名稱與描述；模型需要時才讀全文；拒絕清單外的技能 |
-| 掛點與工具 | `before_model`（目錄）、`read_skill` Tool（讀取與授權） |
+| 掛點與工具 | `before_model`（目錄）、`read_skill` Tool（讀取全文與附檔、授權） |
 | 狀態範圍 | 無跨任務狀態。技能在建立 profile 時固定，隨每次任務存進 PostgreSQL |
-| 限制 | 只讀 `SKILL.md` 本文，不含附檔 |
+| 限制 | 附檔只支援 100 KB 以內的 UTF-8 文字檔，一次傳回整份，不執行腳本 |
 
 ## 五組對照
 
@@ -63,7 +63,7 @@ uv run --no-sync python -m agent_hook_framework.examples.on_demand_skills.two_ag
 
 | 功能 | Hook | Tool | 還缺什麼 | 依據 |
 | --- | --- | --- | --- | --- |
-| Skills | 目錄 | 讀取與授權 | 附檔需要檔案存取 | 已實測 |
+| Skills | 目錄 | 讀取全文與附檔、授權 | 圖片與執行腳本需要檔案存取或執行環境 | 已實測文字附檔，其餘為推論 |
 | 圖文轉換 | 足夠 | 不需要 | 最終模型的能力資訊 | 已實測 |
 | 工具排除 | 隱藏並攔截 | 可自行拒絕 | 無 | 已實測 |
 | 人工審批 | 只能拒絕 | 不足 | 暫停、保存待審參數與恢復 | 已實測拒絕，恢復需流程控制 |
@@ -72,11 +72,59 @@ uv run --no-sync python -m agent_hook_framework.examples.on_demand_skills.two_ag
 | Summarization | 裁切當次請求 | 不適用 | 額外模型呼叫與改寫保存的歷史 | 推論 |
 | SubAgent | 不足 | 委派入口 | 子任務執行與隔離 | 推論 |
 
+## 做成套件交給其他專案
+
+對應 [issue #8](https://github.com/oachan/agent-hook-framework/issues/8)。[`examples/order_skills`](../examples/order_skills) 把一個 Deep Agents 格式的技能目錄（含附檔）做成 Python 套件。
+
+**作者**
+
+| 項目 | 做法 |
+| --- | --- |
+| 技能目錄 | `SKILL.md` 與文字附檔原樣放進套件，內文的相對路徑不必修改 |
+| 入口 | 一個回傳能力的函式，例如 `order_skills(only=[...])` |
+| 註冊 | 套件匯入 `agent_hook_framework.skills`，Worker 就能用 `--app order_skills` 載入 |
+| 依賴 | `agent-hook-framework[runtime]`，不需要 Deep Agents |
+| 狀態與清理 | 無跨任務狀態。技能內容會隨每次任務存進 PostgreSQL，目前沒有自動清理 |
+
+隱藏檔（例如 `.env`）與 `__pycache__` 不會載入。非文字檔與超過 100 KB 的檔案會略過，並記錄警告。
+
+**接收者**
+
+```python
+from order_skills import order_skills
+
+support = agent.profile(name="support", **order_skills(only=["order_summary"]))
+refunds = agent.profile(name="refunds", **order_skills(only=["refund_policy"]))
+```
+
+不需要複製原專案，也不需要知道內部的 Hook 與 Tool。仍需完成兩件事：在 Worker 加上 `--app order_skills`，以及提供自己的模型。應用端與 Worker 都要安裝這個套件。
+
+在乾淨環境重跑（先在專案根目錄啟動服務並載入 `dev.env`）：
+
+```sh
+uv build --wheel -o /tmp/order-demo/dist .
+uv build --wheel -o /tmp/order-demo/dist examples/order_skills
+cp examples/order_skills/receiver.py /tmp/order-demo/
+cd /tmp/order-demo
+uv venv
+uv pip install dist/*.whl 'agent-hook-framework[runtime]' --find-links dist
+.venv/bin/python -m agent_hook_framework.worker --app order_skills --app agent_hook_framework.examples.on_demand_skills.capabilities
+```
+
+另一個終端機載入 `dev.env` 後，在 `/tmp/order-demo` 執行 `.venv/bin/python receiver.py`。`support` 會先讀指引再讀附檔，`refunds` 要求 `order_summary` 時會被拒絕。
+
+| 與原生 Deep Agents 對照 | 結果 | 依據 |
+| --- | --- | --- |
+| 依相對路徑讀附檔 | 內容相同。原生保留檔頭並加行號，這裡另外列出附檔清單 | 已實測 |
+| 其他 Agent 的技能與附檔 | 拒絕，不回傳內容，也不透露檔名 | 已實測封裝端 |
+| 乾淨環境安裝，掛到兩個 Agent | 可執行，環境中沒有 Deep Agents | 已實測 |
+| 圖片、分段讀取、執行腳本 | 不支援 | 未移植 |
+
 ## 重跑
 
 ```sh
 uv sync --locked --extra runtime --extra deepagents --extra temporal
-PYTHONPATH=tests uv run --no-sync python -m unittest -v test_capabilities
+PYTHONPATH=tests uv run --no-sync python -m unittest -v test_capabilities test_packaged_harness
 # 完整流程：先啟動服務並載入 dev.env
 PYTHONPATH=tests uv run --no-sync python -m unittest -v test_skills_runtime
 ```

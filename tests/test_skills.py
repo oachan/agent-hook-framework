@@ -16,7 +16,7 @@ from pydantic import PrivateAttr
 
 from agent_hook_framework import HookDispatcher, ModelRequestContext, ToolResponseContext, agent
 from agent_hook_framework.integrations.deepagents import create_local_agent
-from agent_hook_framework.skills import FilterResultHook, ReadSkill, Skill, SkillCatalogHook, Skills
+from agent_hook_framework.skills import MAX_FILE_BYTES, FilterResultHook, ReadSkill, Skill, SkillCatalogHook, Skills
 from profile_double import ProfileDouble
 
 MARKER = "FMT-7Q2X"
@@ -239,6 +239,39 @@ class SkillDefinitionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "description"):
             Skill("a", "", "text")
         self.assertNotIn(MARKER, repr(ORDER))
+
+    async def test_supporting_files_are_read_by_relative_path_and_nothing_else_is_reachable(self):
+        skill = Skill("report", "Write reports", "See reference/codes.md.", {"reference/codes.md": f"Use {MARKER}."})
+        library = Skills([skill, PAYROLL])
+        read = library.select("report").read_tool()
+        self.assertEqual(ReadSkill(**json.loads(json.dumps(vars(read)))), read)
+        self.assertNotIn(MARKER, repr(skill) + repr(read) + await read("report"))
+        self.assertIn("Supporting files: reference/codes.md", await read("report"))
+        for path in ("reference/codes.md", "./reference/codes.md"):
+            self.assertEqual(await read("report", path), f"Use {MARKER}.")
+        for path in ("../payroll/SKILL.md", "/etc/hostname", "codes.md", ""):
+            with self.subTest(path=path), self.assertRaisesRegex(agent.ToolError, "Available files: SKILL.md, ref"):
+                await read("report", path)
+        with self.assertRaisesRegex(agent.ToolError, "'payroll' is not available"):
+            await read("payroll", "SKILL.md")
+        for path in ("/a.md", "../a.md", "a/../b.md", "SKILL.md"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "plain path"):
+                Skill("report", "x", "x", {path: "x"})
+
+    def test_directory_loading_keeps_text_and_warns_about_the_rest(self):
+        with tempfile.TemporaryDirectory() as root:
+            for path, data in (
+                ("SKILL.md", b"---\nname: report\ndescription: d\n---\nx"), ("reference/codes.md", b"codes"),
+                ("logo.png", b"\x89PNG\xff"), ("data.bin", b"a\0b"), ("big.txt", b"x" * (MAX_FILE_BYTES + 1)), (".env", b"KEY=1"),
+                ("__pycache__/a.txt", b"x"),
+            ):
+                file = Path(root, "report", path)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+            with self.assertLogs("agent_hook_framework.skills", "WARNING") as logs:
+                (skill,) = Skills.from_directory(root)
+        self.assertEqual(skill.files, {"reference/codes.md": "codes"})
+        self.assertEqual([Path(record.args[0]).name for record in logs.records], ["big.txt", "data.bin", "logo.png"])
 
     def test_skill_directories_load_and_report_the_bad_file(self):
         with tempfile.TemporaryDirectory() as root:

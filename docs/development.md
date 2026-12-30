@@ -8,6 +8,7 @@
 | [`examples/order_support/`](../src/agent_hook_framework/examples/order_support) | `agent.profile()` 的訂單範例 |
 | [`examples/on_demand_skills/`](../src/agent_hook_framework/examples/on_demand_skills) | 技能按需載入的範例 |
 | [`examples/`](../src/agent_hook_framework/examples) 其他檔案 | 第一階段的實驗 Workflow、Worker 與 Hook |
+| [`examples/order_skills/`](../examples/order_skills) | 可安裝的技能套件範例 |
 | [`main.py`](../main.py) | 本機 Deep Agents 示範，不需要 Docker |
 | [`tests/`](../tests) | 測試 |
 
@@ -45,7 +46,7 @@ PYTHONPATH=tests uv run --no-sync python -m unittest -v test_core
 | --- | --- |
 | Hook Core | `test_core` |
 | Profile 檢查與執行 | `test_agent_profile`、`test_agent_runtime` |
-| 能力、技能與邊界案例 | `test_capabilities`、`test_skills`、`test_boundaries`、`test_skills_runtime` |
+| 能力、技能與邊界案例 | `test_capabilities`、`test_packaged_harness`、`test_skills`、`test_boundaries`、`test_skills_runtime` |
 | Deep Agents adapter | `test_deepagents_adapter`、`test_middleware_compatibility`、`test_history_repair`、`test_session_memory` |
 | 本機 Deep Agents | `test_local_agent` |
 | 實驗 Worker | `test_temporal_integration` |

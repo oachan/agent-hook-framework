@@ -1,0 +1,10 @@
+[project]
+name = "order-skills"
+version = "0.1.0"
+description = "Example: skills packaged as one capability for agent.profile()"
+requires-python = ">=3.11"
+dependencies = ["agent-hook-framework[runtime]"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -42,7 +42,7 @@ A–D、無權限技能、並行隔離與結果過濾另在自建 MVP（真實 T
 
 ### 與原生的差異
 
-- 原生用 `read_file` 讀路徑，可分段讀取，也能讀技能附帶的檔案。`ReadSkill` 只回傳 `SKILL.md` 本文，不含檔頭。
+- 原生用 `read_file` 讀路徑，可分段讀取，也能讀圖片。`ReadSkill` 依技能名稱與相對路徑回傳整份文字，`SKILL.md` 不含檔頭。附檔對照見[能力封裝](capability-packaging.md#做成套件交給其他專案)。
 - 原生的技能來自 backend，可依 session 變動。這裡在建立 Profile 時固定。
 - 未提供原生的固定載入技能與隨技能開放工具。
 
