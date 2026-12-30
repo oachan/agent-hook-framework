@@ -278,7 +278,7 @@ print(result.text)
 ```
 
 - `only` 限定掛載的工具，省略時載入該憑證能看見的全部工具。實際授權由 Server 檢查。
-- `repeatable` 只列出重複執行也安全的工具。寫入回覆遺失或工具清單在寫入後改變時，先向 Server 查證結果再決定是否重送，見[已知限制 #23](https://github.com/oachan/agent-hook-framework/issues/23)。
+- `repeatable` 只列出重複執行也安全的工具。收到 `RunOutcomeUnknown` 時，先向 Server 查證執行結果，再決定是否重送。
 - `mcp_tools()` 讀取當下的清單。要更新工具，請重新呼叫它並建立新 Profile。同名工具可用 `prefix` 區分。
 
 可直接執行的本機 Server、Worker 和應用範例見 [MCP 試跑](mcp.md#試跑)。

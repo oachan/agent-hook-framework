@@ -18,6 +18,7 @@ import runtime_app as app
 from langchain_core.messages import AIMessage
 from mcp import Client
 from mcp.client.oauth import BearerAuth
+from mcp_types import INVALID_PARAMS, METHOD_NOT_FOUND
 
 from agent_hook_framework import agent
 from agent_hook_framework.capabilities import combine
@@ -151,7 +152,7 @@ class McpRunTests(McpTestCase):
         forged = (await mcp_tools(self.writer, only=["cancel_order"]))["tools"]
         forged[0].config["server"] = self.reader
         result = await agent.profile(tools=forged).run(self.ask("cancel_order", order_id="B456"))
-        self.assertIn("refused the call", result.text)
+        self.assertIn("does not offer cancel_order", result.text)
         self.assertNotIn("高雄市", str(result.messages))
         self.assertNotIn("B456", self.server.writes)
 
@@ -186,7 +187,7 @@ class McpRunTests(McpTestCase):
             key = self.ask("cancel_order", order_id="A123")
             result = await assistant.run(key)
             listed[name] = [(t["function"]["name"], t["function"]["description"]) for t in app.REQUESTS[key][0][1]["tools"]]
-            self.assertIn("Unknown tool" if name == "old" else "not available", result.text)
+            self.assertIn("does not offer cancel_order" if name == "old" else "not available", result.text)
         self.assertEqual([name for name, _ in listed["old"]], ["lookup_order", "get_receipt", "cancel_order"])
         self.assertEqual([name for name, _ in listed["new"]], ["lookup_order", "get_receipt", "extra"])
         self.assertEqual((listed["old"][0][1], listed["new"][0][1]), ("查詢一筆訂單的狀態與地址。", "Changed."))
@@ -205,6 +206,18 @@ class McpRunTests(McpTestCase):
         with self.assertRaises(agent.ToolFailed):
             await assistant.run(self.ask("lookup_order", order_id="A123"))
         self.assertEqual(self.server.calls["lookup_order"], 3)
+
+    async def test_a_write_whose_tool_then_disappears_is_reported_as_unknown(self):
+        tools = list(self.server.tools)
+        for code in (INVALID_PARAMS, METHOD_NOT_FOUND):
+            self.server.calls.clear()
+            self.server.writes.clear()
+            self.server.tools[:] = tools
+            assistant = await self.profile(self.writer)
+            with self.subTest(code), patch.object(self.server, "_run", side_effect=self.write_then_remove(code)):
+                with self.assertRaises(agent.RunOutcomeUnknown):
+                    await assistant.run(self.ask("cancel_order", order_id="A123"))
+                self.assertEqual((self.server.calls["cancel_order"], self.server.writes), (1, ["A123"]))
 
     async def test_a_write_without_a_reply_happens_once_and_is_reported_as_unknown(self):
         quick = self.register("TEST_MCP_WRITER", timeout=1)

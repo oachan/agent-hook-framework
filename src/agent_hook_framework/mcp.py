@@ -198,7 +198,9 @@ class _Runner:
         self._server, self._protocol = server, tool.config["protocol"]
         _client(self._server, self._protocol)  # Reports a missing token before anything runs.
         self._name, self._remote, self._idempotent = tool.name, tool.config["tool"], tool.idempotent
-        self._sends_headers = "x-mcp-header" in json.dumps(tool.parameters)
+        # A write is only sent when the server still offers it, because an error afterwards proves nothing.
+        # The SDK also takes the headers of a tool from its listing.
+        self._lists_first = not tool.idempotent or "x-mcp-header" in json.dumps(tool.parameters)
         self._validator = validator_for(tool.parameters, default=jsonschema.Draft202012Validator)(
             tool.parameters, registry=referencing.Registry(),  # Without a registry, jsonschema may fetch a reference.
         )
@@ -212,17 +214,18 @@ class _Runner:
 
     async def call(self, arguments: dict[str, Any]) -> Any:
         failure = result = None
-        sent = False
+        connected = sent = False
         try:
             async with asyncio.timeout(None) as closing, _client(self._server, self._protocol) as client:
+                connected = True
                 try:
-                    if self._sends_headers:
-                        await _list(client)  # The SDK takes the headers of a tool from its listing.
+                    if self._lists_first and self._remote not in [tool.name for tool in await _list(client)]:
+                        raise ToolError(f"The MCP server does not offer {self._remote} to this agent. The tool was not run.")
                     sent = True
                     # Not client.call_tool(): it may send the call again when the server asks for headers or input.
                     result = await client.session.call_tool(self._remote, arguments, allow_input_required=True)
                 except Exception as exc:
-                    failure = await self._classify(client, exc) if sent else exc
+                    failure = self._classify(exc) if sent else exc
                 closing.reschedule(asyncio.get_running_loop().time() + CLOSE_TIMEOUT)
         except Exception as exc:
             # A failure while closing does not change what is already known about the call.
@@ -230,14 +233,15 @@ class _Runner:
         if failure is not None:
             if isinstance(failure, AuthorizationRequiredError):
                 raise ToolError("The MCP server refused the credentials of this agent. The tool was not run.") from failure
-            if not sent:
-                raise ToolNotRun(f"cannot connect to the MCP server: {_describe(failure)}") from failure
+            if not sent and not isinstance(failure, ToolError):
+                step = "list the tools of" if connected else "connect to"
+                raise ToolNotRun(f"cannot {step} the MCP server: {_describe(failure)}") from failure
             raise failure
         if isinstance(result, InputRequiredResult):
             raise RuntimeError("the MCP server asked for further input, which is not supported")
         return _content(self._name, result)
 
-    async def _classify(self, client: Client, failure: Exception) -> Exception:
+    def _classify(self, failure: Exception) -> Exception:
         """Recognize calls that certainly did not run. Any other error stays as it is, so the outcome is unknown."""
         if isinstance(failure, (ConnectionClosedError, RequestTimeoutError)):
             # A lost reply can end in ConnectError too, when the SDK tries to resume it. Only this message is about the call.
@@ -247,14 +251,9 @@ class _Runner:
             return ToolNotRun("cannot connect to the MCP server") if unsent else failure
         if not isinstance(failure, MCPError) or failure.code not in (INVALID_PARAMS, METHOD_NOT_FOUND):
             return failure
-        # These codes mean a refused request, but some servers also send them when a tool breaks halfway.
-        refused = self._idempotent
-        if not refused:
-            try:
-                refused = self._remote not in [tool.name for tool in await _list(client)]
-            except Exception:
-                return failure
-        return ToolError(f"The MCP server refused the call: {failure.message}") if refused else failure
+        # These codes mean a refused request, but some servers also send them after a tool wrote something. Nothing
+        # that the server says later, such as a list without the tool, proves that a write did not happen.
+        return ToolError(f"The MCP server refused the call: {failure.message}") if self._idempotent else failure
 
 
 SOURCES[_SOURCE] = _Runner
