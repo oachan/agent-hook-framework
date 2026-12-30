@@ -77,13 +77,13 @@ async def touch_file() -> str:
     return "touched"
 
 
-@agent.tool("read_skill", idempotent=True)
+@agent.tool("read_document", idempotent=True)
 @dataclass(frozen=True)
-class ReadSkill:
+class ReadDocument:
     allowed: list[str]
 
     async def __call__(self, name: str) -> str:
-        """Read the full text of a skill."""
+        """Read the full text of a document."""
         if name not in self.allowed:
             raise agent.ToolError(f"{name} is not allowed")
         return f"full text of {name}"

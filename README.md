@@ -86,6 +86,10 @@ PYTHONPATH=src:tests .venv/bin/python -m unittest -v test_deepagents_adapter tes
 
 工具呼叫端先建立 `ToolRequestContext` 並呼叫 `await dispatcher.before_tool(context)`，以回傳的參數執行工具。工具完成後，用結果、結果 metadata 和原本的呼叫識別建立 `ToolResponseContext`，再呼叫 `await dispatcher.after_tool(context)`。兩個工具 Context 都需要 `tool_call_id` 與邏輯呼叫的 `invocation_id`。 [模型與工具呼叫測試](tests/test_core.py)
 
+### 技能目錄與按需載入
+
+`Skills` 由同一份技能產生目錄 Hook 與讀取 Tool，模型先看名稱與簡述，需要時才讀全文，且只能讀允許的技能。 [用法與實驗結果](docs/skills-experiment.md)
+
 ## 本機 Temporal 模擬
 
 ```sh
