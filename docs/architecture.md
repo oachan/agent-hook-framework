@@ -73,9 +73,7 @@ Worker 中斷時，已記錄的 Tool 不會重跑，未完成的模型步驟約 
 
 Agent 起訖掛點、包住整個呼叫的 handler、由 Hook 重試，或用 `before_model` 跳過模型。需要跨任務狀態或暫停與恢復的功能，例如人工審批，無法只靠這四個掛點完成。
 
-## 背景資料
+## 延伸閱讀
 
-以下是早期設計資料，部分內容仍以平台接入為前提。
-
-- [Temporal MVP 架構設計與跨框架擴充](https://app.notion.com/p/4393fec3cd3781e388ecdd48004dda2a)
-- [Deep Agents Middleware Survey｜Hook 轉換相容性分析](https://app.notion.com/p/4393fec3cd3781cda9bee9a68d2f3556)
+- [六項能力的移植盤點](portability-inventory.md)：哪些 Deep Agents 功能可以只靠 Hook 移植，哪些還需要工具或服務。
+- [第一階段完成紀錄](plan.md)：`agent.profile()` 之前的實驗 Worker 與 middleware adapter，當時以本機 Worker 模擬平台。
