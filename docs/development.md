@@ -49,9 +49,10 @@ PYTHONPATH=tests uv run --no-sync python -m unittest -v test_core
 | 能力、技能與邊界案例 | `test_capabilities`、`test_packaged_harness`、`test_skills`、`test_boundaries`、`test_skills_runtime` |
 | Deep Agents adapter | `test_deepagents_adapter`、`test_middleware_compatibility`、`test_history_repair`、`test_session_memory` |
 | 本機 Deep Agents | `test_local_agent` |
+| wrap middleware 封裝，見[實驗結果](wrap-experiment.md) | `test_wrap_runtime` |
 | 實驗 Worker | `test_temporal_integration` |
 
-`test_agent_runtime` 與 `test_skills_runtime` 需要先啟動服務並載入 `dev.env`。
+`test_agent_runtime`、`test_skills_runtime` 與 `test_wrap_runtime` 需要先啟動服務並載入 `dev.env`。
 
 ## 本機 Deep Agents 示範
 
