@@ -1,0 +1,134 @@
+"""Capabilities loaded by a Worker, and their resolution for a stored profile."""
+
+import importlib
+import inspect
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
+from typing import Any
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.tools import StructuredTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
+
+from ..core import HookDispatcher
+from ..errors import CapabilityUnavailable, HookFailed
+from . import registry
+
+_MISSING = "is not installed on the Worker; start it with --app <the module that registers it>"
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedTool:
+    name: str
+    native: StructuredTool
+    schema: dict[str, Any]
+    idempotent: bool
+
+
+class HookChain:
+    """The dispatcher interface over named hooks, reporting which one failed and where."""
+
+    def __init__(self, hooks: Iterable[tuple[str, object]]) -> None:
+        self._hooks = [(label, HookDispatcher([hook])) for label, hook in hooks]
+
+    async def before_model(self, context):
+        return await self._run("before_model", context)
+
+    async def after_model(self, context):
+        return await self._run("after_model", context)
+
+    async def before_tool(self, context):
+        return await self._run("before_tool", context)
+
+    async def after_tool(self, context):
+        return await self._run("after_tool", context)
+
+    async def _run(self, point: str, context):
+        for label, dispatcher in self._hooks:
+            try:
+                context = await getattr(dispatcher, point)(context)
+            except Exception as exc:
+                raise HookFailed(
+                    f"{label} failed in {point}: {type(exc).__name__}: {exc}", hook=label, point=point
+                ) from exc
+        return context
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedProfile:
+    model: str
+    instructions: str
+    tools: dict[str, LoadedTool]
+    hooks: HookChain
+    parameters: dict[str, Any]
+
+
+class Catalog:
+    def __init__(self, modules: Iterable[str]) -> None:
+        for module in modules:
+            importlib.import_module(module)
+        if not registry.MODELS:
+            raise ValueError("The loaded application modules register no model; use @agent.model(name)")
+        self.models: dict[str, BaseChatModel] = {name: build() for name, build in registry.MODELS.items()}
+        self._tools = {name: _load_tool(item) for name, item in registry.TOOLS.items()}
+        self._skills = dict(registry.SKILLS)
+        self._hooks = dict(registry.HOOKS)
+
+    def resolve(self, spec: dict[str, Any]) -> ResolvedProfile:
+        """Resolve everything the profile names, or fail before any of it is used."""
+        if spec["model"] not in self.models:
+            raise CapabilityUnavailable(f"model {spec['model']} {_MISSING}")
+        for index, name in enumerate(spec["skills"]):
+            if name not in self._skills:
+                raise CapabilityUnavailable(f"skills[{index}] {name} {_MISSING}")
+        tools = {}
+        for index, item in enumerate(spec["tools"]):
+            loaded = self._tools.get(item["name"])
+            if loaded is None:
+                raise CapabilityUnavailable(f"tools[{index}] {item['name']} {_MISSING}")
+            target = registry.TOOLS[item["name"]].target
+            if isinstance(target, type):
+                call = self._build(target, item["config"], f"tools[{index}] {item['name']}").__call__
+                loaded = replace(loaded, native=_native(item["name"], call, loaded.native.description, loaded.native.args_schema))
+            tools[item["name"]] = loaded
+        hooks = []
+        for index, item in enumerate(spec["hooks"]):
+            label = f"{item['name']}@{item['version']}"
+            cls = self._hooks.get((item["name"], item["version"]))
+            if cls is None:
+                raise CapabilityUnavailable(f"hooks[{index}] {label} {_MISSING}")
+            hooks.append((label, self._build(cls, item["config"], f"hooks[{index}] {label}")))
+        names = {"temperature": "temperature", "max_output_tokens": "max_tokens"}
+        return ResolvedProfile(
+            spec["model"],
+            "\n\n".join(part for part in (spec["system_prompt"], *(self._skills[name] for name in spec["skills"])) if part),
+            tools,
+            HookChain(hooks),
+            {names[key]: value for key, value in spec["model_settings"].items()},
+        )
+
+    @staticmethod
+    def _build(cls: type, config: dict[str, Any], label: str) -> Any:
+        try:
+            return cls(**config)
+        except Exception as exc:
+            raise CapabilityUnavailable(
+                f"{label} rejects its settings on the Worker: {type(exc).__name__}: {exc}"
+            ) from exc
+
+
+def _load_tool(item: registry.ToolDefinition) -> LoadedTool:
+    call = item.target
+    if isinstance(call, type):
+        # Only the signature is read here; each run builds the instance from its own settings.
+        call = call.__call__.__get__(object.__new__(call))
+    native = _native(item.name, call, item.description)
+    return LoadedTool(item.name, native, convert_to_openai_tool(native), item.idempotent)
+
+
+def _native(name: str, call: Callable[..., Any], description: str, args_schema: Any = None) -> StructuredTool:
+    asynchronous = inspect.iscoroutinefunction(call)
+    return StructuredTool.from_function(
+        func=None if asynchronous else call, coroutine=call if asynchronous else None,
+        name=name, description=description, args_schema=args_schema,
+    )

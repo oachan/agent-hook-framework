@@ -1,0 +1,205 @@
+"""Named capabilities. Only names, versions, and plain settings cross process boundaries."""
+
+import inspect
+import json
+from collections.abc import Callable
+from dataclasses import dataclass, fields, is_dataclass
+from typing import Any
+
+from ..errors import ProfileError
+
+HOOK_POINTS = ("before_model", "after_model", "before_tool", "after_tool")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolDefinition:
+    name: str
+    target: Callable[..., Any]  # A function, or a frozen dataclass whose instances are callable.
+    description: str
+    idempotent: bool
+
+
+HOOKS: dict[tuple[str, int], type] = {}
+TOOLS: dict[str, ToolDefinition] = {}
+SKILLS: dict[str, str] = {}
+MODELS: dict[str, Callable[[], Any]] = {}
+
+
+def _check_name(kind: str, name: object) -> None:
+    if not isinstance(name, str) or not name.strip():
+        raise ProfileError(f"{kind} name must be a non-empty string")
+
+
+def _same_origin(left: Any, right: Any) -> bool:
+    # A script that is also imported as a module defines the same object twice. Two closures from
+    # one factory share a qualified name too, but may behave differently, so they never match.
+    return left is right or left.__qualname__ == right.__qualname__ and "<locals>" not in left.__qualname__ and (
+        left.__module__ == right.__module__ or "__main__" in (left.__module__, right.__module__)
+    )
+
+
+def _require_frozen_dataclass(label: str, cls: type) -> None:
+    if not is_dataclass(cls) or "__dataclass_fields__" not in cls.__dict__ or not cls.__dataclass_params__.frozen:
+        raise ProfileError(f"{label} must be a frozen dataclass; put its decorator above @dataclass(frozen=True)")
+
+
+def hook(name: str, *, version: int = 1) -> Callable[[type], type]:
+    """Register a frozen dataclass under a stable name. Its fields are the settings sent to the Worker."""
+    _check_name("Hook", name)
+    if type(version) is not int or version < 1:
+        raise ProfileError(f"Hook {name!r} version must be a positive integer")
+
+    def register(cls: type) -> type:
+        if not isinstance(cls, type):
+            raise ProfileError(f"Hook {name!r} must be a class")
+        _require_frozen_dataclass(f"Hook {name!r}", cls)
+        points = [point for point in HOOK_POINTS if hasattr(cls, point)]
+        if not points:
+            raise ProfileError(f"Hook {name!r} implements none of {', '.join(HOOK_POINTS)}")
+        for point in points:
+            if not inspect.iscoroutinefunction(getattr(cls, point)):
+                raise ProfileError(f"Hook {name!r}: {point} must be an async method")
+        existing = HOOKS.get((name, version))
+        if existing is not None and not _same_origin(existing, cls):
+            raise ProfileError(f"Hook {name}@{version} is already registered by {existing.__module__}.{existing.__qualname__}")
+        HOOKS[name, version] = cls
+        cls.__agent_hook__ = (name, version)
+        return cls
+
+    return register
+
+
+def tool(name: str, *, description: str | None = None, idempotent: bool = False) -> Callable:
+    """Register a tool. Arguments come from type hints, the description from the docstring.
+
+    Decorate a function, or, when each profile needs its own settings, a frozen dataclass with ``__call__``.
+    Set ``idempotent=True`` only when running the tool twice with the same arguments is harmless.
+    """
+    _check_name("Tool", name)
+
+    def register(target: Callable) -> Callable:
+        if isinstance(target, type):
+            _require_frozen_dataclass(f"Tool {name!r}", target)
+            if not inspect.isfunction(getattr(target, "__call__", None)):
+                raise ProfileError(f"Tool {name!r} must implement __call__")
+            # Not the class docstring: dataclass fills a missing one with its signature.
+            text = description or inspect.getdoc(target.__call__)
+        else:
+            text = description or inspect.getdoc(target)
+        if not text:
+            raise ProfileError(f"Tool {name!r} needs a docstring or a description, so the model knows when to use it")
+        existing = TOOLS.get(name)
+        if existing is not None and not _same_origin(existing.target, target):
+            raise ProfileError(f"Tool {name!r} is already registered")
+        if "<locals>" in target.__qualname__:
+            raise ProfileError(f"Tool {name!r} must be at the top level of a module; use a dataclass tool for settings")
+        TOOLS[name] = ToolDefinition(name, target, text, idempotent)
+        target.__agent_tool__ = name
+        return target
+
+    return register
+
+
+def skill(name: str, instructions: str) -> None:
+    """Register reusable instructions that a profile can select by name."""
+    _check_name("Skill", name)
+    if not isinstance(instructions, str) or not instructions.strip():
+        raise ProfileError(f"Skill {name!r} needs instructions")
+    if SKILLS.get(name, instructions) != instructions:
+        raise ProfileError(f"Skill {name!r} is already registered with different instructions")
+    SKILLS[name] = instructions
+
+
+def model(name: str) -> Callable:
+    """Register a factory returning a LangChain chat model. The Worker calls it once at startup."""
+    _check_name("Model", name)
+
+    def register(factory: Callable[[], Any]) -> Callable[[], Any]:
+        existing = MODELS.get(name)
+        if existing is not None and not _same_origin(existing, factory):
+            raise ProfileError(f"Model {name!r} is already registered")
+        MODELS[name] = factory
+        return factory
+
+    return register
+
+
+def hook_reference(instance: object, position: int) -> dict[str, Any]:
+    """Describe a hook instance as plain data, proving locally that the Worker can rebuild it."""
+    cls = type(instance)
+    label = f"hooks[{position}] {cls.__qualname__}"
+    if isinstance(instance, type):
+        raise ProfileError(f"hooks[{position}] is a class; pass an instance such as {instance.__name__}()")
+    # Look at the class itself: an undecorated subclass is a different hook.
+    identity = cls.__dict__.get("__agent_hook__")
+    if identity is None:
+        raise ProfileError(f"{label} is not registered; decorate its class with @agent.hook(name)")
+    name, version = identity
+    return {"name": name, "version": version, "config": _settings(instance, label)}
+
+
+def tool_reference(item: object, position: int) -> dict[str, Any]:
+    """Describe a tool given by name, by its registered function, or as a configured instance."""
+    if isinstance(item, str):
+        if not item.strip():
+            raise ProfileError(f"tools[{position}] must not be empty")
+        definition = TOOLS.get(item)
+        if definition is not None and isinstance(definition.target, type):
+            raise ProfileError(f"tools[{position}] {item} takes settings; pass {definition.target.__name__}(...)")
+        return {"name": item, "config": {}}
+    if isinstance(item, type):
+        raise ProfileError(f"tools[{position}] is a class; pass an instance such as {item.__name__}(...)")
+    if inspect.isfunction(item):
+        if not hasattr(item, "__agent_tool__"):
+            raise ProfileError(f"tools[{position}] {item.__name__} is not registered; decorate it with @agent.tool(name)")
+        _require_importable(item, f"tools[{position}] {item.__qualname__}")
+        return {"name": item.__agent_tool__, "config": {}}
+    cls = type(item)
+    label = f"tools[{position}] {cls.__qualname__}"
+    name = cls.__dict__.get("__agent_tool__")
+    if name is None:
+        raise ProfileError(f"{label} is not a registered tool; use a name or decorate it with @agent.tool(name)")
+    return {"name": name, "config": _settings(item, label)}
+
+
+def _require_importable(definition: Any, label: str) -> None:
+    if definition.__module__ == "__main__" or "<locals>" in definition.__qualname__:
+        raise ProfileError(f"{label} must be at the top level of an importable module, not in the script being run")
+
+
+def _settings(instance: object, label: str) -> dict[str, Any]:
+    """Return the dataclass settings after proving that the Worker can rebuild the instance."""
+    cls = type(instance)
+    _require_importable(cls, label)
+    config = {item.name: getattr(instance, item.name) for item in fields(cls) if item.init}
+    for key, value in config.items():
+        _require_plain(value, f"{label}.{key}")
+    encoded = json.dumps(config, allow_nan=False)
+    try:
+        rebuilt = cls(**json.loads(encoded))
+    except Exception as exc:
+        raise ProfileError(f"{label} cannot be rebuilt from its settings: {type(exc).__name__}: {exc}") from exc
+    if any(getattr(rebuilt, key) != value for key, value in config.items()):
+        raise ProfileError(f"{label} changes its settings when rebuilt")
+    return json.loads(encoded)
+
+
+def _require_plain(value: Any, path: str) -> None:
+    if value is None or type(value) in (str, bool, int):
+        return
+    if type(value) is float:
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ProfileError(f"{path} must be a finite number")
+        return
+    if type(value) is list:
+        for index, item in enumerate(value):
+            _require_plain(item, f"{path}[{index}]")
+        return
+    if type(value) is dict and all(type(key) is str for key in value):
+        for key, item in value.items():
+            _require_plain(item, f"{path}[{key!r}]")
+        return
+    raise ProfileError(
+        f"{path} is {type(value).__name__}; settings may only hold text, numbers, booleans, None, lists, "
+        "and dictionaries with text keys"
+    )
