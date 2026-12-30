@@ -55,6 +55,12 @@ PYTHONPATH=tests uv run --no-sync python -m unittest -v test_core
 
 `test_agent_runtime`、`test_skills_runtime`、`test_portability_runtime` 與 `test_wrap_runtime` 需要先啟動服務並載入 `dev.env`。
 
+## 移植 Deep Agents middleware 時的參考
+
+Pydantic AI 官方的 [Deep Agents Mapping](https://github.com/pydantic/skills/blob/main/plugins/ai/skills/migrating-langchain-to-pydantic-ai/references/DEEP-AGENTS-MAPPING.md) 整理了哪些行為可交給 Hooks、Toolset 或 Harness 能力處理。移植前先固定套件版本，記錄模型實際收到的 prompt、可見工具，以及主 Agent 和子 Agent 各自的 middleware 順序，再用同一組輸入比對封裝後的行為。
+
+以 `SummarizationMiddleware` 為例，指南列出 `TieredCompaction` 作為候選方案。即使 Hook 能把現成摘要放進本輪請求，仍要驗證誰產生摘要、保存截斷位置，以及恢復後工具呼叫與結果是否成對。這些檢查可參考本專案的[六項能力移植盤點](portability-inventory.md)與 [wrap middleware 實驗](wrap-experiment.md)。指南中的對應關係不代表四個 Hook 就能保留完整行為。
+
 ## 本機 Deep Agents 示範
 
 `main.py` 以本機回聲模型跑一次 Deep Agents 呼叫，印出由 `after_model` 加上標記的回應。
