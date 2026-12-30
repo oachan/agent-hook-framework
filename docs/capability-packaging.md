@@ -120,6 +120,24 @@ uv pip install dist/*.whl 'agent-hook-framework[runtime]' --find-links dist
 | 乾淨環境安裝，掛到兩個 Agent | 可執行，環境中沒有 Deep Agents | 已實測 |
 | 圖片、分段讀取、執行腳本 | 不支援 | 未移植 |
 
+## 選擇打包做法
+
+先看要保留的行為，再看代價：
+
+- **只改寫模型看到的內容**：打包成 Hook。
+- **資料固定，需要時才取用**：打包成 Hook 加 Tool，例如 `skills()`。
+- **重試或跳過單一工具**：把原本的 middleware 放進 Tool。
+- **需要暫停與恢復、委派、跨任務對話或圖狀態**：保留原 runtime，不建議移植。
+
+| 做法 | 作者要改的程式 | 接收者要做的事 | 執行期依賴 | 額外模型呼叫 | 維護（推論） |
+| --- | --- | --- | --- | --- | --- |
+| 直接打包資源，用 `skills()` | 加一個入口函式，技能檔不改 | 安裝套件、Worker 加 `--app`、提供模型 | `runtime` extra | 與原生相同，讀一份全文或附檔多一輪 | 技能改版要重新發佈，兩端一起更新 |
+| middleware 放進 Tool | 每個工具各包一層 | 同上 | 另加提供該 middleware 的套件 | 無 | 升級該套件後重跑對照 |
+| Tool 內執行原 runtime | 寫委派 Tool。要恢復須自備 checkpointer | 同上，內層 Hook 另外掛 | 另加 Deep Agents | 實測案例由 2 次變成 4 次 | 兩個 runtime 各自升級與除錯 |
+| 具名 adapter `from_middleware()` | 不改 middleware | 自行呼叫 Dispatcher，**不能**掛到 `agent.profile()` | 鎖定 Deep Agents 0.7.53 | 無 | 使用內部函式，每次升級都要重跑對照 |
+
+呼叫次數來自[技能實驗](skills-experiment.md)與 [wrap 實驗](wrap-experiment.md)，模型是固定腳本。沒有量測 token、延遲與維護工時。哪些能力需要附帶服務，見[移植盤點](portability-inventory.md)。
+
 ## 重跑
 
 ```sh
