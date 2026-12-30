@@ -251,6 +251,38 @@ assistant = agent.profile(
 
 能力的 Hook 先執行，自己的 Hook 在後。兩份能力帶有同名 Tool 時會報錯。順序調整、同名處理與如何封裝自己的能力，見[能力封裝](capability-packaging.md)。
 
+## 使用 MCP 工具
+
+應用端與 Worker 都要安裝 MCP 支援（`uv sync --locked --extra runtime --extra mcp`）。先在雙方都會匯入的模組登記 Server，例如在 `order_app.py` 加入以下內容，並讓 Worker 以 `--app order_app` 載入。
+
+```python
+from agent_hook_framework.mcp import mcp_server
+
+mcp_server("orders", "https://orders.example/mcp", token_env="ORDERS_MCP_TOKEN")
+```
+
+將範例網址換成實際端點。兩端都要設定 `ORDERS_MCP_TOKEN`，不要把憑證寫入網址或 Profile。不同權限請使用不同的登記名稱與環境變數。
+
+在應用的 async 函式裡取得工具，再和其他能力組合。以下假設前面的 `MaskField` 也定義在 `order_app.py`。
+
+```python
+from order_app import MaskField
+from agent_hook_framework import agent
+from agent_hook_framework.capabilities import combine
+from agent_hook_framework.mcp import mcp_tools
+
+orders = await mcp_tools("orders", only=["lookup_order"], repeatable=["lookup_order"])
+assistant = agent.profile(**combine(orders, hooks=[MaskField("address")]))
+result = await assistant.run("訂單 A123 到貨了嗎？")
+print(result.text)
+```
+
+- `only` 限定掛載的工具，省略時載入該憑證能看見的全部工具。實際授權由 Server 檢查。
+- `repeatable` 只列出重複執行也安全的工具。寫入回覆遺失或工具清單在寫入後改變時，先向 Server 查證結果再決定是否重送，見[已知限制 #23](https://github.com/oachan/agent-hook-framework/issues/23)。
+- `mcp_tools()` 讀取當下的清單。要更新工具，請重新呼叫它並建立新 Profile。同名工具可用 `prefix` 區分。
+
+可直接執行的本機 Server、Worker 和應用範例見 [MCP 試跑](mcp.md#試跑)。
+
 ## 遮蔽 Tool 結果
 
 `FilterResultHook` 以正規表示式遮蔽 Tool 的結果：
@@ -287,9 +319,9 @@ hooks = [FilterResultHook([r"09\d{2}-\d{3}-\d{3}"], tools=["lookup_order"])]
 | `ProfileError` | Hook、Tool 或參數不合格，訊息指出位置 |
 | `RuntimeNotConfigured` | 缺少或填錯環境變數，或沒有安裝 `runtime` extra |
 | `RuntimeUnavailable` | 連不上服務，或沒有 Worker 接手；沒有執行任何步驟 |
-| `CapabilityUnavailable` | Worker 沒有載入 profile 用到的能力 |
+| `CapabilityUnavailable` | Worker 未載入 Profile 用到的能力，或無法取得 MCP 工具清單 |
 | `HookFailed` | Hook 拋錯，`hook` 與 `point` 指出是哪一個、在哪個掛點 |
-| `ModelFailed`、`ToolFailed` | 重試後仍失敗，或結果無法使用 |
+| `ModelFailed`、`ToolFailed` | 重試後仍失敗，或結果無法使用。若能確認 MCP 工具未送出，會以 `ToolFailed` 說明 |
 | `TurnLimitExceeded` | 用完 `max_turns` 仍要求 Tool |
 | `RunOutcomeUnknown` | 無法確認 Tool 或任務是否完成，重試前請先查證 |
 
@@ -297,6 +329,7 @@ hooks = [FilterResultHook([r"09\d{2}-\d{3}-\d{3}"], tools=["lookup_order"])]
 
 ## 目前限制
 
+- MCP 目前只支援 Streamable HTTP，需驗證時使用固定 Bearer Token。圖片、聲音與二進位結果會回報格式錯誤，工具可能已執行。
 - 同一輪的 Tool 依序執行。
 - 不支援附件、串流、跨任務的對話與記憶，以及模型的 `thinking_level`。
 - 有副作用的 Tool 沒有去重。執行途中中斷時會回報 `RunOutcomeUnknown`。
