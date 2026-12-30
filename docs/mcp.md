@@ -54,7 +54,7 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 | `mcp_tools()` | 連線、協商版本、讀完所有分頁、檢查 schema，然後關閉連線 | 應用端 |
 | `agent.profile()` | 固定工具名稱、說明與 schema，隨任務存進 PostgreSQL | 應用端 |
 | 模型步驟 | 確認 Server 已登記且憑證存在，不連線 | Worker |
-| Tool 步驟 | 依序執行 `before_tool`、檢查參數、連線、`tools/call`、關閉連線、`after_tool` | Worker |
+| Tool 步驟 | 依序執行 `before_tool`、檢查參數、連線、`tools/list`（只有未列入 `repeatable` 的工具）、`tools/call`、關閉連線、`after_tool` | Worker |
 | 每次呼叫 | 檢查權限 | MCP Server |
 
 每次呼叫都用新連線，不跨任務共用。中斷的連線不會接續，可重試的工具由下一次嘗試重新連線。共用連線留給 [#19](https://github.com/oachan/agent-hook-framework/issues/19) 評估。
@@ -64,7 +64,7 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 | Server 的變動 | 已建立的 Profile | 新的 Profile |
 | --- | --- | --- |
 | 新增工具、改寫說明 | 看不到 | 看得到 |
-| 移除工具 | 仍列出，呼叫時由 Server 拒絕，模型收到錯誤 | 看不到 |
+| 移除工具 | 仍列出。呼叫時不會執行，模型收到錯誤，任務繼續 | 看不到 |
 
 ## 本機 Tool 與 MCP 對照
 
@@ -92,10 +92,12 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 | `isError` | 模型收到訊息，任務繼續 | 相同 |
 | 憑證被拒，或憑證看不到這個工具 | 模型收到拒絕，任務繼續 | 相同 |
 | Server 拒絕參數（-32602、-32601） | 模型收到拒絕，任務繼續 | 1 次，`RunOutcomeUnknown` |
-| 連不上 Server | 最多嘗試 3 次，然後 `ToolFailed` | 1 次，`ToolFailed`，並說明沒有執行 |
+| 連不上 Server，或讀不到呼叫前的清單 | 最多嘗試 3 次，然後 `ToolFailed` | 1 次，`ToolFailed`，並說明沒有執行 |
 | 其他協議錯誤、回覆中斷、逾時 | 最多嘗試 3 次，然後 `ToolFailed` | 1 次，`RunOutcomeUnknown` |
 
--32602 不能證明工具沒有執行：Python SDK 的 Server 在工具寫入後發生資料驗證錯誤時，也會回傳它。所以有副作用的工具收到這類錯誤時，系統會重新讀取清單。工具已不在清單上才當成拒絕，否則回報結果未知。
+-32602 不能證明工具沒有執行：Python SDK 的 Server 在工具寫入後發生資料驗證錯誤時，也會回傳它。所以未列入 `repeatable` 的工具收到這類錯誤時，一律回報結果未知，即使該工具之後從清單消失也一樣。
+
+為了仍能分辨「憑證看不到」或「已移除」的工具，這些工具每次呼叫前會先讀一次清單。不在清單上就不送出，模型會收到「沒有執行」。如果 Server 列出工具卻在呼叫時拒絕，結果仍會是未知。
 
 ### 寫入次數
 
@@ -106,6 +108,7 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 | 寫入後回覆中斷 | 1 | 1 | `RunOutcomeUnknown` |
 | 寫入後不回覆，直到逾時 | 1 | 1 | `RunOutcomeUnknown` |
 | 寫入後 Server 回傳協議錯誤或整個停止（只測單次呼叫） | 1 | 1 | 結果未知 |
+| 寫入後工具從清單移除，並回傳 -32602 或 -32601 | 1 | 1 | `RunOutcomeUnknown` |
 | 寫入前逾時 | 1 | 0 | `RunOutcomeUnknown` |
 | 寫入後取消任務 | 1 | 1 | 取消 |
 
@@ -113,7 +116,7 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 
 ## 權限與憑證
 
-- 兩種權限並行執行時，各自只看到自己的工具。即使偽造 Profile 去要求未授權的工具，Server 也會拒絕，不寫入也不洩漏資料。
+- 兩種權限並行執行時，各自只看到自己的工具。即使偽造 Profile 去要求未授權的工具，也不會寫入或洩漏資料：清單上沒有就不送出，略過清單直接呼叫時 Server 也會拒絕。
 - 憑證只從環境變數讀取。測試確認它沒有出現在 Profile、模型請求、PostgreSQL、Temporal 歷史或錯誤訊息。
 - Server 的完整位址會出現在 Worker 日誌，所以不要把金鑰寫在網址裡。網址含帳號密碼時會直接報錯。
 - 如果 Server 把憑證寫進工具結果，系統不會偵測。
