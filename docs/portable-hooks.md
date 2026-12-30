@@ -67,7 +67,7 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 
 1. 註冊名為 `probe.TOOL` 的無害工具，記下每次收到的參數，並回傳 `probe.tool_result(text)`。
 2. 用 `probe.SYSTEM_PROMPT` 與 `probe.TASK` 執行一次任務。各掛點把收到的內容交給 `probe.rewrite(內容, 掛點)`，再回傳結果。模型呼叫前，assistant 訊息的掛點用 `before_model.assistant`，其他內容用 `before_model`。
-3. 再執行一次，在工具執行前以 `probe.REFUSAL` 為原因拒絕每次呼叫，並依序記下每次的 `id`、`tool` 與 `arguments`。原因要原樣回傳，不加其他文字。
+3. 再執行一次，在工具執行前以 `probe.REFUSAL` 為原因拒絕每次呼叫，並依序記下每次的 `id`、`tool` 與 `arguments`。兩次執行都只記錄 `probe.TOOL` 的呼叫。原因要原樣回傳，不加其他文字。
 4. 把觀察到的內容填進 `probe.Observations`，交給 `probe.judge()`。
 
 | 結果 | 意思 |
@@ -77,7 +77,7 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 | `unconfirmed` | 沒有觀察到，或證據不完整。不能當成可用 |
 
 - 能否修改，要看模型與工具實際收到的內容，所以需要測試模型或平台的請求紀錄。模型自己的回答不算證據。拿不到這些紀錄時，修改權限會是 `unconfirmed`。
-- 修改訊息的權限會分別檢查使用者訊息、assistant 文字、歷史中的工具參數與工具結果，少一項就不算。
+- 修改訊息的權限會分別檢查使用者訊息、assistant 文字、歷史中的工具參數與工具結果，少一項就不算。模型的推理內容有簽章，不能修改，所以不列入。
 - 只核對預期欄位中的預期文字。其他位置若還有未修改的暗語，或各項紀錄的呼叫次數對不上，就不會給該項權限。模型收到的每次呼叫都要有自己的 `id`，而且剛好有一個對應的結果，否則整段對話都不算證據。
 - 拒絕的權限要同時有三項證據：工具執行零次；Hook 拒絕的呼叫與模型發出的呼叫，`id` 和參數依序相同；每次呼叫的結果恰好是 `probe.REFUSAL`。平台若不提供呼叫的 `id`，或會在原因前後加字，結果是 `unconfirmed`，要直接向平台組確認。
 - 探測對話在最後回答前只有七則訊息，平台若只顯示更長的一段最近對話，探測不出來，要直接向平台組確認。
@@ -92,7 +92,7 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 
 - JSON 格式的文字會先解析再遮蔽，結果仍是有效的 JSON，但空白排版可能改變。重複的欄位都會檢查，遮蔽後以 `#2` 這類編號區分。
 - 數字依完整的位數比對，`4111111111111111.0` 這類整數值的浮點數也算。開頭的 0 已經遺失的手機號碼（例如 `912345678`）認不出來。
-- 相鄰的文字區塊會當成同一段文字檢查，只合併個資跨過的那幾塊。相連的個資可能只留下一個標記。中間隔著圖片等其他內容時不會合併，因此抓不到。
+- 相鄰的文字區塊會當成同一段文字檢查，只合併個資跨過的那幾塊。合起來剛好是一份 JSON 時，則整份合併。相連的個資可能只留下一個標記。中間隔著圖片等其他內容時不會合併，因此抓不到。
 - 工具名稱，以及配對呼叫與結果的識別，都保持原樣。訊息作者名稱含有個資時會移除。
 
 `agent.profile()` 與 LangChain 上，模型收到的內容和工具執行次數相同。已知差異：

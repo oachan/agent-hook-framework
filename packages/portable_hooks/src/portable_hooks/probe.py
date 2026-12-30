@@ -4,7 +4,7 @@
 2. Run one task with ``SYSTEM_PROMPT`` and ``TASK``. Each hook returns its payload after ``rewrite``. Before the model,
    use the point ``before_model.assistant`` for the assistant's messages and ``before_model`` for everything else.
 3. Run the task again, and refuse every tool call in the hook before the tool, with exactly ``REFUSAL`` as the reason.
-   Record the ``id``, ``tool``, and ``arguments`` of each refused call.
+   Record the ``id``, ``tool``, and ``arguments`` of each refused call. In both runs, record only calls of ``TOOL``.
 4. Fill in ``Observations`` and pass it to ``judge``. The result can be given to ``needs.require``.
 
 Changes are confirmed only by what the model and the tool really received, from a test model or the platform's request
@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import needs
-from .redaction import redact
+from .redaction import SIGNED, redact
 
 SYSTEM, MESSAGE, REPLY, ARGUMENT, RESULT, EARLIER = "system", "message", "reply", "argument", "result", "earlier"
 # Each code word is changed at one hook point only. Otherwise another hook's change would hide a missing permission.
@@ -51,7 +51,9 @@ def tool_result(text: str) -> str:
 
 
 def rewrite(value: Any, point: str) -> Any:
-    """Return plain data with the code words that belong to this hook point changed."""
+    """Return plain data with the code words that belong to this hook point changed, except in signed reasoning."""
+    if _is_signed(value):
+        return value
     if isinstance(value, str):
         for place in _CHANGED_AT[point]:
             value = value.replace(word(place), word(place, "changed"))
@@ -127,7 +129,9 @@ def judge(seen: Observations) -> Verdict:
         needs.READ_TOOLS: None if seen.tools is None else isinstance(seen.tools, (list, tuple)) and TOOL in seen.tools,
         needs.READ_HISTORY: _history(seen, max(CALLS, len(ran), len(rounds))),
         needs.READ_CALL: _call(seen.call, ran),
-        needs.READ_RESULT: None if seen.result is None else _is_result(_text(seen.result)) or (False if ran else None),
+        needs.READ_RESULT: None if seen.result is None else _is_result(_text(seen.result)) or (
+            False if ran and not seen.result else None  # Another text may belong to another tool.
+        ),
         needs.MODIFY_PROMPT: _unless(
             _found(everything, word(SYSTEM)), _changed(_text(seen.system_received), SYSTEM, _has_prompt),
         ),
@@ -216,6 +220,8 @@ def _call(call: Any, ran: Sequence[str | None]) -> bool | None:
         return None
     if isinstance(call, Mapping) and call.get("tool") == TOOL and _is_argument(_argument(call.get("arguments"))):
         return True
+    if isinstance(call, Mapping) and isinstance(call.get("tool"), str) and call["tool"] not in ("", TOOL):
+        return None  # A call of another tool says nothing about this one.
     # The hook was not shown an argument that did reach the tool.
     return False if any(map(_is_argument, ran)) else None
 
@@ -251,11 +257,21 @@ def _found(texts: Sequence[str], *words: str) -> bool:
 
 
 def _strings(value: Any) -> list[str]:
-    """Every text anywhere in the data."""
-    if isinstance(value, str):
-        return [value]
-    items = value.values() if isinstance(value, Mapping) else value if isinstance(value, (list, tuple)) else ()
-    return [text for item in items for text in _strings(item)]
+    """Every text anywhere in the data, except signed reasoning, which no hook may change."""
+    texts, waiting, visited = [], [value], set()
+    while waiting:
+        item = waiting.pop()
+        if isinstance(item, str):
+            texts.append(item)
+        elif isinstance(item, (Mapping, list, tuple)) and id(item) not in visited and not _is_signed(item):
+            visited.add(id(item))
+            waiting += item.values() if isinstance(item, Mapping) else item
+    return texts
+
+
+def _is_signed(value: Any) -> bool:
+    kind = value.get("type") if isinstance(value, Mapping) else None
+    return isinstance(kind, str) and kind in SIGNED
 
 
 def _all(states: Sequence[bool | None], *, enough: bool) -> bool | None:

@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import time
 import unittest
 from copy import deepcopy
 from dataclasses import replace
@@ -139,10 +140,12 @@ class Redaction(unittest.TestCase):
         self.assertEqual(redact(redact(data)), redact(data))
 
     def test_a_split_never_protects_less_than_the_whole_text(self):
-        patterns = {"order": r"(?<=ID: )\d+", "price": r"\d+(?= TWD)", "password": 'password: "[^"]+"', "token": r"token=\{[^}]*\}"}
+        patterns = {"order": r"(?<=ID: )\d+", "price": r"\d+(?= TWD)", "password": 'password: "[^"]+"', "token": r"token=\{[^}]*\}",
+                    "field": '"password": "[^"]+"', "pw": r'pw: "\d{10}-\w+"', "cfg": r'cfg=\{"k":"[^"]+"'}
         for text in (
             r"note\n0912345678 end", r"x \u8a71A123456789 end", 'Result: {"note": "\\n4111111111111111"} end', "ID: 12345 end",
-            "pay 12345 TWD", 'the password: "hunter2" end', 'a token={"k": 1} end', "bob@example.com amy@example.com",
+            "pay 12345 TWD", 'Result: {"password": "hunter2"}', 'pw: "0912345678-hunter2"',
+            'cfg={"k":"hunter2","to":"bob@example.com"}', 'the password: "hunter2" end', 'a token={"k": 1} end', "bob@example.com amy@example.com",
         ):
             whole = redact(text, patterns=patterns)
             self.assertIn("[REDACTED_", whole)
@@ -155,6 +158,27 @@ class Redaction(unittest.TestCase):
                         # A piece that looks complete by itself may be replaced as well, so compare what is left.
                         for secret in ("0912345678", "A123456789", "41111111", "12345", "hunter2", '"k"', "example"):
                             self.assertNotIn(secret, joined, texts)
+
+    def test_json_between_other_text_stays_json(self):
+        data = '{"to":"bob\\u0040example.com", "card": 4111111111111111, "n": 1.10}'
+        self.assertEqual(redact_content(["Found:", data, "Done."]), [
+            "Found:", '{"to":"[REDACTED_EMAIL]", "card": "[REDACTED_CREDIT_CARD]", "n": 1.10}', "Done.",
+        ])
+
+    def test_many_equal_keys_stay_fast(self):
+        text = "{" + ",".join(['"a": "bob@example.com"', '"bob@example.com": 1'] * 10_000) + "}"
+        started = time.perf_counter()
+        self.assertNotIn("bob", redact(text))
+        self.assertLess(time.perf_counter() - started, 3)
+
+    def test_provider_fields_survive(self):
+        signed = {"type": "text", "text": "hi", "extras": {"signature": "A123456789"}}
+        self.assertEqual(redact_content([signed]), [signed])
+        merged = redact_content([
+            {"type": "text", "text": "bob@exam", "citations": [1]}, {"type": "text", "text": "ple.com", "citations": None},
+        ])
+        self.assertEqual(merged, [{"type": "text", "text": "[REDACTED_EMAIL]", "citations": [1]}])
+        self.assertEqual(redact({4111111111111111.0: 1}), {"[REDACTED_CREDIT_CARD]": 1})
 
     def test_only_blocks_that_share_a_match_are_merged(self):
         def cited(text, source):
@@ -558,6 +582,24 @@ class PlatformPermissions(unittest.TestCase):
         for name, (change, lost) in cases.items():
             with self.subTest(name=name):
                 self.assertEqual(needs.ALL - probe.judge(replace(whole, **change)).offered, lost)
+
+    def test_honest_evidence_is_not_denied(self):
+        whole = observe_platform(SimulatedPlatform(needs.ALL))
+        verdict = probe.judge(replace(whole, call={"tool": "finish", "arguments": {}}, result="Saved."))
+        self.assertEqual(verdict.denied, frozenset())
+        self.assertEqual(verdict.unconfirmed, {needs.READ_CALL, needs.READ_RESULT})
+        thinking = {"type": "thinking", "thinking": f"Call it with {probe.word(probe.ARGUMENT)}", "signature": "s"}
+        self.assertEqual(probe.rewrite([thinking], "before_model.assistant"), [thinking])
+        received = [{**item, "content": [thinking, {"type": "text", "text": item["content"]}]}
+                    if item["role"] == "assistant" else item for item in whole.model_received]
+        self.assertEqual(probe.judge(replace(whole, model_received=received)).offered, needs.ALL)
+
+    def test_endless_data_is_judged(self):
+        whole = observe_platform(SimulatedPlatform(needs.ALL))
+        endless = {}
+        endless["self"] = endless
+        received = [{**item, "extra": endless} for item in whole.model_received]
+        self.assertEqual(probe.judge(replace(whole, model_received=received)).offered, needs.ALL)
 
     def test_evidence_may_be_text_blocks(self):
         whole = observe_platform(SimulatedPlatform(needs.ALL))
