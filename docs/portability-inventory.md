@@ -8,9 +8,9 @@
 | --- | --- | --- |
 | Skill 讀取 | 需附帶工具 | 讀取 Tool。內容固定時不需要儲存服務 |
 | Backend | 需附帶服務與工具 | 檔案儲存、讀寫 Tool、每次任務的範圍 |
-| Summary | 需附帶服務 | 摘要模型與儲存。只注入現成摘要時，Hook 就夠 |
-| Compaction，自動觸發 | 需附帶服務 | 同 Summary，另需保存截斷位置 |
-| Compaction，工具觸發 | 目前需保留原 runtime | Tool 要能讀寫對話狀態，MVP 沒有這個介面 |
+| Summary | 需附帶工具或服務 | 由模型寫摘要時，一個 Tool 就夠。自動產生時需要摘要模型與儲存 |
+| Compaction，自動觸發 | 需附帶服務 | 摘要模型，以及摘要與截斷位置的儲存 |
+| Compaction，工具觸發 | 需附帶工具 | 摘要放在 Tool 參數，由 Hook 從對話紀錄取回，見 [`compaction()`](usage.md#壓縮長對話) |
 | Subagent | 需保留某個 runtime | 由 Tool 啟動子 Agent，無法只靠 Hook |
 | History | 需保留某個 runtime | 可接續的對話與工具執行狀態 |
 
@@ -51,7 +51,8 @@
 - **這是第二個 runtime**：Tool 內呼叫 `agent.profile(...).run()` 會另外啟動一個 Workflow，不是單純的 Hook 移植。
 - **父 Agent 的 Hook 管不到子 Agent**：原生與 MVP 都只看得到委派呼叫。稽核或遮蔽必須在子 Agent 再掛一次。
 - **同一輪的委派**：MVP 依序執行（MVP）；原生會並行（推論）。
-- **時間與重試**：子任務受單一步驟 5 分鐘上限約束。委派 Tool 未標示可重複執行時只嘗試一次，Worker 中斷後結果不明（推論）。
+- **時間與重試**：子任務受單一步驟 5 分鐘上限約束。委派 Tool 未標示可重複執行時只嘗試一次。
+- **打包與中斷**：[能力實驗](capability-experiments.md#子-agent)把多個子 Agent 封裝成一份。Worker 中斷時父任務結果不明，子任務仍會自行做完（MVP）。
 - **不會搬過來的行為**：原生會把 `files` 等共享狀態傳給子 Agent 再合併回來，也能讓子 Agent 沿用父對話（推論）。
 
 ## History
@@ -75,10 +76,11 @@
 | 只有 Hook，提供現成摘要 | 可以注入，沒有額外呼叫 | 模擬 |
 | 只有 Hook，沒有摘要 | **反例**：沒有任何東西產生摘要，完整歷史照送 | 模擬 |
 | Hook + 摘要模型 | **反例**：連續兩輪超過門檻，就產生兩次摘要 | 模擬 |
-| 再加上儲存 | 兩輪只產生一次 | 模擬 |
+| 再加上儲存 | 兩輪只產生一次 | 模擬、MVP |
+| 由模型寫在 Tool 參數裡 | 不需要摘要模型與儲存，但模型可以不理會提醒 | MVP |
 
 - Hook 自行呼叫的摘要模型不經過 Agent 的模型步驟，費用與失敗要另外記錄（推論）。
-- 模型步驟重試時 Hook 會重跑。摘要必須先存好，否則會再付一次費用（推論）。
+- 模型步驟重試時 Hook 會重跑。摘要沒有先存好，就會再產生一次（MVP）。
 
 ## Compaction
 
@@ -90,8 +92,9 @@
 | Hook 依配對調整截斷位置 | 呼叫與結果成對 | 模擬 |
 | 原生 `compact_conversation` | 可由模型主動觸發；未達自動門檻約一半時不執行 | 原生 |
 | 同名的一般 Tool | **反例**：回報已壓縮，下一次請求仍是完整歷史 | 模擬 |
+| Tool 收下摘要，Hook 依紀錄裁切 | 下一次請求變短，原文仍保留，重試、換 Worker 與任務接續後相同 | MVP |
 
-- 一般 Tool 只能回傳文字，拿不到對話，也不能修改狀態。要重現工具觸發，可由 Tool 留下請求，再由 `before_model` 執行壓縮。這個做法**尚未驗證**。
+- 一般 Tool 只能回傳文字，拿不到對話，也不能修改狀態。所以 [`compaction()`](usage.md#壓縮長對話) 讓模型把摘要寫在參數裡，再由 `before_model` 裁切。與原生的差異見[能力實驗](capability-experiments.md#對話壓縮)。
 - MVP 的 PostgreSQL 保留原文，`before_model` 只改當次請求，因此裁切不會破壞可追溯性。
 
 ## Skill 讀取
@@ -112,27 +115,27 @@
 - **只改寫模型看到的內容**：Hook，例如注入現成摘要。
 - **資料固定，但要按需取用**：Hook 加 Tool，例如 Skills。
 - **資料會跨輪或跨任務保存**：再附帶儲存服務，並確認每次任務的範圍由誰決定。
-- **需要委派、對話接續或工具觸發的壓縮**：目前建議保留 Deep Agents，以 [`create_local_agent()`](middleware.md#本機-deep-agents-runtime) 執行。
+- **狀態只屬於單次任務**：Hook 加 Tool，狀態放在對話紀錄，例如對話壓縮與待辦清單。
+- **需要可恢復的委派或跨任務對話**：目前建議保留 Deep Agents，以 [`create_local_agent()`](middleware.md#本機-deep-agents-runtime) 執行。
 
 需要重複執行或跳過原呼叫的 wrap middleware 見[封裝實驗](wrap-experiment.md)。各種打包做法的代價見[能力封裝](capability-packaging.md#選擇打包做法)。
 
 ## 對應後續階段
 
-首版只做第一階段，以下能力沒有加進 MVP。階段對應是建議，尚未排定。
+以下能力沒有加進 MVP。階段對應是建議，尚未排定。
 
 | 缺少的能力 | 影響 | 階段 |
 | --- | --- | --- |
 | 跨任務對話與工具狀態、副作用去重 | History、Subagent | 2 |
 | 檔案或物件儲存 | Backend、大結果外移 | 3 |
 | 並行工具 | 同一輪多個 Subagent | 4 |
-| Tool 取得對話狀態 | 工具觸發的 Compaction | 尚未列入 |
+| Hook 取得執行環境的模型與儲存 | 自動產生摘要 | 尚未列入 |
 
 ## 尚未驗證
 
 - 真實模型的摘要品質、技能選用與 token 用量。
 - 使用資料庫的原生 checkpointer。本次以同一程序內的記憶體 checkpointer 重建 Agent。
 - 模型回報超過上下文長度後的補救、外移失敗、沿用父對話的子 Agent，以及遠端非同步子 Agent。
-- 在 MVP 上執行摘要與壓縮。目前只在 Dispatcher 驗證。
 
 ## 重跑
 

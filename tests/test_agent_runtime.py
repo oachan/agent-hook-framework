@@ -217,7 +217,7 @@ class HostedRunTests(RuntimeTestCase):
         self.assertNotIn(b"SECRET", decoded)
 
 
-class WorkerLifecycleTests(RuntimeTestCase):
+class SeparateWorkerCase(RuntimeTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -235,6 +235,8 @@ class WorkerLifecycleTests(RuntimeTestCase):
         self.addCleanup(process.kill)
         return process
 
+
+class WorkerLifecycleTests(SeparateWorkerCase):
     async def test_run_without_a_worker_fails_and_is_not_left_behind(self):
         with patch.dict(os.environ, {"AGENT_HOOK_START_TIMEOUT": "1"}):
             with self.assertRaisesRegex(agent.RuntimeUnavailable, "nothing was executed") as failure:

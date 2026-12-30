@@ -189,6 +189,53 @@ assistant = agent.profile(**skills("skills", only=["order_summary"]))
 
 可執行的範例與各種組合的比較見[技能實驗](skills-experiment.md)。
 
+## 壓縮長對話
+
+`compaction()` 讓模型用自己寫的摘要取代較早的對話，之後的請求就不會一直變長：
+
+```python
+from agent_hook_framework.conversation import compaction
+
+assistant = agent.profile(**compaction(trigger_tokens=50_000))
+```
+
+- 對話估計超過 `trigger_tokens` 時，請求結尾會提醒模型先整理重點。模型也可以提早主動壓縮。
+- 壓縮後，模型看到的是原始任務、摘要、壓縮前一輪，以及之後的內容。完整原文仍在 `result.messages` 與 PostgreSQL。
+- **這是提醒，不是強制。** 模型不理會時任務照常進行，請求會繼續變長。門檻請設得比模型上限低很多。
+- 單獨壓縮會用掉一輪，長任務請提高 `max_turns`。
+- token 數依文字長度估算：四個英文字元或一個中文字算一個，不含 system prompt 與工具說明。
+- 單一結果就超過模型上限時無法補救。
+
+## 待辦清單
+
+`todos()` 讓模型為多步驟的任務建立清單，並在之後的每次請求看到最新狀態：
+
+```python
+from agent_hook_framework.capabilities import combine
+from agent_hook_framework.conversation import compaction, todos
+
+assistant = agent.profile(**combine(compaction(), todos(), tools=[lookup_order]))
+```
+
+- 清單只屬於這次任務，壓縮後仍會保留。
+- 是否使用清單由模型決定。
+
+這兩個能力共通的注意事項：
+
+- Worker 的 `--app` 模組要匯入 `agent_hook_framework.conversation`。匯入後 `compact_conversation` 與 `write_todos` 這兩個 Tool 名稱即被占用。
+- 會改寫 `context.messages` 的自訂 Hook，請保持工具呼叫與結果成對。要看到最後送出的內容，請把 Hook 排在這些能力之後。
+
+可執行的範例在 [`examples/long_task`](../src/agent_hook_framework/examples/long_task)。先啟動 Worker，再比較兩種執行方式：
+
+```sh
+uv run --no-sync python -m agent_hook_framework.worker --app agent_hook_framework.examples.long_task.capabilities
+# 另一個終端機
+uv run --no-sync python -m agent_hook_framework.examples.long_task.run
+uv run --no-sync python -m agent_hook_framework.examples.long_task.run --no-compaction
+```
+
+兩次答案相同，Worker 的終端機會印出每次請求的大小。與原生 Deep Agents 的差異見[實驗結果](capability-experiments.md)。
+
 ## 組合能力
 
 `skills()` 這類函式會同時提供 Hook 與 Tool，稱為能力。要再加上自己的 Hook 或 Tool 時，用 `combine()`：
@@ -251,7 +298,7 @@ hooks = [FilterResultHook([r"09\d{2}-\d{3}-\d{3}"], tools=["lookup_order"])]
 ## 目前限制
 
 - 同一輪的 Tool 依序執行。
-- 不支援附件、串流、跨任務對話與模型的 `thinking_level`。
+- 不支援附件、串流、跨任務的對話與記憶，以及模型的 `thinking_level`。
 - 有副作用的 Tool 沒有去重。執行途中中斷時會回報 `RunOutcomeUnknown`。
 - 不支援人工審批。Hook 可以拒絕執行，但無法暫停後恢復。
 - [`from_middleware(...)`](middleware.md) 產生的 Hook 不能掛到 `agent.profile()`。

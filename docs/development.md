@@ -7,6 +7,7 @@
 | [`src/agent_hook_framework/`](../src/agent_hook_framework) | 實作，各層責任見[架構](architecture.md#組成) |
 | [`examples/order_support/`](../src/agent_hook_framework/examples/order_support) | `agent.profile()` 的訂單範例 |
 | [`examples/on_demand_skills/`](../src/agent_hook_framework/examples/on_demand_skills) | 技能按需載入的範例 |
+| [`examples/long_task/`](../src/agent_hook_framework/examples/long_task) | 對話壓縮與待辦清單的範例 |
 | [`examples/`](../src/agent_hook_framework/examples) 其他檔案 | 第一階段的實驗 Workflow、Worker 與 Hook |
 | [`examples/order_skills/`](../examples/order_skills) | 可安裝的技能套件範例 |
 | [`main.py`](../main.py) | 本機 Deep Agents 示範，不需要 Docker |
@@ -51,9 +52,11 @@ PYTHONPATH=tests uv run --no-sync python -m unittest -v test_core
 | 本機 Deep Agents | `test_local_agent` |
 | 六項能力的移植，見[盤點](portability-inventory.md)；任務識別 | `test_portability`、`test_portability_runtime` |
 | wrap middleware 封裝，見[實驗結果](wrap-experiment.md) | `test_wrap_runtime` |
+| 對話壓縮與待辦清單 | `test_conversation`、`test_conversation_runtime` |
+| Memory、子 Agent、摘要與模型 middleware，見[實驗結果](capability-experiments.md) | `test_experiments_runtime` |
 | 實驗 Worker | `test_temporal_integration` |
 
-`test_agent_runtime`、`test_skills_runtime`、`test_portability_runtime` 與 `test_wrap_runtime` 需要先啟動服務並載入 `dev.env`。
+名稱以 `_runtime` 結尾的模組需要先啟動服務並載入 `dev.env`。
 
 ## 移植 Deep Agents middleware 時的參考
 

@@ -25,12 +25,14 @@ def calls(*items):
 
 
 class PortabilityRuntimeCase(unittest.IsolatedAsyncioTestCase):
+    apps = ["runtime_app", "portability_app"]
+
     async def asyncSetUp(self):
         self.enterContext(patch.dict(os.environ, {"AGENT_HOOK_QUEUE": f"test-{uuid4().hex}"}))
         for state in (app.REQUESTS, app.EVENTS, extra.OFFLOADED, extra.CONTEXTS, extra.TOOL_CONTEXTS):
             state.clear()
         self.stop, ready = asyncio.Event(), asyncio.Event()
-        self.worker = asyncio.create_task(serve(["runtime_app", "portability_app"], self.stop, ready))
+        self.worker = asyncio.create_task(serve(self.apps, self.stop, ready))
         started = asyncio.create_task(ready.wait())
         await asyncio.wait({self.worker, started}, return_when=asyncio.FIRST_COMPLETED)
         if self.worker.done():
