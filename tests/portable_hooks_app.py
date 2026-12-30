@@ -83,7 +83,7 @@ class ProbeHook:
     async def before_tool(self, request):
         SEEN.call = {"tool": request.tool_name, "arguments": request.arguments}
         if self.refuse:
-            REFUSED.append({"tool": request.tool_name})
+            REFUSED.append({"id": request.tool_call_id, "tool": request.tool_name, "arguments": request.arguments})
             raise agent.ToolError(probe.REFUSAL)
         return replace(request, arguments=probe.rewrite(request.arguments, "before_tool"))
 

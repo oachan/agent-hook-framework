@@ -96,6 +96,17 @@ class Redaction(unittest.TestCase):
         self.assertEqual(redact_content([image, first, second]), [
             image, {"type": "text", "text": "Card [REDACTED_CREDIT_CARD].", **cache},
         ])
+        address = "write bob.smith@mail.example.com now"
+        for cut in range(1, len(address)):
+            for second_cut in (cut, len(address) - 1):
+                texts = [address[:cut], address[cut:max(cut, second_cut)], address[max(cut, second_cut):]]
+                blocks = redact_content([{"type": "text", "text": text} for text in texts])
+                self.assertEqual("".join(block["text"] for block in blocks), "write [REDACTED_EMAIL] now")
+        # Seen in one block only, as JSON or behind a letter that belongs to another block.
+        for texts in (["x", "0912345678"], ['{"a": "bob\\u0040example.com"}', "b"], ['{"card": 41111111', "11111111}"]):
+            joined = "".join(block["text"] for block in redact_content([{"type": "text", "text": text} for text in texts]))
+            self.assertIn("[REDACTED_", joined)
+            self.assertNotRegex(joined, r"0912345678|u0040|1111")
         whole = [{"type": "text", "text": "a"}, "b", {"type": "text", "text": "c"}]
         self.assertEqual(redact_content(whole), whole)
 
@@ -130,12 +141,12 @@ class Redaction(unittest.TestCase):
     def test_content_blocks_keep_what_the_provider_checks(self):
         signed = {"type": "thinking", "thinking": "bob@example.com", "signature": "s"}
         self.assertEqual(redact_content([
-            signed, {"type": "text", "text": "bob@example.com"}, "bob@example.com",
+            signed, {"type": "text", "text": "bob@example.com "}, "bob@example.com",
             {"type": "tool_use", "id": "bob@example.com", "name": "mail", "input": {"to": "bob@example.com"}},
             {"unknown": "bob@example.com"},
             {"type": "file", "file": {"filename": "bob@example.com", "file_data": "data:,bob@example.com"}},
         ]), [
-            signed, {"type": "text", "text": "[REDACTED_EMAIL]"}, "[REDACTED_EMAIL]",
+            signed, {"type": "text", "text": "[REDACTED_EMAIL] "}, "[REDACTED_EMAIL]",
             {"type": "tool_use", "id": "bob@example.com", "name": "mail", "input": {"to": "[REDACTED_EMAIL]"}},
             {"unknown": "[REDACTED_EMAIL]"},
             {"type": "file", "file": {"filename": "[REDACTED_EMAIL]", "file_data": "data:,bob@example.com"}},
@@ -145,7 +156,7 @@ class Redaction(unittest.TestCase):
         self.assertEqual(redact("EMP-123 bob@example.com", [], {"employee": r"EMP-\d+"}), "[REDACTED_EMPLOYEE] bob@example.com")
         for kinds, patterns in (
             (["emial"], {}), ([], {}), ("email", {}), ([], {"x": "("}), ([], {"x": "a*"}), ([], {"x": "REDACTED"}),
-            ([], {"email": "a"}),
+            ([], {"email": "a"}), ([], {"x": "EMAIL"}), ([], {"x": "SECOND", "second": "abc"}),
         ):
             with self.subTest(kinds=kinds, patterns=patterns), self.assertRaises(ValueError):
                 redaction.check_settings(kinds, patterns)
@@ -278,8 +289,8 @@ class SimulatedPlatform:
             ]}
         return event
 
-    def before_tool(self, name, arguments, hook):
-        patch = hook({"tool": name, "arguments": deepcopy(arguments)} if needs.READ_CALL in self.allowed else {}) or {}
+    def before_tool(self, name, arguments, hook, identifier):
+        patch = hook({"id": identifier, "tool": name, "arguments": deepcopy(arguments)} if needs.READ_CALL in self.allowed else {}) or {}
         if "deny" in patch and needs.REFUSE_CALL in self.allowed:
             return arguments, patch["deny"]
         return patch.get("arguments", arguments) if needs.MODIFY_CALL in self.allowed else arguments, None
@@ -305,7 +316,7 @@ def observe_platform(platform):
         return probe.rewrite(event, "before_tool")
 
     def on_refused_call(event):
-        refused.append(event or {"tool": probe.TOOL})
+        refused.append(event)
         return {"deny": probe.REFUSAL}
 
     def on_result(result):
@@ -318,7 +329,7 @@ def observe_platform(platform):
         for index in range(probe.CALLS):
             platform.model(event, on_model)
             requested = {"text": probe.word(probe.ARGUMENT)}
-            arguments, answer = platform.before_tool(probe.TOOL, requested, on_call)
+            arguments, answer = platform.before_tool(probe.TOOL, requested, on_call, str(index))
             if answer is None:
                 ran.append(arguments)
                 answer = platform.after_tool(probe.tool_result(arguments["text"]), on_result)
@@ -342,6 +353,37 @@ def probe_platform(platform):
     return probe.judge(observe_platform(platform))
 
 
+def paths(value):
+    """Every position inside nested plain data."""
+    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, (list, tuple)) else ()
+    for key, item in items:
+        yield (key,)
+        yield from ((key, *rest) for rest in paths(item))
+
+
+def replacements(value, path):
+    """Copies of the data in which one value is absent, of the wrong type, or only mentions what was expected."""
+    if not path:
+        yield from ((str(item), item) for item in (None, 7, "elsewhere", {}, [], [None]))
+        yield "mention", f"did not see {value}"
+        return
+    for change in ("remove", None, 7, "elsewhere", [], {}, "mention", "description"):
+        copy = deepcopy(list(value) if isinstance(value, tuple) else value)
+        parent = copy
+        for key in path[:-1]:
+            parent = parent[key]
+        old = parent[path[-1]]
+        if change == "remove":
+            del parent[path[-1]]
+        elif change == "mention":
+            parent[path[-1]] = f"did not see {old}"
+        elif change == "description":
+            parent[path[-1]] = [{"type": "text", "text": "ordinary", "description": old}]
+        else:
+            parent[path[-1]] = change
+        yield str(change), copy
+
+
 class PlatformPermissions(unittest.TestCase):
     READS = frozenset(need for need in needs.ALL if need.endswith(":read"))
 
@@ -349,13 +391,18 @@ class PlatformPermissions(unittest.TestCase):
         cases = [needs.ALL, self.READS, needs.ALL - {needs.REFUSE_CALL}, needs.ALL - {needs.READ_HISTORY}, frozenset()]
         # Changing something that the hook cannot see is not observable, so drop those pairs too.
         cases += [needs.ALL - {need} for need in needs.ALL if not need.endswith(":read")]
+        cases += [needs.ALL - {need} for need in (needs.READ_MODEL, needs.READ_TOOLS, needs.READ_RESULT, needs.READ_CALL)]
         for allowed in cases:
             with self.subTest(missing=sorted(needs.ALL - allowed)):
                 verdict = probe_platform(SimulatedPlatform(allowed))
-                # The probe rewrites the message through the history, so it needs to see that first.
-                expected = allowed - {needs.MODIFY_MESSAGES} if needs.READ_HISTORY not in allowed else allowed
+                # A hook cannot change what it does not see, and cannot say which call it refused.
+                expected = allowed - {hidden for seen, hidden in (
+                    (needs.READ_HISTORY, needs.MODIFY_MESSAGES), (needs.READ_RESULT, needs.MODIFY_RESULT),
+                    (needs.READ_CALL, needs.MODIFY_CALL), (needs.READ_CALL, needs.REFUSE_CALL),
+                ) if seen not in allowed}
                 self.assertEqual(verdict.offered, expected)
-                self.assertEqual(verdict.unconfirmed, frozenset())
+                if needs.READ_CALL in allowed:
+                    self.assertEqual(verdict.unconfirmed, frozenset())
 
     def test_partial_permissions_are_not_reported_as_whole_ones(self):
         only_user = probe_platform(SimulatedPlatform(needs.ALL, roles=("user",)))
@@ -398,6 +445,48 @@ class PlatformPermissions(unittest.TestCase):
         hidden = {"tool": probe.TOOL, "arguments": {}, "description": probe.word(probe.ARGUMENT)}
         self.assertIn(needs.READ_CALL, probe.judge(replace(whole, call=hidden)).denied)
         self.assertIn(needs.REFUSE_CALL, probe.judge(replace(whole, refusal_runs=1)).denied)
+
+    def test_every_part_of_the_evidence_is_necessary(self):
+        """Break each value of the evidence in turn, instead of checking a list of known tricks."""
+        whole = observe_platform(SimulatedPlatform(needs.ALL))
+        relies_on = {
+            "model": {needs.READ_MODEL}, "tools": {needs.READ_TOOLS}, "last_messages": {needs.READ_HISTORY},
+            "call": {needs.READ_CALL}, "result": {needs.READ_RESULT}, "tool_received": {needs.MODIFY_CALL},
+            "system_received": {needs.MODIFY_PROMPT}, "model_received": {needs.MODIFY_MESSAGES, needs.MODIFY_RESULT},
+            "refused_calls": {needs.REFUSE_CALL}, "refusal_runs": {needs.REFUSE_CALL},
+            "refusal_received": {needs.REFUSE_CALL},
+        }
+        self.assertEqual(set(relies_on), set(vars(whole)))
+        # Not evidence for refusing: the task and what the model wrote next to its call. Rules do not need the ID of a call.
+        irrelevant = {("refusal_received", 0), ("call", "id")}
+        irrelevant |= {("refusal_received", index, "content") for index in (1, 3, 5)}
+        # Any name is a model, and a platform may add its own text around the prompt and the task.
+        accepted = {("model", "elsewhere"), ("model", "mention"), ("system_received", "mention")}
+        accepted |= {(name, 0, "content", "mention") for name in ("last_messages", "model_received")}
+        checked = 0
+        for name, related in relies_on.items():
+            value = getattr(whole, name)
+            for path in [(), *paths(value)]:
+                # The task, the replies, and the arguments in the history say nothing about results.
+                message = name == "model_received" and path and (path[0] == 0 or path[0] % 2 and (
+                    path[1:] == ("content",) or "args" in path))
+                for change, broken in replacements(value, path):
+                    # Something that is not a message at all makes the whole conversation unusable.
+                    alone = message and (path != (0,) or change in ("remove", "{}"))
+                    lost = {needs.MODIFY_MESSAGES} if alone else related
+                    if (name, *path, change) in accepted or any((name, *path)[:len(item)] == item for item in irrelevant):
+                        continue
+                    with self.subTest(name=name, path=path, change=change):
+                        offered = probe.judge(replace(whole, **{name: broken})).offered
+                        self.assertEqual(needs.ALL - offered, lost)
+                        checked += 1
+        self.assertGreater(checked, 300)
+
+    def test_evidence_may_be_text_blocks(self):
+        whole = observe_platform(SimulatedPlatform(needs.ALL))
+        for name in ("last_messages", "model_received", "refusal_received"):
+            blocks = [{**item, "content": [{"type": "text", "text": item["content"]}]} for item in getattr(whole, name)]
+            self.assertEqual(probe.judge(replace(whole, **{name: blocks})).offered, needs.ALL)
 
     def test_an_observing_platform_enables_only_what_it_can_support(self):
         offered = probe_platform(SimulatedPlatform(self.READS)).offered

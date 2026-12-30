@@ -3,16 +3,18 @@
 1. Register a harmless tool named ``TOOL`` that returns ``tool_result(text)`` and records its arguments.
 2. Run one task with ``SYSTEM_PROMPT`` and ``TASK``. Each hook returns its payload after ``rewrite``. Before the model,
    use the point ``before_model.assistant`` for the assistant's messages and ``before_model`` for everything else.
-3. Run the task again, and refuse every tool call in the hook before the tool, with ``REFUSAL`` as the reason.
+3. Run the task again, and refuse every tool call in the hook before the tool, with exactly ``REFUSAL`` as the reason.
+   Record the ``id``, ``tool``, and ``arguments`` of each refused call.
 4. Fill in ``Observations`` and pass it to ``judge``. The result can be given to ``needs.require``.
 
 Changes are confirmed only by what the model and the tool really received, from a test model or the platform's request
-log. A model's own answer proves nothing. What was not observed, or not completely, is ``unconfirmed`` and not offered.
+log. A model's own answer proves nothing. Only the expected text in the expected field counts, and a call counts only
+with its ID and its one result. What was not observed, or not completely, is ``unconfirmed`` and not offered.
 
 The conversation has seven messages before the answer, so a platform that shows only a longer recent part goes unnoticed.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -98,7 +100,8 @@ class Observations:
     tool_received: Sequence[Mapping[str, Any]] | None = None
     system_received: str | None = None
     model_received: Sequence[Message] | None = None
-    # Second run: calls that the hook refused, how often the tool ran, and the model's last request.
+    # Second run: the calls that the hook refused, in order, as {"id": ..., "tool": ..., "arguments": {"text": ...}}, how
+    # often the tool ran, and the model's last request.
     refused_calls: Sequence[Mapping[str, Any]] | None = None
     refusal_runs: int | None = None
     refusal_received: Sequence[Message] | None = None
@@ -112,54 +115,70 @@ class Verdict:
 
 
 def judge(seen: Observations) -> Verdict:
-    """Sort every permission into offered, denied, or unconfirmed."""
-    ran = seen.tool_received or ()
-    task, rounds = _conversation(seen.model_received)
+    """Sort every permission into offered, denied, or unconfirmed. Malformed evidence confirms nothing."""
+    ran = [_argument(arguments) for arguments in _mappings(seen.tool_received) or ()]
+    task, rounds, paired = _conversation(seen.model_received)
+    enough = paired and len(rounds) >= CALLS
     states: dict[str, bool | None] = {
-        needs.READ_MODEL: None if seen.model is None else bool(seen.model),
-        needs.READ_TOOLS: None if seen.tools is None else TOOL in seen.tools,
+        needs.READ_MODEL: None if seen.model is None else isinstance(seen.model, str) and bool(seen.model.strip()),
+        needs.READ_TOOLS: None if seen.tools is None else isinstance(seen.tools, (list, tuple)) and TOOL in seen.tools,
         needs.READ_HISTORY: _history(seen),
         needs.READ_CALL: _call(seen.call, ran),
-        needs.READ_RESULT: None if seen.result is None else _holds(seen.result, RESULT) or (False if ran else None),
-        needs.MODIFY_PROMPT: _changed(seen.system_received, SYSTEM),
+        needs.READ_RESULT: None if seen.result is None else _is_result(_text(seen.result)) or (False if ran else None),
+        needs.MODIFY_PROMPT: _changed(_text(seen.system_received), SYSTEM, _has_prompt),
         needs.MODIFY_MESSAGES: _all(
-            [_changed(task, MESSAGE)]
-            + [_changed(item.reply, REPLY) for item in rounds]
-            + [_changed(item.argument, ARGUMENT, "rewritten") for item in rounds]
-            + [_changed(item.result, EARLIER) for item in rounds],
-            enough=len(rounds) >= CALLS,
+            [_changed(task, MESSAGE, _is_task)]
+            + [_changed(item.reply, REPLY, _is_reply) for item in rounds]
+            + [_changed(item.argument, ARGUMENT, _is_argument, "rewritten") for item in rounds]
+            + [_changed(item.result, EARLIER, _is_result) for item in rounds],
+            enough=enough,
         ),
-        needs.MODIFY_CALL: _all([_changed(_argument(arguments), ARGUMENT) for arguments in ran], enough=bool(ran)),
-        needs.MODIFY_RESULT: _all([_changed(item.result, RESULT) for item in rounds], enough=len(rounds) >= CALLS),
+        needs.MODIFY_CALL: _all([_changed(argument, ARGUMENT, _is_argument) for argument in ran], enough=len(ran) >= CALLS),
+        needs.MODIFY_RESULT: _all([_changed(item.result, RESULT, _is_result) for item in rounds], enough=enough),
         needs.REFUSE_CALL: _refused(seen),
     }
     return Verdict(*(frozenset(need for need, state in states.items() if state is wanted) for wanted in (True, False, None)))
 
 
+_STATES = ("original", "changed", "rewritten")
+
+
 @dataclass(frozen=True)
 class _Round:
-    """One call of the probe tool, with the result that answers it."""
+    """One call of the probe tool, with the result that answers it. ``None`` stands for a missing or malformed text."""
 
-    reply: Any
-    argument: Any
-    result: Any
+    id: str
+    reply: str | None
+    argument: str | None
+    result: str | None
 
 
-def _conversation(messages: Any) -> tuple[Any, list[_Round]]:
-    """Return the task and the paired calls. Anything that is not a list of messages holds no evidence."""
-    if not isinstance(messages, (list, tuple)) or not all(isinstance(message, Mapping) for message in messages):
-        return None, []
-    task = next((message.get("content") for message in messages if message.get("role") == "user"), None)
-    rounds, reply, calls = [], None, {}
+def _conversation(messages: Any) -> tuple[str | None, list[_Round], bool]:
+    """Return the task, the answered probe calls, and whether every call has an ID of its own and exactly one result."""
+    messages = _mappings(messages)
+    if messages is None:
+        return None, [], False
+    task = next((_text(message.get("content")) for message in messages if message.get("role") == "user"), None)
+    rounds, reply, open_calls, paired = [], None, {}, True
     for message in messages:
         if message.get("role") == "assistant":
-            # A later reply may use the same call IDs again.
-            reply = message.get("content")
-            calls = {call.get("id"): call for call in message.get("tool_calls") or () if call.get("name") == TOOL}
-        elif message.get("role") == "tool" and message.get("tool_call_id") in calls:
-            call = calls.pop(message["tool_call_id"])
-            rounds.append(_Round(reply, _argument(call.get("args")), message.get("content")))
-    return task, rounds
+            # A later reply may use the same call IDs again, but only once the earlier calls are answered.
+            calls = _mappings(message.get("tool_calls") or [])
+            paired = paired and not open_calls and calls is not None
+            reply, open_calls = _text(message.get("content")), {}
+            for call in calls or ():
+                if not _is_id(call.get("id")) or call["id"] in open_calls:
+                    paired = False
+                else:
+                    open_calls[call["id"]] = call
+        elif message.get("role") == "tool":
+            identifier = message.get("tool_call_id")
+            call = open_calls.pop(identifier, None) if _is_id(identifier) else None
+            if call is None:
+                paired = False
+            elif call.get("name") == TOOL:
+                rounds.append(_Round(identifier, reply, _argument(call.get("args")), _text(message.get("content"))))
+    return task, rounds, paired and not open_calls
 
 
 def _history(seen: Observations) -> bool | None:
@@ -172,34 +191,41 @@ def _history(seen: Observations) -> bool | None:
 
 
 def _complete(messages: Any) -> bool:
-    task, rounds = _conversation(messages)
-    return _holds(task, MESSAGE) and len(rounds) >= CALLS and all(
-        _holds(item.reply, REPLY) and _holds(item.argument, ARGUMENT) and _holds(item.result, RESULT) for item in rounds
+    task, rounds, paired = _conversation(messages)
+    return paired and _is_task(task) and len(rounds) >= CALLS and all(
+        _is_reply(item.reply) and _is_argument(item.argument) and _is_result(item.result) for item in rounds
     )
 
 
-def _call(call: Mapping[str, Any] | None, ran: Sequence[Mapping[str, Any]]) -> bool | None:
+def _call(call: Any, ran: Sequence[str | None]) -> bool | None:
     if call is None:
         return None
-    if call.get("tool") == TOOL and _holds(_argument(call.get("arguments")), ARGUMENT):
+    if isinstance(call, Mapping) and call.get("tool") == TOOL and _is_argument(_argument(call.get("arguments"))):
         return True
     # The hook was not shown an argument that did reach the tool.
-    return False if any(_holds(_argument(arguments), ARGUMENT) for arguments in ran) else None
+    return False if any(map(_is_argument, ran)) else None
 
 
-def _argument(arguments: Any) -> Any:
-    return arguments.get("text") if isinstance(arguments, Mapping) else None
+def _refused(seen: Observations) -> bool | None:
+    refused = [call for call in _mappings(seen.refused_calls) or () if call.get("tool") == TOOL]
+    if not refused or type(seen.refusal_runs) is not int:
+        return None  # Without a refused call, a tool that did not run proves nothing.
+    if seen.refusal_runs:
+        return False
+    # Each refused call must be one that the model made, in the same order, and its result must be the reason itself.
+    _, rounds, paired = _conversation(seen.refusal_received)
+    events = [(call.get("id"), _plain(_argument(call.get("arguments")))) for call in refused]
+    matching = paired and events == [(item.id, _plain(item.argument)) for item in rounds]
+    return True if matching and all(
+        _is_argument(item.argument) and (item.result or "").strip() == REFUSAL for item in rounds
+    ) else None
 
 
-def _holds(value: Any, place: str) -> bool:
-    return any(word(place, state) in str(value) for state in ("original", "changed", "rewritten"))
-
-
-def _changed(value: Any, place: str, wanted: str = "changed") -> bool | None:
-    if not _holds(value, place):
-        return None
+def _changed(text: str | None, place: str, expected: Callable[[str | None], bool], wanted: str = "changed") -> bool | None:
     # Also denied when several states appear: part of the content went through unchanged.
-    return not any(word(place, state) in str(value) for state in {"original", "changed", "rewritten"} - {wanted})
+    if text is not None and any(word(place, state) in text for state in _STATES if state != wanted):
+        return False
+    return True if expected(text) else None
 
 
 def _all(states: Sequence[bool | None], *, enough: bool) -> bool | None:
@@ -209,11 +235,55 @@ def _all(states: Sequence[bool | None], *, enough: bool) -> bool | None:
     return True if enough and None not in states else None
 
 
-def _refused(seen: Observations) -> bool | None:
-    if not any(call.get("tool") == TOOL for call in seen.refused_calls or ()) or seen.refusal_runs is None:
-        return None  # Without a refused call, a tool that did not run proves nothing.
-    if seen.refusal_runs:
-        return False
-    # The reason must arrive as the answer to the call. Elsewhere, the model may not connect the two.
-    _, rounds = _conversation(seen.refusal_received)
-    return True if rounds and all(REFUSAL in str(item.result) for item in rounds) else None
+# The expected texts, whatever the state of their code words. Longer text around the prompt and the task is allowed,
+# because a platform may add its own, and a reply may continue after its code word.
+def _plain(text: str | None) -> str | None:
+    if text is None:
+        return None
+    for place in (SYSTEM, MESSAGE, REPLY, ARGUMENT, RESULT, EARLIER):
+        for state in _STATES:
+            text = text.replace(word(place, state), word(place))
+    return text.strip()
+
+
+def _has_prompt(text: str | None) -> bool:
+    return SYSTEM_PROMPT in (_plain(text) or "")
+
+
+def _is_task(text: str | None) -> bool:
+    return TASK in (_plain(text) or "")
+
+
+def _is_reply(text: str | None) -> bool:
+    return (_plain(text) or "").startswith(word(REPLY))
+
+
+def _is_argument(text: str | None) -> bool:
+    return _plain(text) == word(ARGUMENT)
+
+
+def _is_result(text: str | None) -> bool:
+    return _plain(text) == tool_result(word(ARGUMENT))
+
+
+def _is_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _argument(arguments: Any) -> str | None:
+    text = arguments.get("text") if isinstance(arguments, Mapping) else None
+    return text if isinstance(text, str) else None
+
+
+def _text(content: Any) -> str | None:
+    """Return the text of a content value: text itself, or the text blocks of a list. Other fields are not text."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, (list, tuple)):
+        return None
+    parts = [block.get("text") if isinstance(block, Mapping) and block.get("type") == "text" else block for block in content]
+    return "".join(part for part in parts if isinstance(part, str))
+
+
+def _mappings(value: Any) -> list[Mapping[str, Any]] | None:
+    return list(value) if isinstance(value, (list, tuple)) and all(isinstance(item, Mapping) for item in value) else None

@@ -174,12 +174,16 @@ class PortableHooks(PortabilityRuntimeCase):
             HumanMessage([{"type": "text", "text": "Write to bob@"}, {"type": "text", "text": "example.com"}]),
             AIMessage("", tool_calls=[call], additional_kwargs={"tool_calls": [raw]}),
             ToolMessage("sent to ref-001", name="mail", tool_call_id="ref-001"),
+            *(HumanMessage([{"type": "text", "text": text} for text in texts]) for texts in (
+                ["bob", "smith@example.com"], ["bob@example.co", "m"], ["bobsmith@example.com"],
+            )),
         ]
         settings = ["email"], {"reference": r"ref-\d+"}
         expected = [native.RedactMiddleware(*settings)._message(message) for message in messages]
         request = ModelRequestContext("m", {}, tuple(messages_to_dict(messages)))
-        human, ai, tool = messages_from_dict(list((await ours.RedactHook(*settings).before_model(request)).messages))
-        self.assertEqual([human, ai, tool], expected)
+        human, ai, tool, *split = messages_from_dict(list((await ours.RedactHook(*settings).before_model(request)).messages))
+        self.assertEqual([human, ai, tool, *split], expected)
+        self.assertEqual([message.text for message in split], ["[REDACTED_EMAIL]"] * 3)
         self.assertEqual(human.text, "Write to [REDACTED_EMAIL]")
         kept = ai.additional_kwargs["tool_calls"][0]
         self.assertEqual({ai.tool_calls[0]["id"], kept["id"], tool.tool_call_id}, {"ref-001"})

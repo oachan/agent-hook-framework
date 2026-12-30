@@ -57,8 +57,8 @@ def check_settings(kinds: Sequence[str], patterns: Mapping[str, str]) -> None:
             compiled = re.compile(pattern)
         except re.error as exc:
             raise ValueError(f"Pattern {name!r} is not valid: {exc}") from exc
-        if compiled.search("") or compiled.search(_label(name)):
-            raise ValueError(f"Pattern {name!r} matches empty text or its own replacement")
+        if compiled.search("") or any(compiled.search(_label(label)) for label in (*KINDS, *patterns)):
+            raise ValueError(f"Pattern {name!r} matches empty text or a replacement label")
 
 
 def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None) -> Any:
@@ -76,11 +76,7 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
                 return value if changed == data else json.dumps(changed, ensure_ascii=False)
             except (ValueError, RecursionError):
                 pass  # Not JSON, or nested too deeply: check it as text.
-        for kind in kinds:
-            value = _replace(value, kind)
-        for name, pattern in (patterns or {}).items():
-            value = re.sub(pattern, lambda match: _label(name), value)
-        return value
+        return _cover(value, _spans(value, kinds, patterns))
     if type(value) is int or type(value) is float and math.isfinite(value) and value.is_integer():
         if abs(value) >= 10**100:
             return value  # Longer than any supported format, and Python limits how long a number it writes out.
@@ -114,13 +110,14 @@ def redact_content(content: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns:
     result: list[Any] = []
     run: list[Any] = []  # Consecutive text blocks. A model reads them as one text.
     for block in content:
-        changed = _block(block, kinds, patterns) if isinstance(block, dict) else redact(block, kinds, patterns)
-        if _text(changed) is None:
-            result += [*_join(run, kinds, patterns), changed]
+        text = _text(block)
+        if text is None or _is_json(text):
+            result += _redact_run(run, kinds, patterns)
             run = []
+            result.append(_block(block, kinds, patterns) if isinstance(block, dict) else redact(block, kinds, patterns))
         else:
-            run.append(changed)
-    return result + _join(run, kinds, patterns)
+            run.append(block)
+    return result + _redact_run(run, kinds, patterns)
 
 
 def redact_message(
@@ -186,16 +183,39 @@ def _text(block: Any) -> str | None:
     return block if isinstance(block, str) else None
 
 
-def _join(run: list[Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> list[Any]:
-    """Merge redacted text blocks when personal data is split between them; otherwise keep them as they are."""
-    text = "".join(map(_text, run))
-    changed = redact(text, kinds, patterns)
-    if len(run) < 2 or changed == text:
-        return run
+def _is_json(text: str) -> bool:
+    if text.lstrip()[:1] not in ("{", "[", '"'):
+        return False
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _redact_run(run: list[Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> list[Any]:
+    """Redact consecutive text blocks. They stay separate unless a match, or JSON, is split between them."""
+    texts = [_text(block) or "" for block in run]
+    whole = "".join(texts)
+    blocks = [_block(block, kinds, patterns) if isinstance(block, dict) else redact(block, kinds, patterns) for block in run]
+    if len(run) > 1 and _is_json(whole):
+        changed = redact(whole, kinds, patterns)
+        return blocks if changed == whole else [_merge(blocks, changed)]
+    # Matches in the whole text count, and so do those that are visible only in one block.
+    spans, edges = _spans(whole, kinds, patterns), [0]
+    for text in texts:
+        spans += [(start + edges[-1], end + edges[-1], name) for start, end, name in _spans(text, kinds, patterns)]
+        edges.append(edges[-1] + len(text))
+    if any(start < edge < end for start, end, _ in spans for edge in edges):
+        return [_merge(blocks, _cover(whole, spans))]
+    return blocks
+
+
+def _merge(blocks: list[Any], text: str) -> dict[str, Any]:
     merged = {"type": "text"}
-    for block in run:
+    for block in blocks:
         merged.update(block if isinstance(block, dict) else {})
-    return [{**merged, "text": changed}]
+    return {**merged, "text": text}
 
 
 def _keep_repeated(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -211,23 +231,39 @@ def _keep_repeated(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _replace(text: str, kind: str) -> str:
-    expression, valid = KINDS[kind]
-    if valid is None:
-        return expression.sub(_label(kind), text)
-    # Another number may stand right before a card number, so candidates can overlap. Cover all that are valid.
-    spans: list[list[int]] = []
-    position = 0
-    while match := expression.search(text, position):
-        position = match.start() + 1
-        if valid(match[0]):
-            if spans and match.start() < spans[-1][1]:
-                spans[-1][1] = max(spans[-1][1], match.end())
+def _spans(text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> list[tuple[int, int, str]]:
+    """Find every match as (start, end, name). Matches may overlap."""
+    spans = []
+    for kind in kinds:
+        expression, valid = KINDS[kind]
+        position = 0
+        while match := expression.search(text, position):
+            if valid is None:
+                position = match.end()
             else:
-                spans.append([match.start(), match.end()])
-    for start, end in reversed(spans):
-        text = text[:start] + _label(kind) + text[end:]
-    return text
+                # Another number may stand right before a card number, so look for overlapping candidates too.
+                position = match.start() + 1
+                if not valid(match[0]):
+                    continue
+            spans.append((match.start(), match.end(), kind))
+    for name, pattern in (patterns or {}).items():
+        spans += [(match.start(), match.end(), name) for match in re.finditer(pattern, text) if match[0]]
+    return spans
+
+
+def _cover(text: str, spans: list[tuple[int, int, str]]) -> str:
+    """Replace the matches. Those that overlap become one label, named after the first and longest."""
+    joined: list[tuple[int, int, str]] = []
+    for start, end, name in sorted(spans, key=lambda span: (span[0], -span[1])):
+        if joined and start < joined[-1][1]:
+            joined[-1] = (joined[-1][0], max(joined[-1][1], end), joined[-1][2])
+        else:
+            joined.append((start, end, name))
+    parts, position = [], 0
+    for start, end, name in joined:
+        parts += [text[position:start], _label(name)]
+        position = end
+    return "".join([*parts, text[position:]])
 
 
 def _label(name: str) -> str:
