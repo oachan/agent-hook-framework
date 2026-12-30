@@ -1,0 +1,65 @@
+# 架構
+
+## 目標
+
+把 Agent 周邊的功能（提示調整、技能、驗證、追蹤等）封裝成可重用、可組合的能力。能力作者寫一次，使用者在 `agent.profile()` 選用並設定，不必修改 Agent 迴圈、Workflow 或 Worker。
+
+本專案自建可執行的 MVP 來驗證這個做法，沒有外部平台接入的工作。需求與驗收見 [issue #4](https://github.com/oachan/agent-hook-framework/issues/4)（MVP）與 [issue #2](https://github.com/oachan/agent-hook-framework/issues/2)（能力封裝）。
+
+## 組成
+
+| 層 | 責任 | 位置 |
+| --- | --- | --- |
+| Hook Core | 四個掛點、Context 與 Dispatcher，只用標準函式庫 | [`core/`](../src/agent_hook_framework/core) |
+| Profile 與執行環境 | 檢查定義、Agent 迴圈、儲存與 Worker | [`agent.py`](../src/agent_hook_framework/agent.py)、[`runtime/`](../src/agent_hook_framework/runtime)、[`worker.py`](../src/agent_hook_framework/worker.py) |
+| 技能與結果過濾 | 以 Hook 與 Tool 組成的能力 | [`skills.py`](../src/agent_hook_framework/skills.py) |
+| Deep Agents 整合 | middleware adapter 與本機 runtime | [`middleware/`](../src/agent_hook_framework/middleware)、[`integrations/`](../src/agent_hook_framework/integrations) |
+
+`agent.profile()` 與 Deep Agents 整合共用同一份 Hook Core，但註冊 Hook 的方式不同，見 [Deep Agents 整合](middleware.md#與-agentprofile-的關係)。
+
+## 執行流程
+
+1. `profile()` 檢查並固定定義。Hook 與 Tool 只留下名稱、版本與設定，不傳送程式碼。
+2. `run()` 先把定義與輸入寫入 PostgreSQL，再啟動 Temporal Workflow。Temporal 只收到任務 ID、輪次、呼叫序號與可否重試。
+3. 每輪由 Worker 依設定重建 Hook 與 Tool，再執行一次模型步驟，以及零到多次 Tool 步驟。每個步驟的結果各自寫入 PostgreSQL。
+4. 模型不再要求 Tool 時，`run()` 從 PostgreSQL 讀回答案。
+
+Worker 中斷時，已記錄的 Tool 不會重跑，未完成的模型步驟約 20 秒後由其他 Worker 接手。
+
+## Hook 契約
+
+### 四個掛點
+
+| 掛點 | 可取得的資料 |
+| --- | --- |
+| `before_model` | 結構化訊息、system message、tool schema、模型參數、模型識別與能力 |
+| `after_model` | 模型回應、tool calls、usage、provider metadata，以及可取得時的拒絕與錯誤資訊 |
+| `before_tool` | Tool 名稱、參數、`tool_call_id`、`invocation_id` |
+| `after_tool` | Tool 結果、結果 metadata、`tool_call_id`、`invocation_id` |
+
+欄位定義見 [`contexts.py`](../src/agent_hook_framework/core/contexts.py)。識別欄位對 Hook 是唯讀。
+
+### 規則
+
+| ID | 規則 |
+| --- | --- |
+| CORE-1 | Core 可在沒有安裝 Temporal、Deep Agents 或 LangGraph 的環境使用與測試。 |
+| CORE-2 | Hook 依清單順序執行，只需實作用到的掛點。回傳同型別 Context 會改變後續資料，回傳 `None` 只觀察。 |
+| CTX-1 | 每次呼叫有自己的 Context。`before_model` 只改變當次請求，不改變保存的對話。 |
+| INT-1 | Hook 在原本的模型或 Tool 步驟內執行，不增加 Temporal 步驟，也不控制重試與逾時。 |
+| INT-2 | 重試時沿用同一個 `invocation_id`，有副作用的 Tool 可用它去重。 |
+| ADP-1 | 具名 adapter 在最終模型選定後轉換請求，結果與原生 middleware 相同。 |
+| ADP-2 | 轉換只影響當次請求。不支援的 middleware 類別或版本在註冊時失敗。 |
+
+`agent.profile()` 目前不把 `invocation_id` 交給 Tool，因此還不能在 Tool 內去重。它改為只執行一次有副作用的 Tool，無法確認結果時回報 `RunOutcomeUnknown`。第一階段的[實驗 Worker](../src/agent_hook_framework/examples/worker.py) 則示範以同一個 ID 去重。
+
+## 目前不做
+
+Agent 起訖掛點、包住整個呼叫的 handler、由 Hook 控制流程或重試。需要持久狀態或暫停與恢復的功能，例如人工審批，無法只靠這四個掛點完成。
+
+## 背景資料
+
+以下是早期設計資料，部分內容仍以平台接入為前提。
+
+- [Temporal MVP 架構設計與跨框架擴充](https://app.notion.com/p/4393fec3cd3781e388ecdd48004dda2a)
+- [Deep Agents Middleware Survey｜Hook 轉換相容性分析](https://app.notion.com/p/4393fec3cd3781cda9bee9a68d2f3556)

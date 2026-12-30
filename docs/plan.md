@@ -1,15 +1,15 @@
-# Agent Hook Framework 實作計畫
+# 第一階段完成紀錄
 
-以 [實作意圖](intent.md) 與 [規格](spec.md) 為準。程式放在 `src/agent_hook_framework/`，行為對照與整合案例放在 `tests/`。
+> 這是 `agent.profile()` MVP 之前的紀錄，不是目前的計畫。完成狀態指本機的 Deep Agents 整合與[實驗 Worker](../src/agent_hook_framework/examples/worker.py)，不代表 `agent.profile()` 支援相同功能，例如有副作用工具的去重。目前的功能見[使用說明](usage.md)，後續工作見 [GitHub issues](https://github.com/oachan/agent-hook-framework/issues)。
 
-本輪以本機實驗 Worker 模擬平台。下列完成狀態以本機 Temporal Server、真實 Worker、stub 模型與 SQLite 工具的測試結果為準。正式平台接線另依其實際契約驗收。
+當時以本機實驗 Worker 模擬平台，結果來自本機 Temporal Server、真實 Worker、stub 模型與 SQLite 工具的測試。文中的 `CORE-1` 等代號見[架構](architecture.md#規則)。
 
 ## 1. 取得整合基準並提早驗證 request 契約
 
 - [x] 確認實驗 Worker 和 Model／Tool Activity 基準，記錄名稱、輸入輸出、Retry／Timeout、錯誤分類及邏輯呼叫 ID 來源，並對照零 Hook 時的呼叫內容、輸出與 Activity 名稱。對應 `INT-1`、`INT-2`。
 - [x] 確認 Deep Agents／LangChain 實驗版本。用 stub model profiles 和一組圖文 history 記錄原生 `UnsupportedContentMiddleware` 送出的 request。用這組 fixture 驗證 `ModelRequestContext` 能表達 content blocks 與最終模型能力。對應 `CTX-1`、`ADP-1`、`ADP-2`。
 
-[既有 Temporal lab](../../deepagents-temporal-lab/app/worker.py) 透過 `DeepAgentsPlugin` 註冊 Workflow。實驗改用顯式註冊的 [Worker](../src/agent_hook_framework/examples/worker.py) 與 [Activity 契約](../src/agent_hook_framework/examples/workflow.py)，可直接比對 Hook 前後的行為。
+既有的 `deepagents-temporal-lab`（不在本 repo）透過 `DeepAgentsPlugin` 註冊 Workflow。實驗改用顯式註冊的 [Worker](../src/agent_hook_framework/examples/worker.py) 與 [Activity 契約](../src/agent_hook_framework/examples/workflow.py)，可直接比對 Hook 前後的行為。
 
 ## 2. 完成 Hook Core 與 Temporal MVP
 
@@ -26,7 +26,7 @@ Core 的四個 Hook 點已完成。10 項 Core 測試可在停用 site-packages 
 ## 4. 交付首個 Deep Agents Adapter
 
 - [x] 將 `UnsupportedContentMiddleware` adapter 接入實驗 Worker 的同一份 Hook 清單。依鎖定版本與 middleware 類別驗證註冊。對應 `ADP-1`、`ADP-2`。
-- [x] 經由 Worker 重跑原生與 adapter 的 request 對照。驗證同一歷史切換文字與多模態模型，在最終模型選定後每次只轉換一次，原歷史保留圖片。版本與執行指令見 [README](../README.md)。對應 `CTX-1`、`ADP-1`、`ADP-2`。
+- [x] 經由 Worker 重跑原生與 adapter 的 request 對照。驗證同一歷史切換文字與多模態模型，在最終模型選定後每次只轉換一次，原歷史保留圖片。版本與執行指令見[開發說明](development.md)。對應 `CTX-1`、`ADP-1`、`ADP-2`。
 
 ## 5. 擴充 Middleware 相容性
 
@@ -38,7 +38,7 @@ Core 的四個 Hook 點已完成。10 項 Core 測試可在停用 site-packages 
 
 ## 6. 常用 Deep Agents Middleware 驗收清單
 
-以專案鎖定的 Python Deep Agents 版本為對照。下列 12 項均有可重跑的本機行為測試。Temporal 與 Activity 沿用實驗環境，檔案、技能、子代理、摘要、審批與待辦透過本機 Deep Agents runtime 驗收。 [使用與重跑方式](../README.md#本機-deep-agents-runtime)
+以專案鎖定的 Python Deep Agents 版本為對照。下列 12 項均有可重跑的本機行為測試。Temporal 與 Activity 沿用實驗環境，檔案、技能、子代理、摘要、審批與待辦透過本機 Deep Agents runtime 驗收。 [使用與重跑方式](middleware.md#本機-deep-agents-runtime)
 
 ### 預設與依模型啟用
 
