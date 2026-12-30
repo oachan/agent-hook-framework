@@ -11,12 +11,9 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from agent_hook_framework import agent
 
-logger = logging.getLogger(__name__)
+from .orders import ORDERS
 
-ORDERS = {
-    "A123": {"status": "已到貨", "address": "台北市測試路 1 號"},
-    "B456": {"status": "配送中", "address": "高雄市範例街 2 號"},
-}
+logger = logging.getLogger(__name__)
 
 
 @agent.tool("lookup_order", idempotent=True)

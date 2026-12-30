@@ -7,9 +7,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
+
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from pydantic import ValidationError
 
 from ..core import HookDispatcher, ToolContext, ToolResponseContext
 from ..errors import CapabilityUnavailable, HookFailed
@@ -24,6 +26,35 @@ class LoadedTool:
     native: StructuredTool
     schema: dict[str, Any]
     idempotent: bool
+
+    def problem(self, arguments: dict[str, Any]) -> str | None:
+        """Say why the arguments do not fit, in words that the model can act on."""
+        unknown = set(arguments) - set(self.native.args)
+        if unknown:
+            return f"{self.name} does not accept {', '.join(sorted(unknown))}."
+        try:
+            self.native.args_schema.model_validate(arguments)
+        except ValidationError as exc:
+            problems = "; ".join(f"{'.'.join(map(str, item['loc']))}: {item['msg']}" for item in exc.errors())
+            return f"invalid arguments for {self.name}. {problems}"
+        return None
+
+    async def call(self, arguments: dict[str, Any]) -> Any:
+        return await self.native.ainvoke(arguments)
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedExternalTool:
+    name: str
+    schema: dict[str, Any]
+    idempotent: bool
+    runner: registry.ToolRunner
+
+    def problem(self, arguments: dict[str, Any]) -> str | None:
+        return self.runner.problem(arguments)
+
+    async def call(self, arguments: dict[str, Any]) -> Any:
+        return await self.runner.call(arguments)
 
 
 class HookChain:
@@ -61,7 +92,7 @@ class HookChain:
 class ResolvedProfile:
     model: str
     instructions: str
-    tools: dict[str, LoadedTool]
+    tools: dict[str, LoadedTool | LoadedExternalTool]
     hooks: HookChain
     parameters: dict[str, Any]
 
@@ -86,6 +117,9 @@ class Catalog:
                 raise CapabilityUnavailable(f"skills[{index}] {name} {_MISSING}")
         tools = {}
         for index, item in enumerate(spec["tools"]):
+            if "source" in item:
+                tools[item["name"]] = self._external(item, f"tools[{index}] {item['name']}")
+                continue
             loaded = self._tools.get(item["name"])
             if loaded is None:
                 raise CapabilityUnavailable(f"tools[{index}] {item['name']} {_MISSING}")
@@ -112,6 +146,17 @@ class Catalog:
             tools,
             HookChain(hooks),
             {names[key]: value for key, value in spec["model_settings"].items()},
+        )
+
+    @staticmethod
+    def _external(reference: dict[str, Any], label: str) -> LoadedExternalTool:
+        item = registry.ExternalTool(**reference)
+        source = registry.SOURCES.get(item.source)
+        if source is None:
+            raise CapabilityUnavailable(f"{label}: tool source {item.source} {_MISSING}")
+        schema = {"name": item.name, "description": item.description, "parameters": item.parameters}
+        return LoadedExternalTool(
+            item.name, {"type": "function", "function": schema}, item.idempotent, source(item),
         )
 
     @staticmethod

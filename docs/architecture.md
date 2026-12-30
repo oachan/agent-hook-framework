@@ -12,14 +12,14 @@
 | --- | --- | --- |
 | Hook Core | 四個掛點、Context 與 Dispatcher，只用標準函式庫 | [`core/`](../src/agent_hook_framework/core) |
 | Profile 與執行環境 | 檢查定義、Agent 迴圈、儲存與 Worker | [`agent.py`](../src/agent_hook_framework/agent.py)、[`runtime/`](../src/agent_hook_framework/runtime)、[`worker.py`](../src/agent_hook_framework/worker.py) |
-| 能力 | 把 Hook 與 Tool 組成一份，並提供技能、結果過濾、對話壓縮與待辦清單 | [`capabilities.py`](../src/agent_hook_framework/capabilities.py)、[`skills.py`](../src/agent_hook_framework/skills.py)、[`conversation.py`](../src/agent_hook_framework/conversation.py) |
+| 能力 | 把 Hook 與 Tool 組成一份，並提供技能、結果過濾、對話壓縮、待辦清單與 MCP 工具 | [`capabilities.py`](../src/agent_hook_framework/capabilities.py)、[`skills.py`](../src/agent_hook_framework/skills.py)、[`conversation.py`](../src/agent_hook_framework/conversation.py)、[`mcp.py`](../src/agent_hook_framework/mcp.py) |
 | Deep Agents 整合 | middleware adapter 與本機 runtime | [`middleware/`](../src/agent_hook_framework/middleware)、[`integrations/`](../src/agent_hook_framework/integrations) |
 
 `agent.profile()` 與 Deep Agents 整合共用同一份 Hook Core，但註冊 Hook 的方式不同，見 [Deep Agents 整合](middleware.md#與-agentprofile-的關係)。
 
 ## 執行流程
 
-1. `profile()` 檢查並固定定義。Hook 與 Tool 只留下名稱、版本與設定，不傳送程式碼。
+1. `profile()` 檢查並固定定義。Hook 與 Tool 只留下名稱、版本與設定，不傳送程式碼。外部工具（目前是 [MCP](mcp.md)）另外留下說明與參數 schema，因為 Worker 沒有對應的 Python 函式。
 2. `run()` 先把定義與輸入寫入 PostgreSQL，再啟動 Temporal Workflow。Temporal 只收到任務 ID、輪次、呼叫序號與可否重試。
 3. 每輪由 Worker 依設定重建 Hook 與 Tool，再執行一次模型步驟，以及零到多次 Tool 步驟。每個步驟的結果各自寫入 PostgreSQL。
 4. 模型不再要求 Tool 時，`run()` 從 PostgreSQL 讀回答案。
