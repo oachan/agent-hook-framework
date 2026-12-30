@@ -1,21 +1,21 @@
 """Skills that an agent discovers from a short catalog and reads in full on demand.
 
-    skills = Skills.from_directory("skills").select("order_summary")
-    assistant = agent.profile(
-        hooks=[skills.catalog_hook()],  # the model sees names and descriptions
-        tools=[skills.read_tool()],     # the model can read these skills, and no others
-    )
+    assistant = agent.profile(**skills("skills", only=["order_summary"]))
+
+The model sees names and descriptions in every request. It reads the full text with a tool, and only of these
+skills. ``Skills`` offers the hook and the tool separately, for the rare agent that needs just one of them.
 
 The Worker's ``--app`` module must import this module, which registers the hooks and the tool.
 """
 
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from . import agent
+from .capabilities import Capability
 from .core import ModelRequestContext, ToolResponseContext
 
 READ_SKILL = "read_skill"
@@ -70,6 +70,16 @@ class Skills:
 
     def read_tool(self) -> "ReadSkill":
         return ReadSkill({skill.name: skill.instructions for skill in self})
+
+
+def skills(source: Skills | str | Path, *, only: Sequence[str] | None = None) -> Capability:
+    """Give an agent on-demand skills. ``only`` is the allow list; leave it out to allow the whole source."""
+    chosen = source if isinstance(source, Skills) else Skills.from_directory(source)
+    if isinstance(only, str):
+        raise TypeError("only must be a list of skill names")
+    if only is not None:
+        chosen = chosen.select(*only)
+    return {"hooks": [chosen.catalog_hook()], "tools": [chosen.read_tool()]}
 
 
 @agent.tool(READ_SKILL, idempotent=True)

@@ -12,8 +12,9 @@ if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
 import skills_app as app
 
 from agent_hook_framework import agent
+from agent_hook_framework.capabilities import combine
 from agent_hook_framework.examples.on_demand_skills.capabilities import MODEL, SKILLS
-from agent_hook_framework.skills import FilterResultHook
+from agent_hook_framework.skills import FilterResultHook, Skill, Skills, skills
 from agent_hook_framework.worker import serve
 
 ORDER, REFUND = "FMT-7Q2X", "RFD-3K8M"
@@ -69,6 +70,21 @@ class SkillsRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(REFUND, refund.text)
         self.assertEqual(denied.messages[2]["data"]["status"], "error")
         self.assertNotIn(REFUND, str(denied.messages))
+
+    async def test_two_agents_reuse_the_package_with_same_named_skills(self):
+        other = Skills([Skill("order_summary", "整理訂單時使用", "開頭加上 REV-5T1N。")])
+        support, reviewer = (
+            agent.profile(model=MODEL, **combine(skills(source, only=["order_summary"]), hooks=[app.RecordRequests(key)]))
+            for source, key in ((SKILLS, "support"), (other, "reviewer"))
+        )
+        first, second = await asyncio.gather(support.run(TASK), reviewer.run(TASK))
+        self.assertIn(ORDER, first.text)
+        self.assertIn("REV-5T1N", second.text)
+        self.assertNotIn("REV-5T1N", str(first.messages) + str(app.RECEIVED["support"]))
+        self.assertNotIn(ORDER, str(second.messages) + str(app.RECEIVED["reviewer"]))
+        removed = await agent.profile(model=MODEL, hooks=[app.RecordRequests("removed")]).run(TASK)
+        (request,) = app.RECEIVED["removed"]
+        self.assertEqual((request.system_message, request.tools, removed.turns), (None, (), 1))
 
     async def test_filter_applies_to_the_model_and_the_stored_conversation(self):
         result, received = await self.run_with(TASK, "order_summary", extra=[FilterResultHook([r"FMT-\w+"])])
