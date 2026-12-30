@@ -1,5 +1,6 @@
-"""Public entry point for the framework-independent Hook Core."""
+"""Public entry point: agent profiles and the framework-independent Hook Core."""
 
+from . import agent
 from .core import HookDispatcher, ModelRequestContext, ModelResponseContext, ToolRequestContext, ToolResponseContext
 
 __all__ = [
@@ -8,4 +9,5 @@ __all__ = [
     "ModelResponseContext",
     "ToolRequestContext",
     "ToolResponseContext",
+    "agent",
 ]
