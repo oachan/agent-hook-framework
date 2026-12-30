@@ -97,4 +97,4 @@ def _name(tool) -> str:
 
 def _schema(name, tool):
     call = tool if inspect.isfunction(tool) else tool.__call__
-    return convert_to_openai_tool(StructuredTool.from_function(call, name=name, description=inspect.getdoc(tool)))
+    return convert_to_openai_tool(StructuredTool.from_function(call, name=name, description=inspect.getdoc(call)))

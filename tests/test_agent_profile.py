@@ -35,18 +35,18 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(agent.profile().spec["max_turns"], 8)
         spec = agent.profile(
             name="a", hooks=[app.Mask("phone"), app.Trace()],
-            tools=[app.lookup, "installed_elsewhere", app.ReadSkill(["brief"])],
+            tools=[app.lookup, "installed_elsewhere", app.ReadDocument(["brief"])],
         ).spec
         self.assertEqual(spec["hooks"][0], {"name": "test.mask", "version": 1, "config": {"field": "phone"}})
         self.assertEqual(spec["tools"], [
             {"name": "lookup", "config": {}}, {"name": "installed_elsewhere", "config": {}},
-            {"name": "read_skill", "config": {"allowed": ["brief"]}},
+            {"name": "read_document", "config": {"allowed": ["brief"]}},
         ])
         self.assertEqual(app.EVENTS, [])
 
     def test_definition_is_fixed_when_the_profile_is_created(self):
         allowed = ["brief"]
-        assistant = agent.profile(tools=[app.ReadSkill(allowed)])
+        assistant = agent.profile(tools=[app.ReadDocument(allowed)])
         allowed.append("private")
         self.assertEqual(assistant.spec["tools"][0]["config"], {"allowed": ["brief"]})
 
@@ -61,8 +61,8 @@ class ProfileTests(unittest.TestCase):
             ({"hooks": app.Mask()}, "hooks must be a list"),
             ({"tools": "lookup"}, "tools must be a list"),
             ({"tools": [lambda: 1]}, r"tools\[0\] .* is not registered"),
-            ({"tools": [app.ReadSkill]}, r"tools\[0\] is a class"),
-            ({"tools": ["read_skill"]}, r"takes settings; pass ReadSkill"),
+            ({"tools": [app.ReadDocument]}, r"tools\[0\] is a class"),
+            ({"tools": ["read_document"]}, r"takes settings; pass ReadDocument"),
             ({"tools": [app.lookup, "lookup"]}, r"tools\[1\] repeats"),
             ({"skills": ["brief", 3]}, r"skills\[1\]"),
             ({"max_turns": 0}, "max_turns"),

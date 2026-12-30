@@ -1,8 +1,12 @@
 """Skills that an agent discovers from a short catalog and reads in full on demand.
 
     skills = Skills.from_directory("skills").select("order_summary")
-    hooks = [skills.catalog_hook()]   # the model sees names and descriptions
-    tools = [skills.read_tool()]      # the model can read these skills, and no others
+    assistant = agent.profile(
+        hooks=[skills.catalog_hook()],  # the model sees names and descriptions
+        tools=[skills.read_tool()],     # the model can read these skills, and no others
+    )
+
+The Worker's ``--app`` module must import this module, which registers the hooks and the tool.
 """
 
 import re
@@ -11,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from . import agent
 from .core import ModelRequestContext, ToolResponseContext
 
 READ_SKILL = "read_skill"
@@ -67,25 +72,26 @@ class Skills:
         return ReadSkill({skill.name: skill.instructions for skill in self})
 
 
+@agent.tool(READ_SKILL, idempotent=True)
 @dataclass(frozen=True)
 class ReadSkill:
-    """Read the full instructions of a skill by its exact name. Do this before a task the skill covers."""
+    """Map names to full instructions. These are the only skills the tool can reach, with or without the hook."""
 
-    # The docstring above is what the model sees. The settings hold the only skills this tool can reach,
-    # so it enforces the allow list itself, with or without the catalog hook.
     instructions: dict[str, str] = field(repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "instructions", dict(self.instructions))
 
     async def __call__(self, name: str) -> str:
+        """Read the full instructions of a skill by its exact name. Do this before a task the skill covers."""
         if name not in self.instructions:
             # Unknown and forbidden names look the same, so the reply does not reveal other skills.
             allowed = ", ".join(self.instructions) or "none"
-            return f"Error: skill {name!r} is not available. Available skills: {allowed}."
+            raise agent.ToolError(f"Skill {name!r} is not available. Available skills: {allowed}.")
         return self.instructions[name]
 
 
+@agent.hook("skills.catalog")
 @dataclass(frozen=True)
 class SkillCatalogHook:
     """Add the names and descriptions of skills to the system message of each model request.
@@ -110,6 +116,7 @@ class SkillCatalogHook:
         return replace(context, system_message=_append_text(context.system_message, "\n".join(lines)))
 
 
+@agent.hook("results.filter")
 @dataclass(frozen=True)
 class FilterResultHook:
     """Replace text that matches any regular expression before a tool result is returned to the agent.

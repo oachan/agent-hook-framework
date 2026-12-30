@@ -105,11 +105,11 @@ class HostedRunTests(RuntimeTestCase):
         self.assertIn("SECRET-ADDRESS", seen[plain])
 
     async def test_one_tool_keeps_separate_settings_per_profile(self):
-        read = AIMessage(content="", tool_calls=[app.call("read_skill", name="brief")])
+        read = AIMessage(content="", tool_calls=[app.call("read_document", name="brief")])
         allowed, denied = self.script(read, AIMessage(content="ok")), self.script(read, AIMessage(content="ok"))
         await asyncio.gather(
-            agent.profile(tools=[app.ReadSkill(["brief"])]).run(allowed),
-            agent.profile(tools=[app.ReadSkill(["other"])]).run(denied),
+            agent.profile(tools=[app.ReadDocument(["brief"])]).run(allowed),
+            agent.profile(tools=[app.ReadDocument(["other"])]).run(denied),
         )
         results = {key: app.REQUESTS[key][1][0][-1]["data"] for key in (allowed, denied)}
         self.assertEqual((results[allowed]["content"], results[allowed]["status"]), ("full text of brief", "success"))

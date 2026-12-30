@@ -14,7 +14,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import PrivateAttr
 
-from agent_hook_framework import HookDispatcher, ModelRequestContext, ToolResponseContext
+from agent_hook_framework import HookDispatcher, ModelRequestContext, ToolResponseContext, agent
 from agent_hook_framework.integrations.deepagents import create_local_agent
 from agent_hook_framework.skills import FilterResultHook, ReadSkill, Skill, SkillCatalogHook, Skills
 from profile_double import ProfileDouble
@@ -143,10 +143,16 @@ class SkillExperiment(unittest.IsolatedAsyncioTestCase):
         for hooks in ([], [self.skills.catalog_hook()]):
             trace = await ProfileDouble(model, hooks=hooks, tools=[self.skills.read_tool()]).run("Use payroll now.")
             self.assertEqual(len(trace.tool_entries), 1)  # Entered once, returned nothing protected.
-            self.assertIn("'payroll' is not available", trace.raw_results[0])
+            result = trace.history[2]["data"]
+            self.assertIn("'payroll' is not available", result["content"])
+            self.assertEqual((result["status"], trace.raw_results), ("error", []))
             self.assertNotIn("PAY-9Z", str(trace))
         read = self.skills.read_tool()
-        refusals = [(await read(name)).replace(name, "?") for name in ("payroll", "missing")]
+        refusals = []
+        for name in ("payroll", "missing"):
+            with self.assertRaises(agent.ToolError) as refused:
+                await read(name)
+            refusals.append(str(refused.exception).replace(name, "?"))
         self.assertEqual(*refusals)
 
         denied = FilesystemPermission(operations=["read"], paths=["/skills/payroll/**"], mode="deny")
