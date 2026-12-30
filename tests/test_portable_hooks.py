@@ -509,29 +509,29 @@ class PlatformPermissions(unittest.TestCase):
         whole = observe_platform(SimulatedPlatform(needs.ALL))
         relies_on = {
             "model": {needs.READ_MODEL}, "tools": {needs.READ_TOOLS}, "last_messages": {needs.READ_HISTORY},
-            "call": {needs.READ_CALL}, "result": {needs.READ_RESULT}, "tool_received": {needs.MODIFY_CALL},
+            "call": {needs.READ_CALL}, "result": {needs.READ_RESULT}, 
+            # Every other record is compared with what the tool recorded.
+            "tool_received": {needs.MODIFY_CALL, needs.READ_HISTORY, needs.MODIFY_MESSAGES, needs.MODIFY_RESULT},
             "system_received": {needs.MODIFY_PROMPT}, "model_received": {needs.MODIFY_MESSAGES, needs.MODIFY_RESULT},
             "refused_calls": {needs.REFUSE_CALL}, "refusal_runs": {needs.REFUSE_CALL},
             "refusal_received": {needs.REFUSE_CALL},
         }
         self.assertEqual(set(relies_on), set(vars(whole)))
-        # Not evidence for refusing: the task and what the model wrote next to its call. Rules do not need the ID of a call.
-        irrelevant = {("refusal_received", 0), ("call", "id")}
+        # Not evidence for refusing: what the model wrote next to its call. Rules do not need the ID of a call.
+        irrelevant = {("call", "id")}
         irrelevant |= {("refusal_received", index, "content") for index in (1, 3, 5)}
         # Any name is a model, and a platform may add its own text around the prompt and the task.
         accepted = {("model", "elsewhere"), ("model", "mention"), ("system_received", "mention")}
-        accepted |= {(name, 0, "content", "mention") for name in ("last_messages", "model_received")}
+        accepted |= {(name, 0, "content", "mention") for name in ("last_messages", "model_received", "refusal_received")}
         checked = 0
         for name, related in relies_on.items():
             value = getattr(whole, name)
             for path in [(), *paths(value)]:
                 # The task, the replies, and the arguments in the history say nothing about results.
-                message = name == "model_received" and path and (path[0] == 0 or path[0] % 2 and (
-                    path[1:] == ("content",) or "args" in path))
+                message = name == "model_received" and path and (
+                    path == (0, "content") or path[0] % 2 and (path[1:] == ("content",) or "args" in path))
                 for change, broken in replacements(value, path):
-                    # Something that is not a message at all makes the whole conversation unusable.
-                    alone = message and (path != (0,) or change in ("remove", "{}"))
-                    lost = {needs.MODIFY_MESSAGES} if alone else related
+                    lost = {needs.MODIFY_MESSAGES} if message else related
                     if (name, *path, change) in accepted or any((name, *path)[:len(item)] == item for item in irrelevant):
                         continue
                     with self.subTest(name=name, path=path, change=change):
@@ -556,10 +556,10 @@ class PlatformPermissions(unittest.TestCase):
 
         messages, result, call = needs.MODIFY_MESSAGES, needs.MODIFY_RESULT, needs.MODIFY_CALL
         cases = {
-            "second task": ({"model_received": [*received, {"role": "user", "content": probe.TASK}]}, {messages}),
+            "second task": ({"model_received": [*received, {"role": "user", "content": probe.TASK}]}, {messages, result}),
             "task in another role": ({"model_received": [*received, {"role": "developer", "content": probe.TASK}]}, {messages}),
             "original reply without a call": (
-                {"model_received": [*received, {"role": "assistant", "content": probe.word(probe.REPLY)}]}, {messages}),
+                {"model_received": [*received, {"role": "assistant", "content": probe.word(probe.REPLY)}]}, {messages, result}),
             "original arguments in the provider's own field": ({"model_received": [
                 {**item, "additional_kwargs": {"arguments": '{"text": "probe-argument-original"}'}}
                 if item["role"] == "assistant" else item for item in received]}, {messages}),
@@ -568,10 +568,31 @@ class PlatformPermissions(unittest.TestCase):
             "original result next to the changed one": ({"model_received": results(lambda item: {**item, "content": [
                 {"type": "text", "text": item["content"]}, {"type": "json", "json": original}]})}, {messages, result}),
             "tool ran with the original argument": ({"model_received": results(lambda item: {
-                **item, "content": item["content"].replace("argument-changed", "argument-original")})}, {call}),
-            "fewer runs than results": ({"model_received": more(received, 2), "last_messages": more(whole.last_messages, 2)}, {call}),
+                **item, "content": item["content"].replace("argument-changed", "argument-original")})}, {call, messages, result}),
+            "fewer runs than results": (
+                {"model_received": more(received, 2), "last_messages": more(whole.last_messages, 2)},
+                {call, messages, result, needs.READ_HISTORY}),
+            "model received fewer calls": (
+                {"last_messages": more(whole.last_messages, 1), "tool_received": [*whole.tool_received, whole.tool_received[0]]},
+                {messages, result}),
+            "different IDs in the two records": (
+                {"last_messages": [*whole.last_messages[:5], *more(whole.last_messages, 1)[-2:]]},
+                {messages, result, needs.READ_HISTORY}),
+            "another user message": ({"model_received": [*received, {"role": "user", "content": "Go on."}]}, {messages, result}),
+            "original reply split into blocks": ({"model_received": [
+                *received, {"role": "assistant", "content": [
+                    {"type": "text", "text": "probe-reply-"}, {"type": "text", "text": "original"}]}]}, {messages, result}),
+            "original split inside a reply": ({"model_received": [{**item, "content": [
+                {"type": "text", "text": item["content"] + " probe-reply-"}, {"type": "text", "text": "original"},
+            ]} if item["role"] == "assistant" else item for item in received]}, {messages}),
+            "refused arguments differ": ({"refused_calls": [
+                {**item, "arguments": {**item["arguments"], "other": 1}} for item in whole.refused_calls]}, {needs.REFUSE_CALL}),
+            "model's refused arguments differ": ({"refusal_received": [{**item, "tool_calls": [
+                {**one, "args": {**one["args"], "other": 1}} for one in item["tool_calls"]]}
+                if item["role"] == "assistant" else item for item in whole.refusal_received]}, {needs.REFUSE_CALL}),
             "hook saw only recent calls": (
-                {"model_received": more(received, 2), "tool_received": whole.tool_received * 2}, {needs.READ_HISTORY}),
+                {"model_received": more(received, 2), "tool_received": [*whole.tool_received, *whole.tool_received[:2]]},
+                {needs.READ_HISTORY}),
             "blank IDs": ({
                 "refused_calls": [{**item, "id": " "} for item in whole.refused_calls],
                 "refusal_received": [{**item, "tool_call_id": " "} if item["role"] == "tool" else {
