@@ -4,21 +4,27 @@
 
 ## 工作目錄與分支
 
-- 正式資料夾維持 `main`，Agent 只讀取，不直接修改、不切換分支。
-- 每個 Agent 用自己的 worktree 和分支，從 `origin/main` 建立。在工作區內，worktree 放在 `.worktrees/<agent>/`。
-- 不在別人的 worktree 或分支上修改、提交或清理。Codex 和 Claude 的修改不放進同一個分支。
-- 只移除自己的 worktree，並先確認內容已合併，而且沒有未提交的檔案。不加 `--force`。
+- 正式資料夾維持 `main`，Agent 只讀取，不直接修改、不切換分支。唯一例外是進 `main` 的 PR 合併後，由 Claude 依工作區 `AGENTS.md` 的步驟更新。
+- 每個 Agent 用自己的 worktree 和分支。在工作區內，worktree 放在 `.worktrees/<agent>/`。
+- 每張母單的分支 `feature/<母單編號>-<簡述>` 由 Claude 從 `origin/main` 建立和管理。Codex 要改文件時，從母單分支另開 `codex/<母單編號>-<簡述>`，再開 PR 到母單分支，由 Claude 檢查後合併。
+- 不在別人的 worktree 或分支上修改、提交或清理。Codex 和 Claude 不在同一條分支上提交。
+- 只移除自己的 worktree。先確認內容已合併（只用來驗收的除外），再執行 `git status --short --ignored`，確認沒有未提交的檔案，被忽略的檔案也都不需要保留。不加 `--force`。
 
 ## 誰改哪份文件
 
 - Codex：需求、使用情境、使用文件、`README.md`，以及母單 Issue 的範圍與驗收。
 - Claude：架構文件與架構圖、開發計畫、程式、測試。
 - 需要改對方負責的文件時，在 Issue 或 PR 寫明檔案、段落和建議內容，由負責的一方修改。
+- Codex 額度用完時，Claude 可以代寫母單，以及必要的使用文件和 `README.md`，並註明「claude 代寫」。母單仍要專案負責人同意才開工。
 
-<!-- dual-agent-workflow:begin v4.2.1 -->
+<!-- dual-agent-workflow:begin v5.1.0 -->
 ## 雙 Agent 協作
 
-本專案用 `dual-agent-workflow` skill 協作；細節見 skill 的 references/protocol.md。沒有載入 skill 時，至少遵守以下規則。
+分工與流程以 `dual-agent-workflow` skill 為準，這裡不重寫。開工、交接、開 PR、驗收，或需要專案負責人決定前，先載入 skill 並照做（本機通常在 `~/.agents/skills/` 或 `~/.claude/skills/`）。本專案的設定、例外與其他規範和 skill 不同時，以本專案為準；下面兩條底線除外。
+
+讀不到 skill 時，先告訴專案負責人，只做唯讀的工作。
+
+底線：agent 不合併也不推 `main`；不把資料禁區寫進 GitHub。
 
 ### 本專案設定
 - GitHub repo：oachan/agent-hook-framework；專案負責人：Guan
@@ -27,24 +33,7 @@
 - 資料禁區（不寫進 issue、PR、留言、commit）：個資、憑證、客戶資料、郵件資料、持股資料
 - 只有人能做的事：push main、權限、登入、付費操作、上線
 
-### 預設分工
-- Codex：設計與母單審核。比對 open 母單，沒有相符的才開新單；和專案負責人討論後寫下決議；工作合併後對照驗收情境審核母單並關閉。不審 PR。未經改派不接手實作。
-- Claude Code：開發。專案負責人同意要做的 Issue，自行判斷分工並開工，不等 Codex 分派；自行處理子單，實作、測試、開 PR 並自行檢查；合併後確認滿足母單，在母單請 Codex 審核一次並加 `review:requested`。不關母單。規格有歧義時在母單請 Codex 釐清。
-- 專案負責人可明確改派，並決定重大取捨。
-
-### 核心規則
-1. 任務、交接、待確認問題在 GitHub Issue；成果、測試證據、自行檢查結果在 PR；母單審核在母單。
-2. 需求從提案到驗收都在同一張母單，不另開設計單或設計 PR，也不需要其他平台。需求變更寫在同一張，核准前以原範圍為準。開工依序讀 issue 本文、目前標籤、最近一則交接及之後的留言，再按需要讀指定段落；衝突時以較新的決定為準。
-3. 標了對方 `agent:` 標籤的卡不做；有 `needs:owner` 或 `blocked` 時只暫停受影響的部分，沒寫明範圍就整張暫停。任何人都可以開 Issue，但專案負責人同意後才開工（不改變產品行為的技術工作除外）；開工時加自己的標籤，並在 issue 記下同意的範圍。標「僅本機」的卡，雲端 agent 不認領。開工留言寫「開工｜<agent>｜分支｜skill 版號」，同時認領時較早的留言者繼續。所有留言與 PR 標題都要署名。各用自己的 git worktree。
-4. PR 數量要少：同一目標的修改放同一個 PR，一次只請專案負責人合併一個，只在需要專案負責人動作時通知。一張子單最多一個 PR，分支 `<agent>/<issue>-<簡述>`，附測試證據。對母單寫 `Refs`，`Closes` 只用在子單或沒有母單的技術工作。開完 PR 就做下一張卡。
-5. PR 不經 Codex 審核：開發者自行測試、讀完整 diff、確認沒有資料禁區內容，在 PR 寫明結果與 head SHA，由專案負責人合併。全部合併後，Codex 只審核母單一次；第三次仍不通過就加 `needs:owner`。
-6. 停工或交接時在 issue 留言，10 行以內。
-7. 不 merge、不推 main、不開 auto-merge、不自行移除 `needs:owner`；合併只由專案負責人手動做。
-8. 本專案既有規範和這段衝突時，以既有規範為準；但合併只由專案負責人做、資料禁區是底線，只能更嚴。
-9. 任務狀態以 GitHub Issue 為準。專案負責人在對話中的決定，由聽到的 agent 記到 issue。
-10. 內容不能進 Git 時，由 Claude Code 用假資料自行測試，在母單寫明結果、未驗證的部分與檔案雜湊，不寫資料內容，再請 Codex 審核母單。
-
 ### 專案例外
-- 架構與開發都由 Claude 負責（2026-12-29 專案負責人指定）。上方 Codex 的「設計」指需求、範圍與驗收情境。
-- 各自開 PR：第 4 條的「同一目標放同一個 PR」只適用於同一個 Agent 的修改。Codex 和 Claude 各開 PR，連到同一張 Issue。
+- 架構與開發都由 Claude 負責（2026-12-29 專案負責人指定）。Skill 裡 Codex 的「設計」指需求、範圍與驗收情境。
+- Codex 負責的文件修改照「工作目錄與分支」併入母單分支，進 `main` 仍只送一個 PR。
 <!-- dual-agent-workflow:end -->
