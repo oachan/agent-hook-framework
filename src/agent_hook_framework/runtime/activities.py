@@ -140,12 +140,18 @@ class AgentActivities:
         if reply is None:
             raise LookupError("The model reply for this tool call is absent from the store")
         call = reply.message["data"]["tool_calls"][step.call - 1]
+        executed = False
+
+        async def invoke(request: ToolRequestContext) -> ToolResponseContext:
+            nonlocal executed
+            executed = True
+            return await self._invoke_tool(profile, request, step.repeatable)
+
         try:
             if call["name"] not in profile.tools:
                 raise _Rejected(f"Error: {call['name']} is not available.")
             response = await ActivityHooks(profile.hooks).run_tool(
-                lambda request: self._invoke_tool(profile, request, step.repeatable),
-                tool_name=call["name"], tool_call_id=call["id"], arguments=call["args"],
+                invoke, tool_name=call["name"], tool_call_id=call["id"], arguments=call["args"],
                 agent_id=run.spec["name"], model=profile.model, run_id=step.run_id,
             )
             content, status = response.result, (response.result_metadata or {}).get("status", "success")
@@ -155,6 +161,8 @@ class AgentActivities:
             try:
                 content = json.dumps(content, ensure_ascii=False, allow_nan=False)
             except (TypeError, ValueError) as exc:
+                if not executed:
+                    raise HookFailed(f"A hook left a result that is not plain data: {exc}", point="after_tool") from exc
                 raise RunOutcomeUnknown(f"Tool {call['name']} ran, but its result is not plain data: {exc}") from exc
         message = ToolMessage(
             content=content, name=call["name"], tool_call_id=call["id"], status="error" if status == "error" else "success",

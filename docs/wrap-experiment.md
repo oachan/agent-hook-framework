@@ -92,7 +92,7 @@
 
 ## 給執行環境的建議
 
-以下未實作，因為會改到共用的 Hook 介面或 Agent 迴圈：
+以下是實驗當時的建議。第 2 項已經實作，見[由 Hook 直接回應](usage.md#由-hook-直接回應)，所以上方表格中 `before_tool` 拋出 `agent.ToolError` 時不再結束任務。其餘未實作：
 
 1. **先不新增通用的 wrap Hook**。重試放在 Tool 內就足夠，開放 handler 會讓 Hook 能重複副作用，也會和 Temporal 的重試相乘。
 2. **若常需要跳過**，可讓 `before_tool` 回傳結果或拒絕，以同一 call ID 交給模型，不必再加替身工具。

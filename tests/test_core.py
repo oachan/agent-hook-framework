@@ -10,6 +10,8 @@ from agent_hook_framework.core import (
     ToolResponseContext,
 )
 
+from agent_hook_framework.errors import ToolError
+
 
 class DispatcherTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_dispatcher_returns_isolated_projection(self):
@@ -126,6 +128,64 @@ class AfterModelTests(unittest.IsolatedAsyncioTestCase):
             await HookDispatcher([WrongContext()]).after_model(context)
         with self.assertRaisesRegex(ValueError, "after_model cannot change call identifiers"):
             await HookDispatcher([ChangeIdentity()]).after_model(context)
+
+
+class AnsweredToolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.request = ToolRequestContext(
+            {"amount": 200}, tool_name="pay", tool_call_id="tool", invocation_id="call", run_id="run", agent_id="agent",
+        )
+        self.seen = seen = []
+
+        class Guard:
+            async def before_tool(self, context):
+                if context.arguments["amount"] > 100:
+                    raise ToolError("limit is 100")
+
+        class Cache:
+            async def before_tool(self, context):
+                return context.respond({"cached": context.arguments["amount"]})
+
+        class Later:
+            async def before_tool(self, context):
+                seen.append(context)
+
+        self.guard, self.cache, self.later = Guard(), Cache(), Later()
+
+    async def test_the_first_answer_wins_and_later_hooks_are_skipped(self):
+        allowed = replace(self.request, arguments={"amount": 1})
+        for hooks, request, result, status in (
+            ([self.guard, self.cache, self.later], self.request, "limit is 100", "error"),
+            ([self.guard, self.cache, self.later], allowed, {"cached": 1}, "success"),
+            # A cache in front of the guard answers calls that the guard would refuse.
+            ([self.cache, self.guard, self.later], self.request, {"cached": 200}, "success"),
+        ):
+            with self.subTest(result=result):
+                answer = await HookDispatcher(hooks).before_tool(request)
+                self.assertIsInstance(answer, ToolResponseContext)
+                self.assertEqual((answer.result, answer.result_metadata), (result, {"status": status, "tool_executed": False}))
+                self.assertEqual((answer.run_id, answer.tool_call_id, answer.agent_id), ("run", "tool", "agent"))
+        self.assertEqual(self.seen, [])
+
+    async def test_answers_are_validated_and_only_before_tool_can_give_them(self):
+        class ChangeCall:
+            async def before_tool(self, context):
+                return replace(context.respond("x"), tool_call_id="other")
+
+        class NotPlain:
+            async def before_tool(self, context):
+                return context.respond({1, 2})
+
+        class RejectLate:
+            async def after_tool(self, context):
+                raise ToolError("too late")
+
+        with self.assertRaisesRegex(ValueError, "cannot change call identifiers"):
+            await HookDispatcher([ChangeCall()]).before_tool(self.request)
+        with self.assertRaisesRegex(TypeError, "not JSON serializable"):
+            await HookDispatcher([NotPlain()]).before_tool(self.request)
+        with self.assertRaisesRegex(ToolError, "too late"):
+            await HookDispatcher([RejectLate()]).after_tool(self.request.respond("x"))
 
 
 class ToolHookTests(unittest.IsolatedAsyncioTestCase):

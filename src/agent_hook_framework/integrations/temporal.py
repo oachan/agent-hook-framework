@@ -90,7 +90,7 @@ class ActivityHooks:
             run_id=run_id,
         )
         prepared = await self._dispatcher.before_tool(request)
-        response = await invoke(prepared)
+        response = prepared if isinstance(prepared, ToolResponseContext) else await invoke(prepared)
         return await self._dispatcher.after_tool(
             replace(
                 response,

@@ -6,6 +6,7 @@ from deepagents.backends import StateBackend
 from deepagents.backends.utils import create_file_data
 from deepagents.middleware.filesystem import FilesystemMiddleware, FilesystemPermission
 from deepagents.middleware.summarization import _DeepAgentsSummarizationMiddleware
+import runtime_app as app
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -241,6 +242,27 @@ class LocalCapabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("forbidden_lookup", {getattr(item, "name", None) for item in selected._tools[0]})
         self.assertEqual(self.tool_result(state, "excluded").status, "error")
         self.assertIn("not available", str(self.tool_result(state, "excluded").content))
+
+    async def test_the_hooks_of_a_profile_can_answer_a_native_tool_call(self):
+        ran = []
+
+        @tool
+        def pay() -> str:
+            """Pay."""
+            ran.append(True)
+            return "paid"
+
+        for mode, hooks, content, status in (
+            ("reject", [], "the limit is 100", "error"),
+            ("respond", [app.Mask()], '{"value": "cached", "address": "***"}', "success"),
+        ):
+            with self.subTest(mode=mode):
+                model = ScriptedModel(answers=[action("pay", "p"), AIMessage(content="done")])
+                agent = create_local_agent(model, dispatcher=HookDispatcher([app.Answer(mode), *hooks]), tools=[pay])
+                state = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, self.config())
+                reply = next(m for m in state["messages"] if isinstance(m, ToolMessage))
+                self.assertEqual((reply.tool_call_id, reply.content, reply.status), ("p", content, status))
+                self.assertEqual((state["messages"][-1].content, ran), ("done", []))
 
     async def test_todo_state_survives_later_turns_and_rebuilding_local_agent(self):
         checkpointer = InMemorySaver()

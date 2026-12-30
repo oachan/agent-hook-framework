@@ -78,6 +78,13 @@ class ToolCallContext(CallContext):
 class ToolRequestContext(ToolCallContext):
     arguments: dict[str, Any]
 
+    def respond(self, result: Any) -> "ToolResponseContext":
+        """Answer the call without running the tool: return this from ``before_tool``."""
+        return ToolResponseContext(
+            result, {"status": "success"}, tool_name=self.tool_name, tool_call_id=self.tool_call_id, model=self.model,
+            execution_id=self.execution_id, agent_id=self.agent_id, invocation_id=self.invocation_id, run_id=self.run_id,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ToolResponseContext(ToolCallContext):

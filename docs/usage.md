@@ -54,6 +54,7 @@ def build_model():
 - 回傳修改後的同型別 Context 會改變後續資料，回傳 `None` 表示只觀察。
 - 多個 Hook 依清單順序執行，後面的 Hook 看到前面修改後的結果。
 - Hook 的行為改變時增加 `version`。
+- `before_tool` 可以不執行 Tool 就回應，見[由 Hook 直接回應](#由-hook-直接回應)。
 
 **Tool**
 
@@ -67,6 +68,39 @@ def build_model():
 
 - Hook 與 Tool 的設定只能是文字、數字、布林、`None`、list，以及以文字為鍵的 dict。
 - 設定會存進 PostgreSQL，不要放金鑰。
+
+## 由 Hook 直接回應
+
+`before_tool` 可以拒絕一次呼叫，或直接給結果。Tool 不會執行，模型以同一個 call ID 收到回應，任務繼續。
+
+```python
+@agent.hook("payment.guard")
+@dataclass(frozen=True)
+class PaymentGuard:
+    limit: int = 100
+
+    async def before_tool(self, context):
+        if context.tool_name != "pay":
+            return None
+        if context.arguments["amount"] > self.limit:
+            raise agent.ToolError(f"單筆上限是 {self.limit}")  # 拒絕，模型可以改正
+        if saved := await cache.get(context.run_id, context.arguments):
+            return context.respond(saved)  # 直接給結果
+```
+
+| 在 `before_tool` | Tool | 任務 |
+| --- | --- | --- |
+| 回傳 `None` 或修改後的 Context | 執行 | 繼續 |
+| 拋出 `agent.ToolError` | 不執行，模型收到錯誤訊息 | 繼續 |
+| 回傳 `context.respond(結果)` | 不執行，模型收到結果 | 繼續 |
+| 拋出其他錯誤 | 不執行 | 以 `HookFailed` 結束 |
+
+- **順序很重要。** 第一個回應的 Hook 之後，其他 `before_tool` 不再執行。權限檢查要排在快取之前，否則會被跳過。
+- 回應仍會經過所有 `after_tool`，遮蔽與稽核照常運作。此時 `context.result_metadata["tool_executed"]` 是 `False`。稽核請寫在 `after_tool`，才不會漏記。
+- Hook 執行時還沒有檢查模型給的參數，讀取前請自行確認。
+- 結果只能是可轉成 JSON 的資料。
+- 保存的對話不會標示 Tool 沒有執行。
+- `after_tool` 執行時副作用已經發生，在那裡拋出任何錯誤都會結束任務。
 
 ## 分開每次任務的資料
 
@@ -212,14 +246,14 @@ hooks = [FilterResultHook([r"09\d{2}-\d{3}-\d{3}"], tools=["lookup_order"])]
 | `TurnLimitExceeded` | 用完 `max_turns` 仍要求 Tool |
 | `RunOutcomeUnknown` | 無法確認 Tool 或任務是否完成，重試前請先查證 |
 
-模型要求沒有掛載的 Tool、參數不符，或 Tool 拋出 `agent.ToolError` 時，錯誤會以同一個 call ID 回給模型，任務繼續。
+模型要求沒有掛載的 Tool、參數不符，或 Tool 與 `before_tool` 拋出 `agent.ToolError` 時，錯誤會以同一個 call ID 回給模型，任務繼續。
 
 ## 目前限制
 
 - 同一輪的 Tool 依序執行。
 - 不支援附件、串流、跨任務對話與模型的 `thinking_level`。
 - 有副作用的 Tool 沒有去重。執行途中中斷時會回報 `RunOutcomeUnknown`。
-- 不支援人工審批。Hook 可以拒絕執行，但任務會隨即結束，無法暫停後恢復。
+- 不支援人工審批。Hook 可以拒絕執行，但無法暫停後恢復。
 - [`from_middleware(...)`](middleware.md) 產生的 Hook 不能掛到 `agent.profile()`。
 - 只有一個資料庫範圍，沒有租戶隔離，也沒有自動清理。
 - 以 `agent.skill()` 註冊的 skill 與沒有設定的 Tool 沒有版本。部署新內容後，執行中的任務會使用新內容。

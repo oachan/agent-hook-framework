@@ -11,7 +11,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from ..core import HookDispatcher, ToolContext
+from ..core import HookDispatcher, ToolContext, ToolResponseContext
 from ..errors import CapabilityUnavailable, HookFailed
 from . import registry
 
@@ -52,6 +52,8 @@ class HookChain:
                 raise HookFailed(
                     f"{label} failed in {point}: {type(exc).__name__}: {exc}", hook=label, point=point
                 ) from exc
+            if point == "before_tool" and isinstance(context, ToolResponseContext):
+                break  # This hook answered the call.
         return context
 
 
