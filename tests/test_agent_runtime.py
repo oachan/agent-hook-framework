@@ -158,6 +158,32 @@ class HostedRunTests(RuntimeTestCase):
                 self.assertEqual(sum(app.TOOL_RUNS.values()), runs)
                 await self.assert_no_content(failure.exception.run_id)
 
+    async def test_a_hook_can_answer_a_call_so_that_the_tool_never_runs(self):
+        write = AIMessage(content="", tool_calls=[app.call("write", "call-W", text="x")])
+        for mode, hooks, content, status in (
+            ("reject", [app.Watch()], "the limit is 100", "error"),
+            ("respond", [app.Mask(), app.Watch()], '{"value": "cached", "address": "***"}', "success"),
+        ):
+            with self.subTest(mode=mode):
+                app.EVENTS.clear()
+                key = self.script(write, AIMessage(content="ok"))
+                result = await agent.profile(tools=[app.write], hooks=[app.Answer(mode), *hooks]).run(key)
+                self.assertEqual(result.text, "ok")
+                reply = app.REQUESTS[key][1][0][-1]["data"]
+                self.assertEqual((reply["tool_call_id"], reply["content"], reply["status"]), ("call-W", content, status))
+                (watched,) = [item for item in app.EVENTS if item != "model"]  # No later before_tool.
+                self.assertEqual(watched[1], {"status": status, "tool_executed": False})
+                self.assertEqual(app.TOOL_RUNS["write"], 0)
+
+    async def test_a_hook_that_fails_instead_of_answering_is_named_and_ends_the_run(self):
+        write = AIMessage(content="", tool_calls=[app.call("write", text="x")])
+        for mode, message in (("crash", "policy service down"), ("invalid", "not JSON serializable")):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(agent.HookFailed, message) as failure:
+                    await agent.profile(tools=[app.write], hooks=[app.Answer(mode), app.Watch()]).run(self.script(write))
+                self.assertEqual((failure.exception.hook, failure.exception.point), ("test.answer@1", "before_tool"))
+                self.assertEqual(app.TOOL_RUNS["write"], 0)
+
     async def test_only_repeatable_tools_are_retried(self):
         write = self.script(AIMessage(content="", tool_calls=[app.call("write", text="explode")]))
         with self.assertRaisesRegex(agent.RunOutcomeUnknown, "SECRET-TOOL-ERROR") as failure:
@@ -248,6 +274,8 @@ class WorkerLifecycleTests(RuntimeTestCase):
             result = await run
         self.assertEqual(result.text, "done:touched")
         self.assertEqual((self.folder / "calls").read_text(), "tool\n")
+        # Both Workers saw the same task.
+        self.assertEqual((self.folder / "calls.runs").read_text().split(), [result.run_id] * 2)
 
     async def test_cancelling_the_caller_cancels_the_run(self):
         run = asyncio.create_task(agent.profile().run("hello"))

@@ -1,9 +1,12 @@
 """Run registered Hooks in order on isolated call contexts."""
 
+import json
 from collections.abc import Awaitable, Callable, Iterable
 from copy import deepcopy
+from dataclasses import replace
 from typing import Protocol, TypeVar, runtime_checkable
 
+from ..errors import ToolError
 from .contexts import CallContext, ModelRequestContext, ModelResponseContext, ToolRequestContext, ToolResponseContext
 
 
@@ -19,7 +22,8 @@ class AfterModelHook(Protocol):
 
 @runtime_checkable
 class BeforeToolHook(Protocol):
-    async def before_tool(self, context: ToolRequestContext) -> ToolRequestContext | None: ...
+    async def before_tool(self, context: ToolRequestContext) -> ToolRequestContext | ToolResponseContext | None:
+        """Return ``context.respond(result)`` or raise ``ToolError`` to answer the call without running the tool."""
 
 
 @runtime_checkable
@@ -55,8 +59,21 @@ class HookDispatcher:
     async def after_model(self, context: ModelResponseContext) -> ModelResponseContext:
         return await self._dispatch(context, self._after_model, ModelResponseContext, "after_model")
 
-    async def before_tool(self, context: ToolRequestContext) -> ToolRequestContext:
-        return await self._dispatch(context, self._before_tool, ToolRequestContext, "before_tool")
+    async def before_tool(self, context: ToolRequestContext) -> ToolRequestContext | ToolResponseContext:
+        """Prepare the call. A ``ToolResponseContext`` means that a hook answered it: skip the tool, keep ``after_tool``."""
+        current = context
+        for hook in self._before_tool:
+            try:
+                answer = await self._dispatch(current, [hook], (ToolRequestContext, ToolResponseContext), "before_tool")
+            except ToolError as exc:
+                answer = replace(current.respond(str(exc)), result_metadata={"status": "error"})
+            if isinstance(answer, ToolResponseContext):
+                # Checked here, while it is still known which hook answered.
+                json.dumps(answer.result, allow_nan=False)
+                metadata = {**(answer.result_metadata or {}), "tool_executed": False}
+                return replace(answer, tool_name=current.tool_name, result_metadata=metadata)
+            current = answer
+        return deepcopy(context) if current is context else current
 
     async def after_tool(self, context: ToolResponseContext) -> ToolResponseContext:
         return await self._dispatch(context, self._after_tool, ToolResponseContext, "after_tool")
@@ -65,7 +82,7 @@ class HookDispatcher:
     async def _dispatch(
         context: ContextT,
         hooks: Iterable[Callable[[ContextT], Awaitable[ContextT | None]]],
-        context_type: type[ContextT],
+        context_type: type[ContextT] | tuple[type[CallContext], ...],
         hook_point: str,
     ) -> ContextT:
         current = deepcopy(context)
@@ -75,7 +92,8 @@ class HookDispatcher:
             if result is None:
                 continue
             if not isinstance(result, context_type):
-                raise TypeError(f"{hook_point} must return {context_type.__name__} or None")
+                types = context_type if isinstance(context_type, tuple) else (context_type,)
+                raise TypeError(f"{hook_point} must return {', '.join(item.__name__ for item in types)} or None")
             if result._identity() != context._identity():
                 raise ValueError(f"{hook_point} cannot change call identifiers")
             current = result

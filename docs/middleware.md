@@ -51,7 +51,7 @@ adapter 使用 0.7.53 版內部的 `_filter_request` 重用原生轉換。版本
 
 模型回傳後，以回應、tool calls、usage、provider metadata 和可取得的 refusal／error 資訊組成 `ModelResponseContext`，呼叫 `await dispatcher.after_model(context)`，再使用回傳的 Context 產生既有 Activity 輸出。
 
-工具呼叫端先建立 `ToolRequestContext` 並呼叫 `await dispatcher.before_tool(context)`，以回傳的參數執行工具。工具完成後，用結果、結果 metadata 和原本的呼叫識別建立 `ToolResponseContext`，再呼叫 `await dispatcher.after_tool(context)`。兩個工具 Context 都需要 `tool_call_id` 與邏輯呼叫的 `invocation_id`。 [模型與工具呼叫測試](../tests/test_core.py)
+工具呼叫端先建立 `ToolRequestContext` 並呼叫 `await dispatcher.before_tool(context)`，以回傳的參數執行工具。如果回傳的是 `ToolResponseContext`，表示 Hook 已經回應，請略過工具，直接交給 `after_tool`。工具完成後，用結果、結果 metadata 和原本的呼叫識別建立 `ToolResponseContext`，再呼叫 `await dispatcher.after_tool(context)`。兩個工具 Context 都需要 `tool_call_id` 與邏輯呼叫的 `invocation_id`。 [模型與工具呼叫測試](../tests/test_core.py)
 
 ## 本機 Deep Agents Runtime
 

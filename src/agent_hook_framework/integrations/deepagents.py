@@ -1,5 +1,6 @@
 """Run the Hook Core with Deep Agents' native lifecycle in a local harness."""
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -108,6 +109,13 @@ class DeepAgentsHooks(AgentMiddleware):
             prepared = await self._dispatcher.before_tool(context)
         except ToolExcludedError as exc:
             return exc.to_tool_message()
+        if isinstance(prepared, ToolResponseContext):
+            answer = await self._dispatcher.after_tool(prepared)
+            content = answer.result if isinstance(answer.result, str) else json.dumps(answer.result, ensure_ascii=False)
+            status = (answer.result_metadata or {}).get("status")
+            return ToolMessage(
+                content=content, name=call["name"], tool_call_id=call_id, status="error" if status == "error" else "success",
+            )
         if prepared.tool_name != call["name"]:
             raise ValueError("A native tool Hook cannot replace the registered tool")
         if call["name"] in self._reviewed_tools and prepared.arguments != call["args"]:

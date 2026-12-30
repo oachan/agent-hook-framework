@@ -2,10 +2,13 @@
 
 import inspect
 import json
+import sys
+import typing
 from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
+from ..core import ToolContext
 from ..errors import ProfileError
 
 HOOK_POINTS = ("before_model", "after_model", "before_tool", "after_tool")
@@ -17,6 +20,7 @@ class ToolDefinition:
     target: Callable[..., Any]  # A function, or a frozen dataclass whose instances are callable.
     description: str
     idempotent: bool
+    context_parameter: str | None = None  # Filled by the runtime and hidden from the model.
 
 
 HOOKS: dict[tuple[str, int], type] = {}
@@ -41,6 +45,36 @@ def _same_origin(left: Any, right: Any) -> bool:
 def _require_frozen_dataclass(label: str, cls: type) -> None:
     if not is_dataclass(cls) or "__dataclass_fields__" not in cls.__dict__ or not cls.__dataclass_params__.frozen:
         raise ProfileError(f"{label} must be a frozen dataclass; put its decorator above @dataclass(frozen=True)")
+
+
+def _context_parameter(name: str, call: Callable[..., Any]) -> str | None:
+    """Find the parameter that receives the ToolContext, rejecting declarations that could not be filled."""
+    label, found = f"Tool {name!r}", None
+    for parameter in inspect.signature(call).parameters.values():
+        annotation = parameter.annotation
+        if isinstance(annotation, str):
+            if "ToolContext" not in annotation:
+                continue
+            try:
+                annotation = eval(annotation, vars(sys.modules[call.__module__]))  # As typing.get_type_hints does.
+            except Exception as exc:
+                raise ProfileError(
+                    f"{label}: cannot resolve the type of {parameter.name}; import agent and annotate it as agent.ToolContext"
+                ) from exc
+        if annotation is not ToolContext:
+            if _mentions_context(annotation):
+                raise ProfileError(f"{label}: annotate {parameter.name} as exactly agent.ToolContext; it is always provided")
+            continue
+        if parameter.kind not in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
+            raise ProfileError(f"{label}: {parameter.name} must be a normal parameter to receive the ToolContext")
+        if found is not None:
+            raise ProfileError(f"{label} declares agent.ToolContext twice, as {found} and {parameter.name}; keep one")
+        found = parameter.name
+    return found
+
+
+def _mentions_context(annotation: Any) -> bool:
+    return annotation is ToolContext or any(_mentions_context(item) for item in typing.get_args(annotation))
 
 
 def hook(name: str, *, version: int = 1) -> Callable[[type], type]:
@@ -73,6 +107,7 @@ def tool(name: str, *, description: str | None = None, idempotent: bool = False)
     """Register a tool. Arguments come from type hints, the description from the docstring.
 
     Decorate a function, or, when each profile needs its own settings, a frozen dataclass with ``__call__``.
+    A parameter annotated as ``ToolContext`` is filled by the runtime, and the model never sees it.
     Set ``idempotent=True`` only when running the tool twice with the same arguments is harmless.
     """
     _check_name("Tool", name)
@@ -93,7 +128,8 @@ def tool(name: str, *, description: str | None = None, idempotent: bool = False)
             raise ProfileError(f"Tool {name!r} is already registered")
         if "<locals>" in target.__qualname__:
             raise ProfileError(f"Tool {name!r} must be at the top level of a module; use a dataclass tool for settings")
-        TOOLS[name] = ToolDefinition(name, target, text, idempotent)
+        parameter = _context_parameter(name, target.__call__ if isinstance(target, type) else target)
+        TOOLS[name] = ToolDefinition(name, target, text, idempotent, parameter)
         target.__agent_tool__ = name
         return target
 

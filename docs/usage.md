@@ -54,6 +54,7 @@ def build_model():
 - 回傳修改後的同型別 Context 會改變後續資料，回傳 `None` 表示只觀察。
 - 多個 Hook 依清單順序執行，後面的 Hook 看到前面修改後的結果。
 - Hook 的行為改變時增加 `version`。
+- `before_tool` 可以不執行 Tool 就回應，見[由 Hook 直接回應](#由-hook-直接回應)。
 
 **Tool**
 
@@ -61,11 +62,70 @@ def build_model():
 - `idempotent=True` 表示重複執行沒有害處，失敗時最多嘗試三次。沒有標示的 Tool 只執行一次。
 - 會阻塞的 Tool 請寫成一般函式 `def`。`async def` 內阻塞超過 20 秒，會被當成 Worker 中斷。
 - 可預期的失敗請拋出 `agent.ToolError`，訊息會回給模型，任務繼續。
+- 要保存資料的 Tool 請用任務編號區分，見[分開每次任務的資料](#分開每次任務的資料)。
 
 **設定**
 
 - Hook 與 Tool 的設定只能是文字、數字、布林、`None`、list，以及以文字為鍵的 dict。
 - 設定會存進 PostgreSQL，不要放金鑰。
+
+## 由 Hook 直接回應
+
+`before_tool` 可以拒絕一次呼叫，或直接給結果。Tool 不會執行，模型以同一個 call ID 收到回應，任務繼續。
+
+```python
+@agent.hook("payment.guard")
+@dataclass(frozen=True)
+class PaymentGuard:
+    limit: int = 100
+
+    async def before_tool(self, context):
+        if context.tool_name != "pay":
+            return None
+        if context.arguments["amount"] > self.limit:
+            raise agent.ToolError(f"單筆上限是 {self.limit}")  # 拒絕，模型可以改正
+        if saved := await cache.get(context.run_id, context.arguments):
+            return context.respond(saved)  # 直接給結果
+```
+
+| 在 `before_tool` | Tool | 任務 |
+| --- | --- | --- |
+| 回傳 `None` 或修改後的 Context | 執行 | 繼續 |
+| 拋出 `agent.ToolError` | 不執行，模型收到錯誤訊息 | 繼續 |
+| 回傳 `context.respond(結果)` | 不執行，模型收到結果 | 繼續 |
+| 拋出其他錯誤 | 不執行 | 以 `HookFailed` 結束 |
+
+- **順序很重要。** 第一個回應的 Hook 之後，其他 `before_tool` 不再執行。權限檢查要排在快取之前，否則會被跳過。
+- 回應仍會經過所有 `after_tool`，遮蔽與稽核照常運作。此時 `context.result_metadata["tool_executed"]` 是 `False`。稽核請寫在 `after_tool`，才不會漏記。
+- Hook 執行時還沒有檢查模型給的參數，讀取前請自行確認。
+- 結果只能是可轉成 JSON 的資料。
+- 保存的對話不會標示 Tool 沒有執行。
+- `after_tool` 執行時副作用已經發生，在那裡拋出任何錯誤都會結束任務。
+
+## 分開每次任務的資料
+
+Tool 若把資料存在共用的地方，要用任務編號 `run_id` 區分，否則可能讀到別次任務的資料。宣告一個型別為 `agent.ToolContext` 的參數，執行環境會填入：
+
+```python
+@agent.tool("fetch_report", idempotent=True)
+async def fetch_report(ref: str, context: agent.ToolContext) -> str:
+    """讀取先前存放的報告。"""
+    return await storage.read(context.run_id, ref)
+```
+
+- 模型看不到 `context`，也不能自己填。參數名稱可以自訂，每個 Tool 只能宣告一個。dataclass 寫法的 Tool 在 `__call__` 宣告。
+- 四個掛點的 Hook 直接用 `context.run_id`，值與 Tool 收到的相同，也等於 `result.run_id`。Hook 只能讀，不能改。
+- 重試、換 Worker 或長任務接續後，`run_id` 都不變。
+- 單獨測試 Tool 時，自己傳入 `agent.ToolContext(run_id="test")` 即可。
+
+使用時請留意：
+
+- **系統只提供編號，不會自動隔離。** 存與取都要用 `run_id` 區分。
+- **不能當成權限依據。** 它代表哪一次執行，不代表哪個使用者。
+- **不要改用 `execution_id`。** 長任務接續後它會改變，先前存的資料就找不到了。
+- **同一個任務內，不同輪的 `tool_call_id` 可能重複。** 需要唯一代號時請自行產生。
+- **Tool 內啟動的子 Agent 有自己的 `run_id`**，不會自動讀到父任務的資料。
+- 只有 `agent.profile()` 會提供 `run_id`。在[本機 Deep Agents](middleware.md) 執行的 Hook 會得到 `None`，使用前請先檢查。
 
 ## 建立與執行 Agent
 
@@ -97,7 +157,7 @@ result = await assistant.run("訂單 A123 到貨了嗎？")
 | `text` | 答案 |
 | `messages` | 保存的對話，不含 `before_model` 對當次請求的修改 |
 | `turns` | 使用的輪數 |
-| `run_id` | 任務識別 |
+| `run_id` | 任務編號，與 Hook 和 Tool 收到的相同 |
 
 ## 選擇 skill 的載入方式
 
@@ -186,14 +246,14 @@ hooks = [FilterResultHook([r"09\d{2}-\d{3}-\d{3}"], tools=["lookup_order"])]
 | `TurnLimitExceeded` | 用完 `max_turns` 仍要求 Tool |
 | `RunOutcomeUnknown` | 無法確認 Tool 或任務是否完成，重試前請先查證 |
 
-模型要求沒有掛載的 Tool、參數不符，或 Tool 拋出 `agent.ToolError` 時，錯誤會以同一個 call ID 回給模型，任務繼續。
+模型要求沒有掛載的 Tool、參數不符，或 Tool 與 `before_tool` 拋出 `agent.ToolError` 時，錯誤會以同一個 call ID 回給模型，任務繼續。
 
 ## 目前限制
 
 - 同一輪的 Tool 依序執行。
 - 不支援附件、串流、跨任務對話與模型的 `thinking_level`。
 - 有副作用的 Tool 沒有去重。執行途中中斷時會回報 `RunOutcomeUnknown`。
-- 不支援人工審批。Hook 可以拒絕執行，但任務會隨即結束，無法暫停後恢復。
+- 不支援人工審批。Hook 可以拒絕執行，但無法暫停後恢復。
 - [`from_middleware(...)`](middleware.md) 產生的 Hook 不能掛到 `agent.profile()`。
 - 只有一個資料庫範圍，沒有租戶隔離，也沒有自動清理。
 - 以 `agent.skill()` 註冊的 skill 與沒有設定的 Tool 沒有版本。部署新內容後，執行中的任務會使用新內容。

@@ -2,6 +2,7 @@
 
 import importlib
 import inspect
+import typing
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -10,7 +11,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from ..core import HookDispatcher
+from ..core import HookDispatcher, ToolContext, ToolResponseContext
 from ..errors import CapabilityUnavailable, HookFailed
 from . import registry
 
@@ -51,6 +52,8 @@ class HookChain:
                 raise HookFailed(
                     f"{label} failed in {point}: {type(exc).__name__}: {exc}", hook=label, point=point
                 ) from exc
+            if point == "before_tool" and isinstance(context, ToolResponseContext):
+                break  # This hook answered the call.
         return context
 
 
@@ -74,8 +77,8 @@ class Catalog:
         self._skills = dict(registry.SKILLS)
         self._hooks = dict(registry.HOOKS)
 
-    def resolve(self, spec: dict[str, Any]) -> ResolvedProfile:
-        """Resolve everything the profile names, or fail before any of it is used."""
+    def resolve(self, spec: dict[str, Any], run_id: str) -> ResolvedProfile:
+        """Resolve everything the profile names for one run, or fail before any of it is used."""
         if spec["model"] not in self.models:
             raise CapabilityUnavailable(f"model {spec['model']} {_MISSING}")
         for index, name in enumerate(spec["skills"]):
@@ -86,9 +89,13 @@ class Catalog:
             loaded = self._tools.get(item["name"])
             if loaded is None:
                 raise CapabilityUnavailable(f"tools[{index}] {item['name']} {_MISSING}")
-            target = registry.TOOLS[item["name"]].target
-            if isinstance(target, type):
-                call = self._build(target, item["config"], f"tools[{index}] {item['name']}").__call__
+            definition = registry.TOOLS[item["name"]]
+            call = definition.target
+            if isinstance(call, type):
+                call = self._build(call, item["config"], f"tools[{index}] {item['name']}").__call__
+            if definition.context_parameter:
+                call = _bind_context(call, definition.context_parameter, ToolContext(run_id=run_id))
+            if call is not definition.target:
                 loaded = replace(loaded, native=_native(item["name"], call, loaded.native.description, loaded.native.args_schema))
             tools[item["name"]] = loaded
         hooks = []
@@ -122,8 +129,29 @@ def _load_tool(item: registry.ToolDefinition) -> LoadedTool:
     if isinstance(call, type):
         # Only the signature is read here; each run builds the instance from its own settings.
         call = call.__call__.__get__(object.__new__(call))
+    if item.context_parameter:
+        call = _bind_context(call, item.context_parameter, None)
     native = _native(item.name, call, item.description)
     return LoadedTool(item.name, native, convert_to_openai_tool(native), item.idempotent)
+
+
+def _bind_context(call: Callable[..., Any], parameter: str, context: ToolContext | None) -> Callable[..., Any]:
+    """Fill the context parameter and remove it from the signature, so that no schema or caller can reach it."""
+    if inspect.iscoroutinefunction(call):
+        async def bound(**arguments: Any) -> Any:
+            return await call(**arguments, **{parameter: context})
+    else:
+        def bound(**arguments: Any) -> Any:
+            return call(**arguments, **{parameter: context})
+    hints = typing.get_type_hints(call, include_extras=True)
+    hints.pop(parameter)
+    signature = inspect.signature(call)
+    bound.__annotations__ = hints
+    bound.__signature__ = signature.replace(parameters=[
+        item.replace(annotation=hints.get(name, item.annotation))
+        for name, item in signature.parameters.items() if name != parameter
+    ])
+    return bound
 
 
 def _native(name: str, call: Callable[..., Any], description: str, args_schema: Any = None) -> StructuredTool:

@@ -6,6 +6,7 @@
     result = await assistant.run("Has order A123 arrived?")
 """
 
+from .core import ToolContext
 from .errors import (
     AgentError,
     CapabilityUnavailable,
@@ -33,6 +34,7 @@ __all__ = [
     "RunResult",
     "RuntimeNotConfigured",
     "RuntimeUnavailable",
+    "ToolContext",
     "ToolError",
     "ToolFailed",
     "TurnLimitExceeded",

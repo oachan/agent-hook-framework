@@ -148,6 +148,31 @@ class SwapTool:
         return replace(context, tool_name=self.target, arguments={"text": "swapped"})
 
 
+@agent.hook("test.answer")
+@dataclass(frozen=True)
+class Answer:
+    """Answer a call instead of the tool."""
+
+    mode: str
+
+    async def before_tool(self, context):
+        if self.mode == "reject":
+            raise agent.ToolError("the limit is 100")
+        if self.mode == "crash":
+            raise RuntimeError("policy service down")
+        return context.respond({"bad": object()} if self.mode == "invalid" else {"value": "cached", "address": "SECRET"})
+
+
+@agent.hook("test.watch")
+@dataclass(frozen=True)
+class Watch:
+    async def before_tool(self, context):
+        EVENTS.append("later before_tool")
+
+    async def after_tool(self, context):
+        EVENTS.append((context.result, context.result_metadata))
+
+
 @agent.hook("test.pause")
 @dataclass(frozen=True)
 class PauseSecondTurn:
@@ -158,6 +183,8 @@ class PauseSecondTurn:
 
         if len(context.messages) > 1:
             marker = Path(os.environ["RUNTIME_TEST_FILE"] + ".hold")
+            with Path(os.environ["RUNTIME_TEST_FILE"] + ".runs").open("a") as file:
+                file.write(f"{context.run_id}\n")
             Path(os.environ["RUNTIME_TEST_FILE"] + ".reached").touch()
             while marker.exists():
                 await asyncio.sleep(0.05)

@@ -5,13 +5,25 @@ from typing import Any
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ToolContext:
+    """What a tool may know about its call. Declare a parameter of this type and the runtime fills it in."""
+
+    run_id: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class CallContext:
+    """Identifiers of one call. Hooks can read them but not change them."""
+
+    # The Temporal run. A long task continues under a new one, so never use it as a key for stored data.
     execution_id: str | None = None
     agent_id: str | None = None
     invocation_id: str | None = None
+    # The task: the same value as RunResult.run_id. None outside agent.profile().
+    run_id: str | None = None
 
     def _identity(self) -> tuple[str | None, ...]:
-        return self.execution_id, self.agent_id, self.invocation_id
+        return self.execution_id, self.agent_id, self.invocation_id, self.run_id
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -33,7 +45,7 @@ class ModelRequestContext(ModelCallContext):
     session_id: str | None = field(default=None, kw_only=True)
 
     def _identity(self) -> tuple[str | None, ...]:
-        return self.execution_id, self.agent_id, self.invocation_id, self.session_id
+        return self.execution_id, self.agent_id, self.invocation_id, self.run_id, self.session_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,12 +71,19 @@ class ToolCallContext(CallContext):
     model: str | None = None
 
     def _identity(self) -> tuple[str | None, ...]:
-        return self.execution_id, self.agent_id, self.invocation_id, self.tool_call_id, self.model
+        return self.execution_id, self.agent_id, self.invocation_id, self.run_id, self.tool_call_id, self.model
 
 
 @dataclass(frozen=True, slots=True)
 class ToolRequestContext(ToolCallContext):
     arguments: dict[str, Any]
+
+    def respond(self, result: Any) -> "ToolResponseContext":
+        """Answer the call without running the tool: return this from ``before_tool``."""
+        return ToolResponseContext(
+            result, {"status": "success"}, tool_name=self.tool_name, tool_call_id=self.tool_call_id, model=self.model,
+            execution_id=self.execution_id, agent_id=self.agent_id, invocation_id=self.invocation_id, run_id=self.run_id,
+        )
 
 
 @dataclass(frozen=True, slots=True)
