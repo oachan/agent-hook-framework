@@ -27,7 +27,7 @@ set -a; . ./dev.env; set +a
 uv run --no-sync python -m agent_hook_framework.worker --app agent_hook_framework.examples.order_support.capabilities
 ```
 
-看到 `Agent Worker ready` 後，開另一個終端機：
+如果 Worker 因連線錯誤停止，通常是 PostgreSQL 還沒準備好，等幾秒再執行最後一行。看到 `Agent Worker ready` 後，開另一個終端機：
 
 ```sh
 set -a; . ./dev.env; set +a
