@@ -27,7 +27,7 @@ set -a; . ./dev.env; set +a
 uv run --no-sync python -m agent_hook_framework.worker --app agent_hook_framework.examples.order_support.capabilities
 ```
 
-如果 Worker 因連線錯誤停止，通常是 PostgreSQL 還沒準備好，等幾秒再執行最後一行。看到 `Agent Worker ready` 後，開另一個終端機：
+如果 Worker 顯示 `RuntimeUnavailable` 後停止，通常是服務還沒準備好，等幾秒再執行最後一行。看到 `Agent Worker ready` 後，開另一個終端機：
 
 ```sh
 set -a; . ./dev.env; set +a
@@ -51,4 +51,4 @@ uv run --no-sync python -m agent_hook_framework.examples.order_support.run --sho
 | 沿用 Deep Agents middleware，或在本機執行 Deep Agents | [Deep Agents 整合](docs/middleware.md) |
 | 修改本專案、執行測試 | [開發說明](docs/development.md) |
 
-研究與歷史紀錄：[技能目錄與按需載入實驗](docs/skills-experiment.md) · [六項能力的移植盤點](docs/portability-inventory.md) · [第一階段完成紀錄](docs/plan.md)
+研究與歷史紀錄：[技能目錄與按需載入實驗](docs/skills-experiment.md) · [六項能力的移植盤點](docs/portability-inventory.md) · [wrap middleware 封裝實驗](docs/wrap-experiment.md) · [第一階段完成紀錄](docs/plan.md)

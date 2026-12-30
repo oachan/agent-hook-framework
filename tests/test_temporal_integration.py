@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sqlite3
 import unittest
 from contextlib import closing
@@ -22,7 +23,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, message_to_dict, messages_to_dict
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import PrivateAttr
-from temporalio.client import WorkflowFailureError
+from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 
@@ -54,7 +55,13 @@ class WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "text": RecordingModel(profile={"image_inputs": False}),
             "vision": RecordingModel(profile={"image_inputs": True}),
         }
-        self.env = await self.enterAsyncContext(await WorkflowEnvironment.start_local())
+        # Use the running service when there is one. Otherwise the SDK downloads a development server.
+        address = os.environ.get("TEMPORAL_ADDRESS")
+        env = (
+            WorkflowEnvironment.from_client(await Client.connect(address)) if address
+            else await WorkflowEnvironment.start_local()
+        )
+        self.env = await self.enterAsyncContext(env)
         self.note = ToolCall("save_note", "call-note", {"text": "hello"}, "agent")
 
     async def execute(self, request, hooks=()):

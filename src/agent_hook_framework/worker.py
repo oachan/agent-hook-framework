@@ -10,7 +10,7 @@ from datetime import timedelta
 import asyncpg
 from temporalio.worker import Worker
 
-from .errors import AgentError
+from .errors import AgentError, RuntimeUnavailable
 from .runtime.activities import AgentActivities
 from .runtime.catalog import Catalog
 from .runtime.client import connect
@@ -26,7 +26,10 @@ async def serve(modules: Sequence[str], stop: asyncio.Event, ready: asyncio.Even
     config = RuntimeConfig.from_env()
     catalog = Catalog(modules)
     client = await connect(config)
-    await ensure_schema(config.store)
+    try:
+        await ensure_schema(config.store)
+    except (OSError, asyncio.TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+        raise RuntimeUnavailable(f"Cannot prepare the run store: {type(exc).__name__}: {exc}") from exc
     async with asyncpg.create_pool(config.store, min_size=1, max_size=10) as pool:
         activities = AgentActivities(PostgresStore(pool), catalog)
         async with Worker(

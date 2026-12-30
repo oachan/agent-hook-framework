@@ -25,7 +25,7 @@ set -a; . ./dev.env; set +a
 uv run --no-sync python -m unittest discover -s tests -v
 ```
 
-`test_temporal_integration` 另外使用自己的 Temporal 開發伺服器，首次執行時由 Temporal SDK 下載，需要能連到 `temporal.download`。
+`test_temporal_integration` 使用 `TEMPORAL_ADDRESS` 指定的服務。沒有設定時，改由 Temporal SDK 下載開發伺服器，需要能連到 `temporal.download`。
 
 **不需要服務的測試**：
 
@@ -49,10 +49,11 @@ PYTHONPATH=tests uv run --no-sync python -m unittest -v test_core
 | 能力、技能與邊界案例 | `test_capabilities`、`test_packaged_harness`、`test_skills`、`test_boundaries`、`test_skills_runtime` |
 | Deep Agents adapter | `test_deepagents_adapter`、`test_middleware_compatibility`、`test_history_repair`、`test_session_memory` |
 | 本機 Deep Agents | `test_local_agent` |
+| 六項能力的移植，見[盤點](portability-inventory.md) | `test_portability`、`test_portability_runtime` |
 | wrap middleware 封裝，見[實驗結果](wrap-experiment.md) | `test_wrap_runtime` |
 | 實驗 Worker | `test_temporal_integration` |
 
-`test_agent_runtime`、`test_skills_runtime` 與 `test_wrap_runtime` 需要先啟動服務並載入 `dev.env`。
+`test_agent_runtime`、`test_skills_runtime`、`test_portability_runtime` 與 `test_wrap_runtime` 需要先啟動服務並載入 `dev.env`。
 
 ## 本機 Deep Agents 示範
 

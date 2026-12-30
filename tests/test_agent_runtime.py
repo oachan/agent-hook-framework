@@ -216,6 +216,12 @@ class WorkerLifecycleTests(RuntimeTestCase):
         description = await (await self.handle(failure.exception.run_id)).describe()
         self.assertEqual(description.status, WorkflowExecutionStatus.TERMINATED)
 
+    async def test_worker_reports_an_unreachable_store(self):
+        with patch.dict(os.environ, {"AGENT_HOOK_STORE": "postgresql://user:SECRET@127.0.0.1:1/none"}):
+            with self.assertRaisesRegex(agent.RuntimeUnavailable, "run store: ConnectionRefusedError") as failure:
+                await serve(["runtime_app"], asyncio.Event())
+        self.assertNotIn("SECRET", str(failure.exception))
+
     async def test_worker_without_the_hook_stops_before_the_model(self):
         (self.folder / "bare_app.py").write_text(
             "from agent_hook_framework import agent\n\n\n@agent.model('default')\ndef build():\n    return None\n"

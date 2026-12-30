@@ -100,7 +100,7 @@
 | 探索 | session 第一次執行時讀取，之後目錄固定 | 建立 profile 時固定 | 原生、MVP |
 | 選用 | 模型依目錄決定 | 相同 | 原生、MVP |
 | 讀 `SKILL.md` | `read_file` 每次讀目前內容。檔案刪除後，目錄仍列出，讀取則失敗 | `read_skill` 讀固定內容 | 原生、MVP |
-| 相對路徑附檔 | 以 `read_file` 讀取 | [PR #11](https://github.com/oachan/agent-hook-framework/pull/11) 支援 UTF-8 文字附檔，合併前不可用 | 原生；`skills()` 引用該 PR 的測試 |
+| 相對路徑附檔 | 以 `read_file` 讀取 | 以 `read_skill` 的 `file` 參數讀取，支援 100 KB 以內的 UTF-8 文字附檔 | 原生；`skills()` 為模擬，[封裝測試](../tests/test_packaged_harness.py) |
 | 跨 session | 另一個 session 讀不到檔案 | 沒有 session 概念，同一 profile 的任務都讀同一份 | 原生；`skills()` 為推論 |
 | 來源不存在 | 照常執行，目錄為空。檔案系統 backend 會在提示加入警告，`StateBackend` 不會 | 建立時報錯 | 原生；`skills()` 直接測試 |
 
@@ -113,7 +113,7 @@
 - **資料會跨輪或跨任務保存**：再附帶儲存服務，並確認每次任務的範圍由誰決定。
 - **需要委派、對話接續或工具觸發的壓縮**：目前建議保留 Deep Agents，以 [`create_local_agent()`](middleware.md#本機-deep-agents-runtime) 執行。
 
-需要重複執行或跳過原呼叫的 wrap middleware 不在本頁範圍。
+需要重複執行或跳過原呼叫的 wrap middleware 見[封裝實驗](wrap-experiment.md)。各種打包做法的代價見[能力封裝](capability-packaging.md#選擇打包做法)。
 
 ## 對應後續階段
 
