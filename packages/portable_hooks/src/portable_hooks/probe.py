@@ -15,9 +15,11 @@ each with its ID and one result, and the same in every record. Anything else lea
 ``unconfirmed``. Three additions are accepted: system messages, text around the prompt and the task, and text after the
 code word of a reply.
 
-The conversation has seven messages before the answer, so a platform that shows only a longer recent part goes unnoticed.
+The conversation has seven messages before the answer, so a platform that shows only a longer recent part goes unnoticed. So does a platform that lets hooks change new
+messages only, but saves what they changed.
 """
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -127,9 +129,10 @@ def judge(seen: Observations) -> Verdict:
     exact = _is_expected(received, ran)
     task, rounds = (received.task, received.rounds) if received else (None, [])
     # An original anywhere in what the model received shows that a change did not cover everything.
-    everything = _strings([seen.system_received, seen.model_received]) + [_joined(seen.model_received)]
-    replies = _strings(_by_role(seen.model_received, "assistant")) + [_joined(seen.model_received, "assistant")]
-    results = _strings(_by_role(seen.model_received, "tool"))
+    everything = _texts([{"role": "system", "content": seen.system_received}]) + _texts(seen.model_received)
+    # These two places hold the words of replies and arguments by design.
+    others = [_ARGUMENT_IN_RESULT.sub("", text.replace(rewrite(TASK, "before_model"), "")) for text in everything]
+    results = [text for messages in (seen.model_received, seen.last_messages) for text in _texts(messages, "tool")]
     states: dict[str, bool | None] = {
         needs.READ_MODEL: None if seen.model is None else isinstance(seen.model, str) and bool(seen.model.strip()),
         needs.READ_TOOLS: None if seen.tools is None else (
@@ -141,8 +144,8 @@ def judge(seen: Observations) -> Verdict:
         needs.MODIFY_PROMPT: _unless(
             _found(everything, word(SYSTEM)), _changed(_text(seen.system_received), SYSTEM, _has_prompt),
         ),
-        needs.MODIFY_MESSAGES: _unless(_found(everything, word(MESSAGE), word(EARLIER)) or _found(
-            replies, word(REPLY), word(ARGUMENT), word(ARGUMENT, "changed"),
+        needs.MODIFY_MESSAGES: _unless(_found(
+            others, word(MESSAGE), word(EARLIER), word(REPLY), word(ARGUMENT), word(ARGUMENT, "changed"),
         ), _all(
             [_changed(task, MESSAGE, _is_task)]
             + [_changed(item.reply, REPLY, _is_reply) for item in rounds]
@@ -151,7 +154,7 @@ def judge(seen: Observations) -> Verdict:
             enough=exact,
         )),
         # The result repeats the argument with which the tool really ran.
-        needs.MODIFY_CALL: _unless(_found(results, word(ARGUMENT)), _all(
+        needs.MODIFY_CALL: _unless(_found([*results, _text(seen.result) or ""], word(ARGUMENT)), _all(
             [_changed(argument, ARGUMENT, _is_argument) for argument in ran],
             enough=exact or seen.model_received is None and len(ran) >= CALLS,
         )),
@@ -165,6 +168,7 @@ def judge(seen: Observations) -> Verdict:
 
 
 _STATES = ("original", "changed", "rewritten")
+_ARGUMENT_IN_RESULT = re.compile(rf"probe-{ARGUMENT}-[a-z]+ (?=probe-{RESULT}-)")
 
 
 @dataclass(frozen=True)
@@ -200,6 +204,8 @@ def _conversation(messages: Any) -> _Conversation | None:
         if call.get("name") != TOOL or not _is_id(call.get("id")) or answer.get("tool_call_id") != call["id"]:
             return None
         rounds.append(_Round(call["id"], _content(message), _argument(call.get("args")), _content(answer)))
+    if len({item.id for item in rounds}) != len(rounds):
+        return None
     return _Conversation(_content(turns[0]), rounds)
 
 
@@ -218,13 +224,16 @@ def _history(seen: Observations, ran: Sequence[str | None], received: _Conversat
         return None
     shown = _conversation(seen.last_messages)
     if not _is_expected(shown, ran):
-        # Blame the platform only when the model did receive the whole conversation.
-        return False if received else None
+        # Blame the platform only when the model did receive the whole conversation, and the hook fewer messages.
+        messages = _mappings(seen.last_messages)
+        return False if received and messages is not None and len(messages) < 1 + 2 * len(received.rounds) else None
     if seen.model_received is not None and (received is None or _without_states(shown) != _without_states(received)):
         return None
     # No earlier hook can have changed the newest round. Otherwise this is not what the hook received.
     newest = shown.rounds[-1]
-    return True if word(REPLY) in newest.reply and word(EARLIER) in newest.result else None
+    return True if (
+        word(REPLY) in newest.reply and word(EARLIER) in newest.result and newest.argument != word(ARGUMENT, "rewritten")
+    ) else None
 
 
 def _without_states(conversation: _Conversation) -> tuple[Any, ...]:
@@ -246,8 +255,8 @@ def _call(call: Any, ran: Sequence[str | None]) -> bool | None:
         return None
     if isinstance(call, Mapping) and call.get("tool") == TOOL and _argument(call.get("arguments")) == word(ARGUMENT):
         return True
-    if isinstance(call, Mapping) and isinstance(call.get("tool"), str) and call["tool"] not in ("", TOOL):
-        return None  # A call of another tool says nothing about this one.
+    if isinstance(call, Mapping) and call.get("tool") and (call["tool"] != TOOL or call.get("arguments")):
+        return None  # Another tool, or a form that this module does not know.
     # The hook was not shown an argument that did reach the tool.
     return False if any(map(_is_argument, ran)) else None
 
@@ -261,12 +270,14 @@ def _refused(seen: Observations) -> bool | None:
     # Each refused call must be one that the model made, in the same order, and its result must be the reason itself.
     conversation = _conversation(seen.refusal_received)
     if conversation is None or not _is_task(conversation.task) or _found(
-        _strings(seen.refusal_received), *(word(place, state) for place in (RESULT, EARLIER) for state in _STATES),
+        _texts(seen.refusal_received), *(word(place, state) for place in (RESULT, EARLIER) for state in _STATES),
     ):
         return None
     events = [(call.get("id"), call.get("tool"), _argument(call.get("arguments"))) for call in refused]
     expected = [(item.id, TOOL) for item in conversation.rounds]
     arguments = [argument for *_, argument in events] + [item.argument for item in conversation.rounds]
+    if any(argument != word(ARGUMENT) for *_, argument in events):
+        return None  # Nothing changes the argument before this hook.
     return True if (
         [event[:2] for event in events] == expected and all(map(_is_argument, arguments))
         and all((item.result or "").strip() == REFUSAL for item in conversation.rounds)
@@ -288,32 +299,38 @@ def _found(texts: Sequence[str], *words: str) -> bool:
     return any(item in text.casefold() for text in texts for item in words)
 
 
-def _by_role(messages: Any, role: str) -> list[Message]:
-    return [message for message in _mappings(messages) or () if message.get("role") == role]
-
-
-def _joined(messages: Any, role: str | None = None) -> str:
-    """The texts as one, because a model reads them that way. Other content already makes a conversation unexpected."""
-    messages = _mappings(messages) or [] if role is None else _by_role(messages, role)
-    return "".join(_content(message) or "" for message in messages)
+def _texts(messages: Any, role: str | None = None) -> list[str]:
+    """Every text in the messages, except signed reasoning: each message as the model reads it, all of them together,
+    and whatever stands in other fields."""
+    if _mappings(messages) is None:
+        return _strings(messages) if role is None else []
+    messages = [message for message in _mappings(messages) or () if role is None or message.get("role") == role]
+    contents = [_content(message) for message in messages]
+    rest: list[Any] = []
+    for message, content in zip(messages, contents):
+        rest.append({key: value for key, value in message.items() if key != "content"})
+        blocks = message.get("content")
+        if content is None:
+            rest.append(blocks)
+        elif not isinstance(blocks, str):
+            rest += [
+                {key: value for key, value in block.items() if key != "text"}
+                for block in blocks if isinstance(block, Mapping) and not _is_signed(block)
+            ]
+    return [text for text in contents if text is not None] + ["".join(filter(None, contents))] + _strings(rest)
 
 
 def _strings(value: Any) -> list[str]:
-    """Every text and field name in the data, except signed reasoning of the model, which no hook may change."""
-    texts, waiting, visited = [], [value], set()
+    """Every text and field name anywhere in the data."""
+    texts, waiting = [], [value]
+    visited: dict[int, Any] = {}  # Keeps the items, so that an ID is not used again for another one.
     while waiting:
         item = waiting.pop()
         if isinstance(item, str):
             texts.append(item)
         elif isinstance(item, (Mapping, list, tuple)) and id(item) not in visited:
-            visited.add(id(item))
-            if not isinstance(item, Mapping):
-                waiting += item
-                continue
-            content = item.get("content")
-            if item.get("role") == "assistant" and isinstance(content, (list, tuple)):
-                content = [block for block in content if not _is_signed(block)]
-            waiting += [*item, *(content if key == "content" else value for key, value in item.items())]
+            visited[id(item)] = item
+            waiting += [*item, *item.values()] if isinstance(item, Mapping) else item
     return texts
 
 

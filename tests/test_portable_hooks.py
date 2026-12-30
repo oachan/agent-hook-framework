@@ -558,7 +558,7 @@ class PlatformPermissions(unittest.TestCase):
                      else {**call, "tool_call_id": f"x{index}"} for index in range(count) for call in messages[1:3]]
             return [*messages, *extra]
 
-        run, history = self.RUN, needs.READ_HISTORY
+        run, history, call = self.RUN, needs.READ_HISTORY, needs.MODIFY_CALL
         cases = {
             "second task": ({"model_received": [*received, {"role": "user", "content": probe.TASK}]}, run),
             "task in another role": ({"model_received": [*received, {"role": "developer", "content": probe.TASK}]}, {needs.MODIFY_MESSAGES}),
@@ -627,9 +627,37 @@ class PlatformPermissions(unittest.TestCase):
                 {"call": {**whole.call, "arguments": {"text": probe.word(probe.ARGUMENT, "changed")}}}, {needs.READ_CALL}),
             "result as changed by the hook": (
                 {"result": probe.rewrite(whole.result, "after_tool")}, {needs.READ_RESULT}),
-            "result of another run": ({"result": original}, {needs.READ_RESULT}),
+            "result of another run": ({"result": original}, {needs.READ_RESULT, call}),
             "tool ran in spite of the refusal": ({"refusal_received": [
                 {"role": "system", "content": original}, *whole.refusal_received]}, {needs.REFUSE_CALL}),
+            "the same ID for every call": ({name: [
+                {**item, **({"tool_calls": [{**one, "id": "probe"} for one in item["tool_calls"]]} if "tool_calls" in item
+                            else {"tool_call_id": "probe"} if item["role"] == "tool" else {})} for item in getattr(whole, name)
+            ] for name in ("last_messages", "model_received")}, run),
+            "one refusal recorded three times": ({
+                "refused_calls": whole.refused_calls[:1] * 3,
+                "refusal_received": [whole.refusal_received[0], *whole.refusal_received[1:3] * 3]}, {needs.REFUSE_CALL}),
+            "original argument in a system message": ({"model_received": [
+                *received, {"role": "system", "content": f"Last call: {probe.word(probe.ARGUMENT)}"}]}, {needs.MODIFY_MESSAGES}),
+            "original reply in the system prompt": (
+                {"system_received": f"{whole.system_received} {probe.word(probe.REPLY)}"}, {needs.MODIFY_MESSAGES}),
+            "original reply after the task": ({"model_received": [
+                {**received[0], "content": received[0]["content"] + probe.word(probe.REPLY)}, *received[1:]]},
+                {needs.MODIFY_MESSAGES, history}),
+            "original in a field of a text block": ({"model_received": [
+                {**item, "content": [{"type": "text", "text": item["content"], "raw": probe.word(probe.REPLY)}]}
+                if index == 1 else {**item, "content": [{"type": "text", "text": item["content"]}]}
+                for index, item in enumerate(received)]}, {needs.MODIFY_MESSAGES}),
+            "split result in spite of the refusal": ({"refusal_received": [{"role": "system", "content": [
+                {"type": "text", "text": "probe-result-"}, {"type": "text", "text": "original"}]},
+                *whole.refusal_received]}, {needs.REFUSE_CALL}),
+            "no request log and an original in the result": ({"model_received": None, "result": original}, {
+                needs.MODIFY_MESSAGES, needs.MODIFY_RESULT, call, needs.READ_RESULT}),
+            "refused call as changed by the hook": ({"refused_calls": [
+                {**item, "arguments": {"text": probe.word(probe.ARGUMENT, "changed")}} for item in whole.refused_calls]},
+                {needs.REFUSE_CALL}),
+            "arguments as JSON text": (
+                {"call": {**whole.call, "arguments": '{"text": "probe-argument-original"}'}}, {needs.READ_CALL}),
             "names that are not text": ({"tools": ["probe", None]}, {needs.READ_TOOLS}),
         }
         for name, (change, lost) in cases.items():
