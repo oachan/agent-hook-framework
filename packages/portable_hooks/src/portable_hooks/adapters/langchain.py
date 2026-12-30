@@ -1,0 +1,113 @@
+"""Mount the same capabilities on LangChain's ``create_agent``. Used to compare both platforms.
+
+LangChain lets middleware read, change, and refuse everything that the capabilities need.
+"""
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+
+from .. import context, prompt, redaction, tool_rules
+
+_ROLES = {"ai": "assistant", "human": "user"}
+
+
+class _RequestMiddleware(AgentMiddleware):
+    """Change a model request in one place for sync and async agents."""
+
+    def edit(self, request):
+        raise NotImplementedError
+
+    def wrap_model_call(self, request, handler):
+        return handler(self.edit(request))
+
+    async def awrap_model_call(self, request, handler):
+        return await handler(self.edit(request))
+
+
+class RedactMiddleware(_RequestMiddleware):
+    def __init__(self, kinds: Sequence[str] = redaction.DEFAULT_KINDS, patterns: Mapping[str, str] | None = None) -> None:
+        super().__init__()
+        redaction.check_settings(kinds, patterns or {})
+        self._settings = (kinds, patterns)
+
+    def edit(self, request):
+        return request.override(messages=[self._message(message) for message in request.messages])
+
+    def wrap_tool_call(self, request, handler):
+        return self._result(handler(request))
+
+    async def awrap_tool_call(self, request, handler):
+        return self._result(await handler(request))
+
+    def _result(self, result):
+        # A Command may carry messages too; those are redacted before they reach the model.
+        return self._message(result) if isinstance(result, ToolMessage) else result
+
+    def _message(self, message):
+        update: dict[str, Any] = {"content": redaction.redact_content(message.content, *self._settings)}
+        if isinstance(message, AIMessage) and message.tool_calls:
+            update["tool_calls"] = [{**call, "args": redaction.redact(call["args"], *self._settings)} for call in message.tool_calls]
+        return message.model_copy(update=update)
+
+
+class ClearResultsMiddleware(_RequestMiddleware):
+    def __init__(self, trigger_tokens: int = 100_000, keep: int = 3, exclude: Sequence[str] = ()) -> None:
+        super().__init__()
+        context.check_settings(trigger_tokens, keep)
+        self._settings = {"trigger_tokens": trigger_tokens, "keep": keep, "exclude": tuple(exclude)}
+
+    def edit(self, request):
+        plain = [
+            {
+                "role": _ROLES.get(message.type, message.type), "content": message.content,
+                "tool_calls": getattr(message, "tool_calls", None), "tool_call_id": getattr(message, "tool_call_id", None),
+            }
+            for message in request.messages
+        ]
+        positions = set(context.results_to_clear(plain, **self._settings))
+        return request.override(messages=[
+            message.model_copy(update={"content": context.CLEARED}) if index in positions else message
+            for index, message in enumerate(request.messages)
+        ])
+
+
+class ToolRulesMiddleware(AgentMiddleware):
+    """Put it last, so that no other middleware changes the arguments afterwards."""
+
+    def __init__(self, rules: Sequence[Mapping[str, Any]]) -> None:
+        super().__init__()
+        tool_rules.check_settings(rules)
+        self._rules = rules
+
+    def wrap_tool_call(self, request, handler):
+        return self._refusal(request.tool_call) or handler(request)
+
+    async def awrap_tool_call(self, request, handler):
+        return self._refusal(request.tool_call) or await handler(request)
+
+    def _refusal(self, call):
+        if reason := tool_rules.check_tool_call(call["name"], call["args"], self._rules):
+            return ToolMessage(content=reason, name=call["name"], tool_call_id=call["id"], status="error")
+        return None
+
+
+class PromptMiddleware(_RequestMiddleware):
+    def __init__(self, sections: Sequence[Mapping[str, Any]]) -> None:
+        super().__init__()
+        prompt.check_settings(sections)
+        self._sections = sections
+
+    def edit(self, request):
+        system = request.system_message
+        content = prompt.compose_prompt(
+            system.content if system else "", self._sections,
+            model=getattr(request.model, "model_name", None) or getattr(request.model, "model", None),
+            tools=[tool.get("function", tool).get("name") if isinstance(tool, dict) else tool.name for tool in request.tools],
+            tool_results=sum(isinstance(message, ToolMessage) for message in request.messages),
+        )
+        if not content:
+            return request
+        return request.override(system_message=system.model_copy(update={"content": content}) if system else SystemMessage(content))

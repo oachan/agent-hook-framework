@@ -1,0 +1,186 @@
+"""The same portable logic on ``agent.profile()`` (real Temporal and PostgreSQL) and on LangChain's ``create_agent``."""
+
+import os
+import unittest
+from copy import deepcopy
+from uuid import uuid4
+
+if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
+    raise unittest.SkipTest("Set TEMPORAL_ADDRESS and AGENT_HOOK_STORE for runtime tests; see dev.env")
+
+import portable_hooks_app as app
+import runtime_app
+from langchain.agents import create_agent
+from langchain.agents.middleware import ClearToolUsesEdit, ContextEditingMiddleware, PIIMiddleware
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import StructuredTool
+from portable_hooks import NotSupported, needs, probe
+from portable_hooks.adapters import agent_profile as ours
+from portable_hooks.adapters import langchain as native
+from test_portability_runtime import PortabilityRuntimeCase
+
+from agent_hook_framework import ToolResponseContext, agent
+
+SYSTEM = "Help customers."
+RULES = [{"tool": "pay", "argument": "amount", "max": 100, "reason": "單筆上限是 100。"}]
+SECTIONS = [
+    {"text": "Confirm before paying.", "tool": "pay"}, {"text": "Sum up now.", "after_tool_results": 2},
+    {"text": "Never shown.", "tool": "missing"},
+]
+
+
+def visible(messages):
+    """What a provider would receive, without the fields that only the frameworks use."""
+    result = []
+    for message in messages:
+        data = message["data"]
+        calls = [(call["name"], call["args"], call["id"]) for call in data.get("tool_calls") or ()]
+        result.append((message["type"], data["content"], calls, data.get("tool_call_id"), data.get("status")))
+    return result
+
+
+class PortableHooks(PortabilityRuntimeCase):
+    apps = ["portable_hooks_app"]
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        app.PAID.clear()
+
+    def new_script(self, *calls):
+        """Request one tool per turn, then answer. The task holds personal data too."""
+        key = uuid4().hex
+        runtime_app.SCRIPTS[key] = lambda results: (
+            AIMessage("", tool_calls=[runtime_app.call(calls[len(results)][0], f"c{len(results)}", **calls[len(results)][1])])
+            if len(results) < len(calls) else AIMessage("done")
+        )
+        self.addCleanup(runtime_app.SCRIPTS.pop, key)
+        return f"{key}: write to amy@example.com"
+
+    async def on_profile(self, task, hooks):
+        result = await agent.profile(system_prompt=SYSTEM, tools=[app.find_contact, app.pay], hooks=hooks).run(task)
+        return self.take(task), result
+
+    async def on_langchain(self, task, middleware):
+        tools = [StructuredTool.from_function(tool) for tool in (app.find_contact, app.pay)]
+        assistant = create_agent(runtime_app.ScriptModel(), tools=tools, system_prompt=SYSTEM, middleware=middleware)
+        await assistant.ainvoke({"messages": [HumanMessage(task)]})
+        return self.take(task)
+
+    def take(self, task):
+        paid = list(app.PAID)
+        app.PAID.clear()
+        return [visible(messages) for messages, _ in runtime_app.REQUESTS.pop(task.split(":")[0])], paid
+
+    async def test_both_platforms_show_the_model_the_same_and_run_tools_equally_often(self):
+        contact, small, large = ("find_contact", {"name": "bob"}), {"amount": 50, "email": "bob@example.com"}, {"amount": 500, "email": "x"}
+        cases = {
+            "redaction": (ours.RedactHook(), native.RedactMiddleware()),
+            "clearing": (ours.ClearResultsHook(10, 1), native.ClearResultsMiddleware(10, 1)),
+            "rules": (ours.ToolRulesHook(RULES), native.ToolRulesMiddleware(RULES)),
+            "prompt": (ours.PromptHook(SECTIONS), native.PromptMiddleware(SECTIONS)),
+        }
+        cases["all"] = tuple(zip(*cases.values()))
+        for name, (hook, middleware) in cases.items():
+            with self.subTest(name=name):
+                task = self.new_script(contact, ("pay", small), ("pay", large))
+                hooks, middleware = (list(item) if isinstance(item, tuple) else [item] for item in (hook, middleware))
+                (requests, paid), _ = await self.on_profile(task, hooks)
+                self.assertEqual((requests, paid), await self.on_langchain(task, middleware))
+                self.assertEqual(len(requests), 4)
+                self.assertEqual(paid, [50] if name in ("rules", "all") else [50, 500])
+                text = str(requests)
+                self.assertEqual("bob@example.com" in text or "4111" in text or "0912" in text, name not in ("redaction", "all"))
+                last = requests[-1]
+                if name in ("clearing", "all"):
+                    self.assertEqual([item[1] for item in last if item[0] == "tool"][:2], ["[cleared]"] * 2)
+                self.assertEqual(
+                    [item[3] for item in last if item[0] == "tool"], [item[2][0][2] for item in last if item[2]],
+                )
+                if name in ("rules", "all"):
+                    self.assertEqual(last[-1][1:], ("單筆上限是 100。", [], "c2", "error"))
+                if name in ("prompt", "all"):
+                    self.assertEqual(requests[0][0][1], f"{SYSTEM}\n\nConfirm before paying.")
+                    self.assertEqual(last[0][1], f"{SYSTEM}\n\nConfirm before paying.\n\nSum up now.")
+
+    async def test_redaction_also_covers_recorded_results_but_not_the_recorded_task(self):
+        task = self.new_script(("find_contact", {"name": "bob"}))
+        _, result = await self.on_profile(task, [ours.RedactHook()])
+        recorded = {item["type"]: item["data"]["content"] for item in result.messages}
+        self.assertNotIn("bob@example.com", recorded["tool"])
+        self.assertIn("amy@example.com", recorded["human"])
+
+    async def test_a_number_is_quoted_only_where_the_result_is_still_data(self):
+        """The one known difference: LangChain turns a result into text before middleware sees it."""
+        self.assertEqual((await ours.RedactHook().after_tool(ToolResponseContext(
+            {"card": 4111111111111111}, tool_name="find_contact", tool_call_id="c", invocation_id="i",
+        ))).result, {
+            "card": "[REDACTED_CREDIT_CARD]",
+        })
+        message = native.RedactMiddleware()._result(ToolMessage('{"card": 4111111111111111}', tool_call_id="c"))
+        self.assertEqual(message.content, '{"card": [REDACTED_CREDIT_CARD]}')
+
+    async def test_against_the_built_in_middleware(self):
+        contact = ("find_contact", {"name": "bob"})
+        task = self.new_script(contact, contact, contact)
+        self.assertEqual(
+            await self.on_langchain(task, [ContextEditingMiddleware(edits=[ClearToolUsesEdit(trigger=10, keep=1)])]),
+            await self.on_langchain(task, [native.ClearResultsMiddleware(10, 1)]),
+        )
+        task = self.new_script(contact)
+        self.assertEqual(
+            await self.on_langchain(task, [PIIMiddleware("email", apply_to_tool_results=True)]),
+            await self.on_langchain(task, [native.RedactMiddleware(["email"])]),
+        )
+        # The built-in pattern misses an address that directly follows Chinese text; ours does not.
+        task = self.new_script() + " 寄給bob@example.com"
+        builtin, _ = await self.on_langchain(task, [PIIMiddleware("email")])
+        portable, _ = await self.on_langchain(task, [native.RedactMiddleware(["email"])])
+        self.assertNotIn("bob@example.com", str(portable))
+        self.assertNotEqual(builtin, portable)
+
+    async def test_the_probe_confirms_what_the_adapter_declares(self):
+        key = uuid4().hex
+
+        def reply(results):
+            if results:
+                return AIMessage("done")
+            return AIMessage("", tool_calls=[runtime_app.call("probe", "c", text=probe.word(probe.ARGUMENT))])
+
+        runtime_app.SCRIPTS[key] = reply
+        self.addCleanup(runtime_app.SCRIPTS.pop, key)
+        for refuse in (False, True):
+            app.PROBED.clear()
+            await agent.profile(
+                system_prompt=probe.SYSTEM_PROMPT, tools=[app.probe_tool], hooks=[app.ProbeHook(refuse)],
+            ).run(f"{key}: {probe.TASK}")
+            received = runtime_app.REQUESTS.pop(key)[-1][0]
+            if not refuse:
+                seen = deepcopy(app.SEEN)
+                seen.tool_received, seen.model_received = list(app.PROBED), received
+            else:
+                seen.refusal_runs, seen.refusal_received = len(app.PROBED), received
+        self.assertEqual(probe.judge(seen).offered, ours.OFFERED)
+
+    async def test_a_platform_that_only_observes_stops_the_capabilities_that_cannot_work(self):
+        self.addCleanup(setattr, ours, "OFFERED", ours.OFFERED)
+        ours.OFFERED = frozenset(need for need in needs.ALL if need.endswith(":read"))
+        for build in (
+            ours.RedactHook, ours.ClearResultsHook, lambda: ours.ToolRulesHook(RULES), lambda: ours.PromptHook(SECTIONS),
+        ):
+            with self.assertRaises(NotSupported):
+                build()
+
+    def test_repeating_a_langchain_edit_changes_nothing(self):
+        tools = [StructuredTool.from_function(app.pay)]
+        for middleware in (native.RedactMiddleware(), native.ClearResultsMiddleware(0, 0), native.PromptMiddleware(SECTIONS)):
+            seen, edit = [], middleware.edit
+            middleware.edit = lambda request, seen=seen, edit=edit: seen.append((edit(request), edit(edit(request)))) or edit(request)
+            key = self.new_script(("pay", {"amount": 1, "email": "bob@example.com"}))
+            create_agent(runtime_app.ScriptModel(), tools=tools, middleware=[middleware]).invoke({"messages": [HumanMessage(key)]})
+            self.assertEqual(len(seen), 2)
+            for once, again in seen:
+                self.assertEqual((once.messages, once.system_message), (again.messages, again.system_message))
+
+
+if __name__ == "__main__":
+    unittest.main()
