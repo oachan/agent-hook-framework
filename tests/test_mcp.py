@@ -25,7 +25,7 @@ from pydantic import BaseModel
 from agent_hook_framework import agent
 from agent_hook_framework.capabilities import combine
 from agent_hook_framework.errors import ToolNotRun
-from agent_hook_framework.mcp import MAX_PAGES, _Runner, mcp_server, mcp_tools
+from agent_hook_framework.mcp import MAX_PAGES, _list, _Runner, mcp_server, mcp_tools
 
 WRITER, READER = "SECRET-writer-token", "SECRET-reader-token"
 
@@ -311,6 +311,28 @@ class CallTests(McpTestCase):
         self.server.tools[2] = self.server.tools[2].model_copy(update={"input_schema": schema})
         self.assertEqual(await self.call("cancel_order", order_id="A123"), "已取消 A123")
         self.assertEqual(self.server.writes, ["A123"])
+
+    async def test_a_repeatable_tool_is_looked_up_first_only_when_it_sends_headers(self):
+        schema = {"type": "object", "properties": {"order_id": {"type": "string", "x-mcp-header": "Order"}}}
+        for changes, lookups in (({}, 0), ({"input_schema": schema}, 1)):
+            self.server.tools[0] = self.server.tools[0].model_copy(update=changes)
+            tool = replace(await self.tool("lookup_order"), idempotent=True)
+            self.server.calls.clear()
+            with self.subTest(lookups=lookups), patch("agent_hook_framework.mcp._list", wraps=_list) as listing:
+                await _Runner(tool).call({"order_id": "A123"})
+                self.assertEqual((listing.await_count, self.server.calls["lookup_order"]), (lookups, 1))
+
+    async def test_a_tool_removed_after_the_check_is_unknown_even_without_a_write(self):
+        tool = await self.tool("cancel_order")
+
+        async def list_then_remove(client):
+            tools = await _list(client)
+            self.server.tools[:] = [item for item in self.server.tools if item.name != "cancel_order"]
+            return tools
+
+        with patch("agent_hook_framework.mcp._list", list_then_remove), self.assertRaisesRegex(MCPError, "Unknown tool"):
+            await _Runner(tool).call({"order_id": "A123"})
+        self.assertEqual((self.server.calls.total(), self.server.writes), (0, []))
 
     async def test_a_question_from_the_server_ends_the_call_without_a_second_one(self):
         tool = await self.tool("cancel_order")

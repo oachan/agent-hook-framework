@@ -54,17 +54,22 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 | `mcp_tools()` | 連線、協商版本、讀完所有分頁、檢查 schema，然後關閉連線 | 應用端 |
 | `agent.profile()` | 固定工具名稱、說明與 schema，隨任務存進 PostgreSQL | 應用端 |
 | 模型步驟 | 確認 Server 已登記且憑證存在，不連線 | Worker |
-| Tool 步驟 | 依序執行 `before_tool`、檢查參數、連線、`tools/list`（只有未列入 `repeatable` 的工具）、`tools/call`、關閉連線、`after_tool` | Worker |
+| Tool 步驟 | 依序執行 `before_tool`、檢查參數、連線、必要時重新讀取清單（見下）、`tools/call`、關閉連線、`after_tool` | Worker |
 | 每次呼叫 | 檢查權限 | MCP Server |
 
 每次呼叫都用新連線，不跨任務共用。中斷的連線不會接續，可重試的工具由下一次嘗試重新連線。共用連線留給 [#19](https://github.com/oachan/agent-hook-framework/issues/19) 評估。
 
-工具清單只在 `mcp_tools()` 讀取，不接收清單變更通知。Server 變動後：
+工具清單有兩種用途，互不影響：
+
+- **給模型看的清單**：在 `mcp_tools()` 讀取，建立 Profile 時固定，不接收清單變更通知。要更新，請重新呼叫 `mcp_tools()` 並建立新的 Profile。
+- **執行前的檢查**：未列入 `repeatable` 的工具，以及 schema 含 `x-mcp-header` 的工具，每次呼叫前會讀完 Server 目前的清單。工具不在清單上就不送出。這次讀取不會更新 Profile。
+
+Server 變動後：
 
 | Server 的變動 | 已建立的 Profile | 新的 Profile |
 | --- | --- | --- |
 | 新增工具、改寫說明 | 看不到 | 看得到 |
-| 移除工具 | 仍列出。呼叫時不會執行，模型收到錯誤，任務繼續 | 看不到 |
+| 移除工具 | 仍列出。呼叫結果依移除的時點而定，見[結果與錯誤](#結果與錯誤) | 看不到 |
 
 ## 本機 Tool 與 MCP 對照
 
@@ -90,14 +95,16 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 | 失敗情況 | 可重試的工具 | 其他工具 |
 | --- | --- | --- |
 | `isError` | 模型收到訊息，任務繼續 | 相同 |
-| 憑證被拒，或憑證看不到這個工具 | 模型收到拒絕，任務繼續 | 相同 |
-| Server 拒絕參數（-32602、-32601） | 模型收到拒絕，任務繼續 | 1 次，`RunOutcomeUnknown` |
-| 連不上 Server，或讀不到呼叫前的清單 | 最多嘗試 3 次，然後 `ToolFailed` | 1 次，`ToolFailed`，並說明沒有執行 |
+| Server 拒絕憑證（HTTP 401） | 模型收到拒絕，任務繼續 | 相同 |
+| 執行前的清單沒有這個工具（已移除，或憑證看不到） | 只有含 `x-mcp-header` 的工具會檢查，結果相同 | 不送出。模型收到「沒有執行」，任務繼續 |
+| `tools/call` 回傳 -32602（參數無效）或 -32601（方法不存在） | 模型收到拒絕，任務繼續 | 1 次，`RunOutcomeUnknown`，任務停止，需要查證 |
+| 連不上 Server，或執行前讀取清單失敗 | 最多嘗試 3 次，然後 `ToolFailed` | 1 次，`ToolFailed`，並說明沒有執行 |
 | 其他協議錯誤、回覆中斷、逾時 | 最多嘗試 3 次，然後 `ToolFailed` | 1 次，`RunOutcomeUnknown` |
 
--32602 不能證明工具沒有執行：Python SDK 的 Server 在工具寫入後發生資料驗證錯誤時，也會回傳它。所以未列入 `repeatable` 的工具收到這類錯誤時，一律回報結果未知，即使該工具之後從清單消失也一樣。
+送出之後，-32602 或 -32601 都不能證明工具沒有執行。例如 Python SDK 的 Server 在工具寫入後發生資料驗證錯誤時，也會回傳 -32602。所以工具被移除或憑證看不到時，結果依時點而定：
 
-為了仍能分辨「憑證看不到」或「已移除」的工具，這些工具每次呼叫前會先讀一次清單。不在清單上就不送出，模型會收到「沒有執行」。如果 Server 列出工具卻在呼叫時拒絕，結果仍會是未知。
+- **執行前的清單已經沒有它**：確定沒有送出，任務可以繼續。
+- **清單上還有，送出後才收到這兩個錯誤碼**：未列入 `repeatable` 的工具一律回報結果未知。即使實際上沒有寫入，或工具後來從清單消失，也不會改判。
 
 ### 寫入次數
 
@@ -109,6 +116,7 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 | 寫入後不回覆，直到逾時 | 1 | 1 | `RunOutcomeUnknown` |
 | 寫入後 Server 回傳協議錯誤或整個停止（只測單次呼叫） | 1 | 1 | 結果未知 |
 | 寫入後工具從清單移除，並回傳 -32602 或 -32601 | 1 | 1 | `RunOutcomeUnknown` |
+| 執行前的清單還有工具，送出時才移除（只測單次呼叫） | 0 | 0 | 結果未知 |
 | 寫入前逾時 | 1 | 0 | `RunOutcomeUnknown` |
 | 寫入後取消任務 | 1 | 1 | 取消 |
 
