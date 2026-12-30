@@ -43,20 +43,24 @@ uv run --no-sync python -m agent_hook_framework.worker --app 你的模組 --app 
 [`probe.py`](../packages/portable_hooks/src/portable_hooks/probe.py) 用合成暗語分辨平台的 Hook 可以讀什麼、改什麼、能不能擋：
 
 1. 提供一個無害的工具，回傳 `probe.tool_result(text)`。
-2. 用 `probe.SYSTEM_PROMPT` 與 `probe.TASK` 執行一次任務，各掛點把收到的內容交給 `probe.rewrite()`。
-3. 再執行一次，在工具執行前拒絕呼叫。
+2. 用 `probe.SYSTEM_PROMPT` 與 `probe.TASK` 執行一次任務，各掛點把收到的內容交給 `probe.rewrite(內容, 掛點名稱)`，再回傳結果。
+3. 再執行一次，在工具執行前以 `probe.REFUSAL` 為原因拒絕呼叫。
 4. 把觀察到的內容交給 `probe.judge()`，結果分成可用（`offered`）、不可用（`denied`）與無法確認（`unconfirmed`）。
 
-`offered` 可以直接當成接合層的權限清單。模型沒有照任務回答時，結果是「無法確認」，不會當成可用。`probe.shape()` 只留下欄位名稱與型別，適合用來回報平台實際傳來的格式。在正式平台執行前，要先取得平台組同意。
+`offered` 可以直接當成接合層的權限清單。模型沒有照任務回答時，結果是「無法確認」，不會當成可用。探測對話只有七則訊息，平台若只顯示更長的一段最近對話，探測不出來，要直接向平台組確認。
+
+`probe.shape()` 只留下欄位名稱與型別，可用來回報平台實際傳來的格式，分享前仍要看過一次。在正式平台執行前，要先取得平台組同意。
 
 `agent.profile()` 的完整範例在 [`portable_hooks_app.py`](../tests/portable_hooks_app.py)。
 
 ## 行為與限制
 
+JSON 格式的文字會先解析再遮蔽，結果仍是有效的 JSON，但空白排版可能改變。訊息作者名稱含有個資時會移除。
+
 `agent.profile()` 與 LangChain 上，模型收到的內容和工具執行次數相同。已知差異：
 
-- 工具結果中的整數符合個資格式時，`agent.profile()` 會換成帶引號的文字。LangChain 的 middleware 收到的已是文字，替換後沒有引號，因此可能不是有效的 JSON。
 - `agent.profile()` 的工具結果先遮蔽再保存，但任務原文仍以原樣保存。LangChain 的紀錄取決於 checkpointer。
+- 動態提示詞的 `model` 條件，在 `agent.profile()` 比對註冊名稱（例如 `default`），在 LangChain 比對供應商的模型名稱。兩邊名稱不同時，要各自設定。
 
 與 LangChain 內建 middleware 的差異：
 
@@ -65,7 +69,7 @@ uv run --no-sync python -m agent_hook_framework.worker --app 你的模組 --app 
 
 使用時請注意：
 
-- 遮蔽只認得固定格式，抓不到姓名與地址，也不處理 system prompt、圖片、檔案與模型的推理內容。不能當成唯一的個資保護。
+- 遮蔽只認得固定格式，抓不到姓名與地址，也不處理 system prompt、圖片與檔案的內容，以及模型的推理內容。不能當成唯一的個資保護。
 - 模型看不到遮蔽前的內容，所以無法把原始 Email 或卡號填進工具參數。
 - `ToolRulesHook` 檢查的是當下的參數，要放在會修改參數的 Hook 後面。規則裡的參數沒有提供或型別不對時，一律拒絕。
 - Hook 出錯時，平台可能選擇放行。權限仍要由工具或後端把關。

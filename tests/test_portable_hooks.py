@@ -1,5 +1,6 @@
 """The portable logic on its own. This module imports nothing but the package and the standard library."""
 
+import json
 import subprocess
 import sys
 import unittest
@@ -12,6 +13,7 @@ from portable_hooks import (  # noqa: E402
     NotSupported,
     check_tool_call,
     compose_prompt,
+    context,
     needs,
     probe,
     prompt,
@@ -56,16 +58,32 @@ class Redaction(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(redact(text), expected)
 
+    def test_a_number_before_a_card_does_not_hide_it(self):
+        for text in ("2026 4111 1111 1111 1111", "3000 4111-1111-1111-1111", "4111111111111111 4111111111111111"):
+            with self.subTest(text=text):
+                self.assertNotIn("1111", redact(text))
+
+    def test_json_text_is_redacted_as_data_and_stays_valid(self):
+        data = {"note": "電話\n0912345678\n4111111111111111\nbob@example.com", "card": 4111111111111111}
+        for ensure_ascii in (True, False):
+            text = json.dumps(data, ensure_ascii=ensure_ascii)
+            self.assertEqual(json.loads(redact(text)), redact(data))
+            inside = redact(f"Result: {text}")
+            for secret in ("0912345678", "4111111111111111", "bob@example.com"):
+                self.assertNotIn(secret, inside)
+            self.assertEqual(redact(redact(text)), redact(text))
+        self.assertEqual(redact('{"a":  1}'), '{"a":  1}')
+
     def test_similar_text_is_kept(self):
         for text in ("4111111111111112", "A123456788", "order 20261230", "1798641439246191", "user@host", "A1234567890"):
             with self.subTest(text=text):
                 self.assertEqual(redact(text), text)
 
     def test_nested_data_numbers_and_keys_are_covered_without_losing_entries(self):
-        data = {"a@example.com": 1, "b@example.com": [4111111111111111, True, None, 2.5], "note": ("c@example.com",)}
+        data = {4111111111111111: 0, "a@example.com": 1, "b@example.com": [4111111111111111, True, None, 2.5], "note": ("c@example.com",)}
         original = deepcopy(data)
         self.assertEqual(redact(data), {
-            "[REDACTED_EMAIL]": 1, "[REDACTED_EMAIL]#2": ["[REDACTED_CREDIT_CARD]", True, None, 2.5],
+            "[REDACTED_CREDIT_CARD]": 0, "[REDACTED_EMAIL]": 1, "[REDACTED_EMAIL]#2": ["[REDACTED_CREDIT_CARD]", True, None, 2.5],
             "note": ["[REDACTED_EMAIL]"],
         })
         self.assertEqual(data, original)
@@ -77,10 +95,12 @@ class Redaction(unittest.TestCase):
             signed, {"type": "text", "text": "bob@example.com"}, "bob@example.com",
             {"type": "tool_use", "id": "bob@example.com", "name": "mail", "input": {"to": "bob@example.com"}},
             {"unknown": "bob@example.com"},
+            {"type": "file", "file": {"filename": "bob@example.com", "file_data": "data:,bob@example.com"}},
         ]), [
             signed, {"type": "text", "text": "[REDACTED_EMAIL]"}, "[REDACTED_EMAIL]",
             {"type": "tool_use", "id": "bob@example.com", "name": "mail", "input": {"to": "[REDACTED_EMAIL]"}},
             {"unknown": "[REDACTED_EMAIL]"},
+            {"type": "file", "file": {"filename": "[REDACTED_EMAIL]", "file_data": "data:,bob@example.com"}},
         ])
 
     def test_own_patterns_and_unsafe_settings(self):
@@ -112,6 +132,10 @@ class Clearing(unittest.TestCase):
         self.assertEqual(results_to_clear(messages, trigger_tokens=0, keep=1, exclude=["log"]), [4])
         messages[2]["tool_call_id"] = "other"
         self.assertEqual(results_to_clear(messages, trigger_tokens=0, keep=1), [4])
+
+    def test_a_name_in_place_of_a_list_is_rejected(self):
+        with self.assertRaises(ValueError):
+            context.check_settings(1, 1, "log")
 
     def test_chinese_text_counts_more_than_ascii(self):
         self.assertEqual(results_to_clear(conversation(2), trigger_tokens=250, keep=1), [])
@@ -177,22 +201,27 @@ class Prompt(unittest.TestCase):
 
 
 class SimulatedPlatform:
-    """A platform with a flat event format of its own. ``allowed`` is what it really lets a hook do."""
+    """A platform with a flat event format of its own. ``allowed`` is what it really lets a hook do.
 
-    def __init__(self, allowed):
-        self.allowed = allowed
+    ``window`` is how many messages a hook sees without the full history. ``roles`` are those that it may change.
+    """
+
+    def __init__(self, allowed, window=1, roles=("user", "assistant", "tool")):
+        self.allowed, self.window, self.roles = allowed, window, roles
 
     def model(self, event, hook):
         shown = {key: value for key, value in event.items() if {
             "model": needs.READ_MODEL, "tools": needs.READ_TOOLS,
         }.get(key) in (None, *self.allowed)}
         if needs.READ_HISTORY not in self.allowed:
-            shown["messages"] = event["messages"][-1:]
+            shown["messages"] = event["messages"][-self.window:]
         patch = hook(deepcopy(shown)) or {}
         if needs.MODIFY_PROMPT in self.allowed:
             event = {**event, "system": patch.get("system", event["system"])}
         if needs.MODIFY_MESSAGES in self.allowed and "messages" in patch:
-            event = {**event, "messages": [*event["messages"][:-len(shown["messages"])], *patch["messages"]]}
+            start = len(event["messages"]) - len(shown["messages"])
+            changed = [new if new["role"] in self.roles else old for old, new in zip(event["messages"][start:], patch["messages"])]
+            event = {**event, "messages": [*event["messages"][:start], *changed]}
         return event
 
     def before_tool(self, name, arguments, hook):
@@ -212,37 +241,33 @@ def probe_platform(platform):
 
     def on_model(event):
         seen.model, seen.tools, seen.last_messages = event.get("model"), event.get("tools", ()), event["messages"]
-        return {
-            "system": probe.rewrite(event["system"], probe.SYSTEM),
-            "messages": probe.rewrite(event["messages"], probe.MESSAGE),
-        }
+        return {key: probe.rewrite(event[key], "before_model") for key in ("system", "messages")}
 
     def on_call(event):
         seen.call = event
-        return {"arguments": probe.rewrite(event.get("arguments", {}), probe.ARGUMENT)} if event else None
+        return probe.rewrite(event, "before_tool")
 
     def on_result(result):
         seen.result = result
-        return probe.rewrite(result, probe.RESULT) if result else None
+        return probe.rewrite(result, "after_tool")
 
     def run(on_call):
         ran = []
         event = {"model": "m", "tools": ["probe"], "system": probe.SYSTEM_PROMPT, "messages": [{"role": "user", "content": probe.TASK}]}
-        platform.model(event, on_model)
-        arguments, denied = platform.before_tool("probe", {"text": probe.word(probe.ARGUMENT)}, on_call)
-        if denied is None:
-            ran.append(arguments)
-            result = platform.after_tool(probe.tool_result(arguments["text"]), on_result)
-        else:
-            result = denied
-        event["messages"] += [
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "name": "probe", "args": arguments}]},
-            {"role": "tool", "content": result, "tool_call_id": "1"},
-        ]
+        for index in range(probe.CALLS):
+            platform.model(event, on_model)
+            requested = {"text": probe.word(probe.ARGUMENT)}
+            arguments, denied = platform.before_tool("probe", requested, on_call)
+            if denied is None:
+                ran.append(arguments)
+                denied = platform.after_tool(probe.tool_result(arguments["text"]), on_result)
+            event["messages"] += [
+                {"role": "assistant", "content": "", "tool_calls": [{"id": str(index), "name": "probe", "args": requested}]},
+                {"role": "tool", "content": denied, "tool_call_id": str(index)},
+            ]
         return ran, platform.model(event, on_model)
 
-    ran, seen.model_received = run(on_call)
-    seen.tool_received = ran[0]
+    seen.tool_received, seen.model_received = run(on_call)
     first = deepcopy(seen)
     ran, first.refusal_received = run(lambda event: {"deny": probe.REFUSAL})
     first.refusal_runs = len(ran)
@@ -263,6 +288,14 @@ class PlatformPermissions(unittest.TestCase):
                 expected = allowed - {needs.MODIFY_MESSAGES} if needs.READ_HISTORY not in allowed else allowed
                 self.assertEqual(verdict.offered, expected)
                 self.assertEqual(verdict.unconfirmed, frozenset())
+
+    def test_partial_permissions_are_not_reported_as_whole_ones(self):
+        only_user = probe_platform(SimulatedPlatform(needs.ALL, roles=("user",)))
+        self.assertEqual(only_user.offered, needs.ALL - {needs.MODIFY_MESSAGES})
+        recent = probe_platform(SimulatedPlatform(needs.ALL - {needs.READ_HISTORY}, window=5))
+        self.assertNotIn(needs.READ_HISTORY, recent.offered)
+        with self.assertRaises(KeyError):
+            probe.rewrite("x", "somewhere")
 
     def test_a_model_that_ignored_the_task_confirms_nothing(self):
         verdict = probe.judge(probe.Observations(model="m", tools=["probe"], model_received="Hello!", refusal_runs=0))
@@ -288,7 +321,9 @@ class PlatformPermissions(unittest.TestCase):
         self.assertEqual(prompt_needs([{"text": "a", "tool": "x"}]), {needs.MODIFY_PROMPT, needs.READ_TOOLS})
 
     def test_a_shape_holds_no_content(self):
-        self.assertEqual(probe.shape({"to": "bob@example.com", "items": [1, None]}), {"to": "str", "items": ["int", "NoneType"]})
+        self.assertEqual(probe.shape({"to": "bob@example.com", "items": [1, None], "a@example.com": 1}), {
+            "to": "str", "items": ["int", "NoneType"], "[REDACTED_EMAIL]": "int",
+        })
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ SEEN = probe.Observations()
 @agent.tool("find_contact", idempotent=True)
 def find_contact(name: str) -> dict:
     """Find how to reach a customer."""
-    return {"name": name, "email": f"{name}@example.com", "card": "4111-1111-1111-1111", "note": "電話0912-345-678"}
+    return {"name": name, "email": f"{name}@example.com", "card": 4111111111111111, "note": "電話\n0912345678"}
 
 
 @agent.tool("pay")
@@ -46,16 +46,16 @@ class ProbeHook:
         SEEN.tools = [schema["function"]["name"] for schema in request.tools]
         SEEN.last_messages = list(request.messages)
         return replace(
-            request, messages=tuple(probe.rewrite(request.messages, probe.MESSAGE)),
-            system_message=probe.rewrite(request.system_message, probe.SYSTEM),
+            request, messages=tuple(probe.rewrite(request.messages, "before_model")),
+            system_message=probe.rewrite(request.system_message, "before_model"),
         )
 
     async def before_tool(self, request):
         SEEN.call = {"tool": request.tool_name, "arguments": request.arguments}
         if self.refuse:
             raise agent.ToolError(probe.REFUSAL)
-        return replace(request, arguments=probe.rewrite(request.arguments, probe.ARGUMENT))
+        return replace(request, arguments=probe.rewrite(request.arguments, "before_tool"))
 
     async def after_tool(self, response):
         SEEN.result = response.result
-        return replace(response, result=probe.rewrite(response.result, probe.RESULT))
+        return replace(response, result=probe.rewrite(response.result, "after_tool"))

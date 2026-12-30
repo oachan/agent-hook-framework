@@ -1,5 +1,6 @@
 """Replace personal data that follows a pattern. Names, addresses, and other free text are not recognized."""
 
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -17,21 +18,24 @@ def _taiwan_id(text: str) -> bool:
 
 
 # Letters and digits around a match are excluded explicitly: \b treats a Chinese character as part of the word.
-_START, _END = r"(?<![A-Za-z0-9])", r"(?![A-Za-z0-9])"
-KINDS: dict[str, tuple[re.Pattern[str], Callable[[str], bool]]] = {
-    "email": (re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}"), lambda text: True),
+# The end of an escape such as \n or \u8a71 is a boundary too, for JSON inside other text.
+_ESCAPED = r"(?<=\\[nrtbf])|(?<=\\u[0-9a-fA-F]{4})"
+_START, _END = rf"(?:(?<![A-Za-z0-9])|{_ESCAPED})", r"(?![A-Za-z0-9])"
+KINDS: dict[str, tuple[re.Pattern[str], Callable[[str], bool] | None]] = {
+    "email": (
+        re.compile(rf"(?:(?<![A-Za-z0-9._%+\\-])|{_ESCAPED})[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{{2,}}"), None,
+    ),
     "credit_card": (
         re.compile(_START + r"(?:[2-6]\d{3}(?:[ -]?\d{4}){3}|3[47]\d{2}[ -]?\d{6}[ -]?\d{5})" + _END), _luhn,
     ),
     "tw_id": (re.compile(_START + r"[A-Za-z][1289]\d{8}" + _END), _taiwan_id),
-    "tw_mobile": (re.compile(r"(?<![A-Za-z0-9+])(?:\+?886[ -]?9|09)\d{2}[ -]?\d{3}[ -]?\d{3}" + _END), lambda text: True),
+    "tw_mobile": (re.compile(_START + r"(?:\+?886[ -]?9|09)\d{2}[ -]?\d{3}[ -]?\d{3}" + _END), None),
 }
 DEFAULT_KINDS = tuple(KINDS)
 
-_OPAQUE = {
-    "thinking", "redacted_thinking", "reasoning", "reasoning_content", "image", "image_url", "audio", "input_audio",
-    "video", "file",
-}
+_SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
+_MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
+_MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
 _FIXED = {"type", "id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
 
 
@@ -57,12 +61,20 @@ def check_settings(kinds: Sequence[str], patterns: Mapping[str, str]) -> None:
 def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None) -> Any:
     """Return a copy of plain data with every match replaced by a label such as ``[REDACTED_EMAIL]``.
 
-    A number that matches as a whole becomes the label too. Dictionary keys are covered, and stay distinct.
+    A number that matches as a whole becomes the label too. Dictionary keys are covered, and stay distinct. Text that
+    is JSON is treated as the data it holds, and written again only when something was replaced.
     """
     if isinstance(value, str):
+        if value.lstrip()[:1] in ("{", "[", '"'):
+            try:
+                data = json.loads(value)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                changed = redact(data, kinds, patterns)
+                return value if changed == data else json.dumps(changed, ensure_ascii=False)
         for kind in kinds:
-            expression, valid = KINDS[kind]
-            value = expression.sub(lambda match: _label(kind) if valid(match[0]) else match[0], value)
+            value = _replace(value, kind)
         for name, pattern in (patterns or {}).items():
             value = re.sub(pattern, lambda match: _label(name), value)
         return value
@@ -75,7 +87,7 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
     if isinstance(value, dict):
         result: dict[Any, Any] = {}
         for key, item in value.items():
-            name = redact(key, kinds, patterns) if isinstance(key, str) else key
+            name = redact(key, kinds, patterns) if isinstance(key, (str, int)) else key
             if name != key:
                 base, count = name, 1
                 while name in result or name in value:
@@ -89,17 +101,69 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
 def redact_content(content: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None) -> Any:
     """Redact message content: text, or a list of blocks.
 
-    Reasoning, media, and identifiers pass through, because a provider rejects them when they change. Personal data
-    inside an image, a recording, or an attached file is therefore not covered.
+    Signed reasoning, media data, and identifiers pass through, because a provider rejects them when they change.
+    Personal data inside an image, a recording, or an attached file is therefore not covered.
     """
     if not isinstance(content, list):
         return redact(content, kinds, patterns)
-    return [
-        block if isinstance(block, dict) and block.get("type") in _OPAQUE
-        else {key: item if key in _FIXED else redact(item, kinds, patterns) for key, item in block.items()}
-        if isinstance(block, dict) else redact(block, kinds, patterns)
-        for block in content
-    ]
+    return [_block(block, kinds, patterns) if isinstance(block, dict) else redact(block, kinds, patterns) for block in content]
+
+
+def redact_message(
+    message: Mapping[str, Any], kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return the fields of a message that may hold personal data, redacted.
+
+    Uses ``content``, ``name``, ``additional_kwargs``, and the ``args`` in ``tool_calls`` and ``invalid_tool_calls``,
+    where present. An author name with personal data is removed, since providers accept only plain names.
+    """
+    changed: dict[str, Any] = {"content": redact_content(message.get("content"), kinds, patterns)}
+    if message.get("name") and redact(message["name"], kinds, patterns) != message["name"]:
+        changed["name"] = None
+    if message.get("additional_kwargs"):
+        changed["additional_kwargs"] = redact(message["additional_kwargs"], kinds, patterns)
+    for field in ("tool_calls", "invalid_tool_calls"):
+        if message.get(field):
+            changed[field] = [{**call, "args": redact(call["args"], kinds, patterns)} for call in message[field]]
+    return changed
+
+
+def _block(block: dict[str, Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> dict[str, Any]:
+    if block.get("type") in _SIGNED:
+        return block
+    media = block.get("type") in _MEDIA
+    result = {}
+    for key, item in block.items():
+        if key in _FIXED or media and key in _MEDIA_DATA and isinstance(item, str):
+            result[key] = item
+        elif media and isinstance(item, dict):
+            result[key] = _block({**item, "type": block["type"]}, kinds, patterns)
+            if "type" not in item:
+                del result[key]["type"]
+            else:
+                result[key]["type"] = item["type"]
+        else:
+            result[key] = redact(item, kinds, patterns)
+    return result
+
+
+def _replace(text: str, kind: str) -> str:
+    expression, valid = KINDS[kind]
+    if valid is None:
+        return expression.sub(_label(kind), text)
+    # Another number may stand right before a card number, so candidates can overlap. Cover all that are valid.
+    spans: list[list[int]] = []
+    position = 0
+    while match := expression.search(text, position):
+        position = match.start() + 1
+        if valid(match[0]):
+            if spans and match.start() < spans[-1][1]:
+                spans[-1][1] = max(spans[-1][1], match.end())
+            else:
+                spans.append([match.start(), match.end()])
+    for start, end in reversed(spans):
+        text = text[:start] + _label(kind) + text[end:]
+    return text
 
 
 def _label(name: str) -> str:

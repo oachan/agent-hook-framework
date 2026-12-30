@@ -7,11 +7,13 @@ from typing import Any
 CLEARED = "[cleared]"
 
 
-def check_settings(trigger_tokens: int, keep: int) -> None:
+def check_settings(trigger_tokens: int, keep: int, exclude: Collection[str] = ()) -> None:
     if type(trigger_tokens) is not int or trigger_tokens < 0:
         raise ValueError("trigger_tokens must be zero or a positive integer")
     if type(keep) is not int or keep < 0:
         raise ValueError("keep must be zero or a positive integer")
+    if isinstance(exclude, str) or not all(isinstance(name, str) for name in exclude):
+        raise ValueError("exclude must be a list of tool names")
 
 
 def results_to_clear(

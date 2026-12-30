@@ -6,7 +6,7 @@ Every function gives the same result when a platform repeats it, reads no enviro
 from .context import results_to_clear
 from .needs import NotSupported, require
 from .prompt import compose_prompt, prompt_needs
-from .redaction import redact, redact_content
+from .redaction import redact, redact_content, redact_message
 from .tool_rules import check_tool_call
 
 __all__ = [
@@ -16,6 +16,7 @@ __all__ = [
     "prompt_needs",
     "redact",
     "redact_content",
+    "redact_message",
     "require",
     "results_to_clear",
 ]

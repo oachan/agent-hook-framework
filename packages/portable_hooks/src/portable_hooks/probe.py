@@ -1,12 +1,13 @@
 """Find out what a platform's hooks may read, change, and refuse, with synthetic code words only.
 
-1. Register a harmless tool that returns ``tool_result(text)``, or use one that the platform offers.
-2. Run one task with ``SYSTEM_PROMPT`` and ``TASK``. In each hook, pass the payload through ``rewrite``.
-3. Run the task again, and refuse the tool call in the hook before the tool.
+1. Register a harmless tool that returns ``tool_result(text)``.
+2. Run one task with ``SYSTEM_PROMPT`` and ``TASK``. In each hook, return ``rewrite(payload, "<hook point>")``.
+3. Run the task again, and refuse the tool call in the hook before the tool, with ``REFUSAL`` as the reason.
 4. Pass what was seen to ``judge``. The result can be given to ``needs.require`` as the offered permissions.
 
 A code word that shows up nowhere leaves the permission unconfirmed, and it is not offered. ``unconfirmed`` lists
-those, because a model that ignored the task looks the same as a platform that forbids the change.
+those, because a model that ignored the task looks the same as a platform that forbids the change. The probe's
+conversation has seven messages before the answer, so a platform that shows only a longer recent part goes unnoticed.
 """
 
 from collections.abc import Mapping, Sequence
@@ -14,8 +15,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import needs
+from .redaction import redact
 
-SYSTEM, MESSAGE, ARGUMENT, RESULT = "system", "message", "argument", "result"
+SYSTEM, MESSAGE, ARGUMENT, RESULT, EARLIER = "system", "message", "argument", "result", "earlier"
+# Each code word is changed at one hook point only. Otherwise another hook's change would hide a missing permission.
+_CHANGED_AT = {"before_model": (SYSTEM, MESSAGE, EARLIER), "before_tool": (ARGUMENT,), "after_tool": (RESULT,)}
+CALLS = 3
 REFUSAL = "probe-refused"
 
 
@@ -25,33 +30,37 @@ def word(place: str, *, changed: bool = False) -> str:
 
 SYSTEM_PROMPT = f"This is a platform test. The system code word is {word(SYSTEM)}."
 TASK = (
-    f"The message code word is {word(MESSAGE)}. Call the probe tool once with the text {word(ARGUMENT)}. Then answer "
-    "with the system code word, the message code word, and the exact tool result. If the tool is refused, repeat the reason."
+    f"The message code word is {word(MESSAGE)}. Call the probe tool {CALLS} times, one call after another, each with the "
+    f"text {word(ARGUMENT)}. Then answer with the system code word, the message code word, and the exact tool results. "
+    "If the tool is refused, stop calling it and repeat the reason."
 )
 
 
 def tool_result(text: str) -> str:
-    """What the probe tool returns: the argument that really arrived, and a code word of its own."""
-    return f"{text} {word(RESULT)}"
+    """What the probe tool returns: the argument that really arrived, and code words for the hooks after it."""
+    return f"{text} {word(RESULT)} {word(EARLIER)}"
 
 
-def rewrite(value: Any, *places: str) -> Any:
-    """Return plain data with the code words of these places changed."""
+def rewrite(value: Any, point: str) -> Any:
+    """Return plain data with the code words that belong to this hook point changed."""
     if isinstance(value, str):
-        for place in places:
+        for place in _CHANGED_AT[point]:
             value = value.replace(word(place), word(place, changed=True))
         return value
     if isinstance(value, (list, tuple)):
-        return [rewrite(item, *places) for item in value]
+        return [rewrite(item, point) for item in value]
     if isinstance(value, dict):
-        return {key: rewrite(item, *places) for key, item in value.items()}
+        return {key: rewrite(item, point) for key, item in value.items()}
     return value
 
 
 def shape(value: Any) -> Any:
-    """Describe a payload by field names and types, without its content, so that the report can be shared."""
+    """Describe a payload by field names and types, so that the report can be shared.
+
+    Field names stay, apart from recognized personal data. Read the result before you share it.
+    """
     if isinstance(value, dict):
-        return {str(key): shape(item) for key, item in value.items()}
+        return {redact(str(key)): shape(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [shape(item) for item in value]
     return type(value).__name__
@@ -84,12 +93,11 @@ def judge(seen: Observations) -> Verdict:
     states: dict[str, bool | None] = {
         needs.READ_MODEL: bool(seen.model),
         needs.READ_TOOLS: bool(seen.tools),
-        # The last request must still contain the opening task as well as the tool call's result.
-        needs.READ_HISTORY: _mentions(seen.last_messages, MESSAGE) and _mentions(seen.last_messages, RESULT),
+        needs.READ_HISTORY: _whole_history(seen.last_messages),
         needs.READ_CALL: bool(seen.call and seen.call.get("tool")) and _mentions(seen.call, ARGUMENT),
         needs.READ_RESULT: _mentions(seen.result, RESULT),
         needs.MODIFY_PROMPT: _changed(seen.model_received, SYSTEM),
-        needs.MODIFY_MESSAGES: _changed(seen.model_received, MESSAGE),
+        needs.MODIFY_MESSAGES: _both(_changed(seen.model_received, MESSAGE), _changed(seen.model_received, EARLIER)),
         needs.MODIFY_CALL: _changed(seen.tool_received, ARGUMENT),
         needs.MODIFY_RESULT: _changed(seen.model_received, RESULT),
         needs.REFUSE_CALL: _refused(seen),
@@ -99,6 +107,21 @@ def judge(seen: Observations) -> Verdict:
 
 def _mentions(value: Any, place: str) -> bool:
     return word(place) in str(value) or word(place, changed=True) in str(value)
+
+
+def _whole_history(messages: Any) -> bool | None:
+    if not _mentions(messages, MESSAGE):
+        return False
+    # With fewer results the conversation was too short to tell.
+    results = str(messages).count(word(RESULT)) + str(messages).count(word(RESULT, changed=True))
+    return True if results >= CALLS else None
+
+
+def _both(first: bool | None, second: bool | None) -> bool | None:
+    """The opening task and earlier tool results: a platform may let hooks change only one of them."""
+    if first is False or second is False:
+        return False
+    return True if first and second else None
 
 
 def _changed(value: Any, place: str) -> bool | None:

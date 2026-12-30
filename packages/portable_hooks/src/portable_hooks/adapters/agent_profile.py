@@ -37,13 +37,10 @@ class RedactHook:
         return replace(response, result=redaction.redact(response.result, self.kinds, self.patterns))
 
     def _message(self, message: dict[str, Any]) -> dict[str, Any]:
-        data = {**message["data"]}
-        data["content"] = redaction.redact_content(data.get("content"), self.kinds, self.patterns)
-        if data.get("tool_calls"):
-            data["tool_calls"] = [
-                {**call, "args": redaction.redact(call["args"], self.kinds, self.patterns)} for call in data["tool_calls"]
-            ]
-        return {**message, "data": data}
+        data = message["data"]
+        # A tool message's name is the tool, not a person.
+        shown = {key: value for key, value in data.items() if key != "name"} if message["type"] == "tool" else data
+        return {**message, "data": {**data, **redaction.redact_message(shown, self.kinds, self.patterns)}}
 
 
 @agent.hook("portable.clear_results")
@@ -56,7 +53,7 @@ class ClearResultsHook:
     exclude: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        context.check_settings(self.trigger_tokens, self.keep)
+        context.check_settings(self.trigger_tokens, self.keep, self.exclude)
         needs.require("Clearing old results", needs.CLEARING, OFFERED)
 
     async def before_model(self, request):

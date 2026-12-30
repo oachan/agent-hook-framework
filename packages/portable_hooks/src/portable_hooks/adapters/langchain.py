@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import SystemMessage, ToolMessage
 
 from .. import context, prompt, redaction, tool_rules
 
@@ -47,16 +47,16 @@ class RedactMiddleware(_RequestMiddleware):
         return self._message(result) if isinstance(result, ToolMessage) else result
 
     def _message(self, message):
-        update: dict[str, Any] = {"content": redaction.redact_content(message.content, *self._settings)}
-        if isinstance(message, AIMessage) and message.tool_calls:
-            update["tool_calls"] = [{**call, "args": redaction.redact(call["args"], *self._settings)} for call in message.tool_calls]
-        return message.model_copy(update=update)
+        shown = message.model_dump()
+        if isinstance(message, ToolMessage):
+            del shown["name"]  # The tool, not a person.
+        return message.model_copy(update=redaction.redact_message(shown, *self._settings))
 
 
 class ClearResultsMiddleware(_RequestMiddleware):
     def __init__(self, trigger_tokens: int = 100_000, keep: int = 3, exclude: Sequence[str] = ()) -> None:
         super().__init__()
-        context.check_settings(trigger_tokens, keep)
+        context.check_settings(trigger_tokens, keep, exclude)
         self._settings = {"trigger_tokens": trigger_tokens, "keep": keep, "exclude": tuple(exclude)}
 
     def edit(self, request):

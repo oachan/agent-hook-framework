@@ -12,14 +12,14 @@ import portable_hooks_app as app
 import runtime_app
 from langchain.agents import create_agent
 from langchain.agents.middleware import ClearToolUsesEdit, ContextEditingMiddleware, PIIMiddleware
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict, messages_to_dict
 from langchain_core.tools import StructuredTool
 from portable_hooks import NotSupported, needs, probe
 from portable_hooks.adapters import agent_profile as ours
 from portable_hooks.adapters import langchain as native
 from test_portability_runtime import PortabilityRuntimeCase
 
-from agent_hook_framework import ToolResponseContext, agent
+from agent_hook_framework import ModelRequestContext, agent
 
 SYSTEM = "Help customers."
 RULES = [{"tool": "pay", "argument": "amount", "max": 100, "reason": "單筆上限是 100。"}]
@@ -109,15 +109,20 @@ class PortableHooks(PortabilityRuntimeCase):
         self.assertNotIn("bob@example.com", recorded["tool"])
         self.assertIn("amy@example.com", recorded["human"])
 
-    async def test_a_number_is_quoted_only_where_the_result_is_still_data(self):
-        """The one known difference: LangChain turns a result into text before middleware sees it."""
-        self.assertEqual((await ours.RedactHook().after_tool(ToolResponseContext(
-            {"card": 4111111111111111}, tool_name="find_contact", tool_call_id="c", invocation_id="i",
-        ))).result, {
-            "card": "[REDACTED_CREDIT_CARD]",
-        })
-        message = native.RedactMiddleware()._result(ToolMessage('{"card": 4111111111111111}', tool_call_id="c"))
-        self.assertEqual(message.content, '{"card": [REDACTED_CREDIT_CARD]}')
+    async def test_other_message_fields_are_covered_on_both_platforms(self):
+        blocks = [{"type": "file", "name": "bob@example.com", "base64": "Ym9i", "mime_type": "text/plain"}]
+        broken = [{"name": "mail", "args": '{"to": "bob@example.com"', "id": "c", "error": None, "type": "invalid_tool_call"}]
+        messages = [
+            HumanMessage(blocks, name="bob@example.com"), AIMessage("", invalid_tool_calls=broken),
+            AIMessage("", additional_kwargs={"function_call": {"name": "mail", "arguments": '{"to": "bob@example.com"}'}}),
+            ToolMessage("bob@example.com", name="find_contact", tool_call_id="c"),
+        ]
+        expected = [native.RedactMiddleware()._message(message) for message in messages]
+        request = ModelRequestContext("m", {}, tuple(messages_to_dict(messages)))
+        actual = messages_from_dict(list((await ours.RedactHook().before_model(request)).messages))
+        self.assertEqual(actual, expected)
+        self.assertNotIn("bob@example.com", str(actual))
+        self.assertEqual((actual[0].content[0]["base64"], actual[0].name, actual[3].name), ("Ym9i", None, "find_contact"))
 
     async def test_against_the_built_in_middleware(self):
         contact = ("find_contact", {"name": "bob"})
@@ -142,9 +147,10 @@ class PortableHooks(PortabilityRuntimeCase):
         key = uuid4().hex
 
         def reply(results):
-            if results:
+            if len(results) == probe.CALLS or results and probe.REFUSAL in results[-1].text:
                 return AIMessage("done")
-            return AIMessage("", tool_calls=[runtime_app.call("probe", "c", text=probe.word(probe.ARGUMENT))])
+            call = runtime_app.call("probe", f"c{len(results)}", text=probe.word(probe.ARGUMENT))
+            return AIMessage("", tool_calls=[call])
 
         runtime_app.SCRIPTS[key] = reply
         self.addCleanup(runtime_app.SCRIPTS.pop, key)
