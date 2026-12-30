@@ -4,7 +4,7 @@
 
 ## 試跑
 
-先照 [README](../README.md#五分鐘試跑) 啟動服務、安裝套件並載入 `dev.env`，再啟動 Worker：
+先照 [README](../README.md#五分鐘試跑) 啟動服務、安裝套件並載入 `dev.env`。如果訂單範例的 Worker 還在執行，先按 Ctrl+C 停止，因為兩者使用同一個 queue。再啟動 Worker：
 
 ```sh
 uv run --no-sync python -m agent_hook_framework.worker --app agent_hook_framework.examples.on_demand_skills.capabilities
