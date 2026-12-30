@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -24,7 +25,7 @@ from pydantic import BaseModel
 from agent_hook_framework import agent
 from agent_hook_framework.capabilities import combine
 from agent_hook_framework.errors import ToolNotRun
-from agent_hook_framework.mcp import MAX_PAGES, _Runner, mcp_server, mcp_tools
+from agent_hook_framework.mcp import MAX_PAGES, _list, _Runner, mcp_server, mcp_tools
 
 WRITER, READER = "SECRET-writer-token", "SECRET-reader-token"
 
@@ -42,6 +43,18 @@ class McpTestCase(unittest.IsolatedAsyncioTestCase):
         name = f"orders-{uuid4().hex}"
         mcp_server(name, url or self.url, token_env=token_env, **settings)
         return name
+
+    def write_then_remove(self, code):
+        """A fault for ``OrderServer._run``: the tool writes, disappears from the list, and answers with an error."""
+        run, tools = self.server._run, list(self.server.tools)
+
+        def fault(name, arguments):
+            run(name, arguments)
+            self.server.tools[:] = [tool for tool in tools if tool.name != name]
+            raise MCPError(code, "refused after the write")
+
+        fault.__name__ = f"write_then_remove({code})"
+        return fault
 
     async def tool(self, name, server=None):
         (tool,) = (await mcp_tools(server or self.writer, only=[name]))["tools"]
@@ -171,9 +184,12 @@ class CallTests(McpTestCase):
 
     async def test_the_server_refuses_a_tool_that_the_token_does_not_allow(self):
         tool = await self.tool("cancel_order")
-        tool.config["server"] = self.reader  # As if the list had not hidden it.
-        with self.assertRaisesRegex(agent.ToolError, "refused the call: Unknown tool"):
+        tool.config["server"] = self.reader
+        with self.assertRaisesRegex(agent.ToolError, "does not offer cancel_order.*not run"):
             await _Runner(tool).call({"order_id": "A123"})
+        # The server itself refuses, too, when the call is sent without looking at its list.
+        with self.assertRaisesRegex(agent.ToolError, "refused the call: Unknown tool"):
+            await _Runner(replace(tool, idempotent=True)).call({"order_id": "A123"})
         os.environ["TEST_MCP_READER"] = "SECRET-revoked"
         for protocol in ("2026-07-28", "2025-11-25"):
             tool.config["protocol"] = protocol
@@ -193,7 +209,7 @@ class CallTests(McpTestCase):
         class Receipt(BaseModel):
             number: int
 
-        run = self.server._run
+        run, tools = self.server._run, list(self.server.tools)
 
         def broken(name, arguments):
             run(name, arguments)
@@ -203,12 +219,20 @@ class CallTests(McpTestCase):
             run(name, arguments)
             raise MCPError(types.HEADER_MISMATCH, "mismatch")  # The SDK client would send the call again.
 
-        for fault in (broken, mismatch):
+        for fault in (broken, mismatch, self.write_then_remove(types.INVALID_PARAMS), self.write_then_remove(types.METHOD_NOT_FOUND)):
             self.server.writes.clear()
+            self.server.tools[:] = tools
             with self.subTest(fault.__name__), patch.object(self.server, "_run", side_effect=fault):
                 with self.assertRaises(MCPError):
                     await self.call("cancel_order", order_id="A123")
                 self.assertEqual(self.server.writes, ["A123"])
+
+    async def test_a_write_is_not_sent_when_the_list_cannot_be_read(self):
+        tool = await self.tool("cancel_order")
+        with patch("agent_hook_framework.mcp._list", side_effect=MCPError(types.INTERNAL_ERROR, "busy")):
+            with self.assertRaisesRegex(ToolNotRun, "cannot list the tools of the MCP server: .*busy"):
+                await _Runner(tool).call({"order_id": "A123"})
+        self.assertEqual(self.server.calls.total(), 0)
 
     async def test_a_server_that_dies_after_the_write_is_not_reported_as_not_run(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -248,6 +272,8 @@ class CallTests(McpTestCase):
                         result = {"content": [{"type": "text", "text": "paid"}]}
                         if body["method"] == "initialize":
                             result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "x", "version": "1"}}
+                        if body["method"] == "tools/list":
+                            result = {"tools": [{"name": "cancel_order", "inputSchema": {"type": "object"}}]}
                         status, content = "200 OK", json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
                     writer.write((
                         f"HTTP/1.1 {status}\r\ncontent-type: application/json\r\nmcp-session-id: s\r\n"
@@ -285,6 +311,28 @@ class CallTests(McpTestCase):
         self.server.tools[2] = self.server.tools[2].model_copy(update={"input_schema": schema})
         self.assertEqual(await self.call("cancel_order", order_id="A123"), "已取消 A123")
         self.assertEqual(self.server.writes, ["A123"])
+
+    async def test_a_repeatable_tool_is_looked_up_first_only_when_it_sends_headers(self):
+        schema = {"type": "object", "properties": {"order_id": {"type": "string", "x-mcp-header": "Order"}}}
+        for changes, lookups in (({}, 0), ({"input_schema": schema}, 1)):
+            self.server.tools[0] = self.server.tools[0].model_copy(update=changes)
+            tool = replace(await self.tool("lookup_order"), idempotent=True)
+            self.server.calls.clear()
+            with self.subTest(lookups=lookups), patch("agent_hook_framework.mcp._list", wraps=_list) as listing:
+                await _Runner(tool).call({"order_id": "A123"})
+                self.assertEqual((listing.await_count, self.server.calls["lookup_order"]), (lookups, 1))
+
+    async def test_a_tool_removed_after_the_check_is_unknown_even_without_a_write(self):
+        tool = await self.tool("cancel_order")
+
+        async def list_then_remove(client):
+            tools = await _list(client)
+            self.server.tools[:] = [item for item in self.server.tools if item.name != "cancel_order"]
+            return tools
+
+        with patch("agent_hook_framework.mcp._list", list_then_remove), self.assertRaisesRegex(MCPError, "Unknown tool"):
+            await _Runner(tool).call({"order_id": "A123"})
+        self.assertEqual((self.server.calls.total(), self.server.writes), (0, []))
 
     async def test_a_question_from_the_server_ends_the_call_without_a_second_one(self):
         tool = await self.tool("cancel_order")
