@@ -61,11 +61,37 @@ def build_model():
 - `idempotent=True` 表示重複執行沒有害處，失敗時最多嘗試三次。沒有標示的 Tool 只執行一次。
 - 會阻塞的 Tool 請寫成一般函式 `def`。`async def` 內阻塞超過 20 秒，會被當成 Worker 中斷。
 - 可預期的失敗請拋出 `agent.ToolError`，訊息會回給模型，任務繼續。
+- 要保存資料的 Tool 請用任務編號區分，見[分開每次任務的資料](#分開每次任務的資料)。
 
 **設定**
 
 - Hook 與 Tool 的設定只能是文字、數字、布林、`None`、list，以及以文字為鍵的 dict。
 - 設定會存進 PostgreSQL，不要放金鑰。
+
+## 分開每次任務的資料
+
+Tool 若把資料存在共用的地方，要用任務編號 `run_id` 區分，否則可能讀到別次任務的資料。宣告一個型別為 `agent.ToolContext` 的參數，執行環境會填入：
+
+```python
+@agent.tool("fetch_report", idempotent=True)
+async def fetch_report(ref: str, context: agent.ToolContext) -> str:
+    """讀取先前存放的報告。"""
+    return await storage.read(context.run_id, ref)
+```
+
+- 模型看不到 `context`，也不能自己填。參數名稱可以自訂，每個 Tool 只能宣告一個。dataclass 寫法的 Tool 在 `__call__` 宣告。
+- 四個掛點的 Hook 直接用 `context.run_id`，值與 Tool 收到的相同，也等於 `result.run_id`。Hook 只能讀，不能改。
+- 重試、換 Worker 或長任務接續後，`run_id` 都不變。
+- 單獨測試 Tool 時，自己傳入 `agent.ToolContext(run_id="test")` 即可。
+
+使用時請留意：
+
+- **系統只提供編號，不會自動隔離。** 存與取都要用 `run_id` 區分。
+- **不能當成權限依據。** 它代表哪一次執行，不代表哪個使用者。
+- **不要改用 `execution_id`。** 長任務接續後它會改變，先前存的資料就找不到了。
+- **同一個任務內，不同輪的 `tool_call_id` 可能重複。** 需要唯一代號時請自行產生。
+- **Tool 內啟動的子 Agent 有自己的 `run_id`**，不會自動讀到父任務的資料。
+- 只有 `agent.profile()` 會提供 `run_id`。在[本機 Deep Agents](middleware.md) 執行的 Hook 會得到 `None`，使用前請先檢查。
 
 ## 建立與執行 Agent
 
@@ -97,7 +123,7 @@ result = await assistant.run("訂單 A123 到貨了嗎？")
 | `text` | 答案 |
 | `messages` | 保存的對話，不含 `before_model` 對當次請求的修改 |
 | `turns` | 使用的輪數 |
-| `run_id` | 任務識別 |
+| `run_id` | 任務編號，與 Hook 和 Tool 收到的相同 |
 
 ## 選擇 skill 的載入方式
 

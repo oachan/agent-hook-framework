@@ -6,6 +6,7 @@ from .contexts import (
     ModelRequestContext,
     ModelResponseContext,
     ToolCallContext,
+    ToolContext,
     ToolRequestContext,
     ToolResponseContext,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "ModelRequestContext",
     "ModelResponseContext",
     "ToolCallContext",
+    "ToolContext",
     "ToolRequestContext",
     "ToolResponseContext",
 ]

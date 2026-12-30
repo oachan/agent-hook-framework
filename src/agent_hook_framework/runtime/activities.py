@@ -83,7 +83,7 @@ class AgentActivities:
 
     async def _model(self, step: ModelStep) -> ModelDecision:
         run = await self._store.read_run(step.run_id)
-        profile = self._catalog.resolve(run.spec)
+        profile = self._catalog.resolve(run.spec, step.run_id)
         committed = await self._store.read_step(step.run_id, step.turn, 0)
         if committed is not None:
             # A previous attempt committed the reply but could not report it.
@@ -97,6 +97,7 @@ class AgentActivities:
             tuple(history),
             agent_id=run.spec["name"],
             session_id=step.run_id,
+            run_id=step.run_id,
             system_message=message_to_dict(SystemMessage(content=profile.instructions)) if profile.instructions else None,
             tools=tuple(tool.schema for tool in profile.tools.values()),
             parameters=profile.parameters,
@@ -134,7 +135,7 @@ class AgentActivities:
         if await self._store.read_step(step.run_id, step.turn, step.call) is not None:
             return
         run = await self._store.read_run(step.run_id)
-        profile = self._catalog.resolve(run.spec)
+        profile = self._catalog.resolve(run.spec, step.run_id)
         reply = await self._store.read_step(step.run_id, step.turn, 0)
         if reply is None:
             raise LookupError("The model reply for this tool call is absent from the store")
@@ -145,7 +146,7 @@ class AgentActivities:
             response = await ActivityHooks(profile.hooks).run_tool(
                 lambda request: self._invoke_tool(profile, request, step.repeatable),
                 tool_name=call["name"], tool_call_id=call["id"], arguments=call["args"],
-                agent_id=run.spec["name"], model=profile.model,
+                agent_id=run.spec["name"], model=profile.model, run_id=step.run_id,
             )
             content, status = response.result, (response.result_metadata or {}).get("status", "success")
         except _Rejected as exc:

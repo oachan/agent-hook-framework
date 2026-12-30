@@ -37,7 +37,20 @@ Worker 中斷時，已記錄的 Tool 不會重跑，未完成的模型步驟約 
 | `before_tool` | Tool 名稱、參數、`tool_call_id`、`invocation_id` |
 | `after_tool` | Tool 結果、結果 metadata、`tool_call_id`、`invocation_id` |
 
-欄位定義見 [`contexts.py`](../src/agent_hook_framework/core/contexts.py)。識別欄位對 Hook 是唯讀。
+欄位定義見 [`contexts.py`](../src/agent_hook_framework/core/contexts.py)。
+
+### 識別欄位
+
+四個掛點都有以下欄位，`agent.profile()` 會全部填入，Hook 只能讀取：
+
+| 欄位 | 代表 | 長任務接續後 |
+| --- | --- | --- |
+| `run_id` | 一次 `run()`。Tool 也能取得，用來區分資料 | 不變 |
+| `execution_id` | 一段 Temporal 執行，供追查 Temporal 紀錄 | 改變 |
+| `invocation_id` | 一次模型或 Tool 步驟，重試時不變 | 每個步驟各自不同 |
+| `agent_id` | profile 的名稱，不保證唯一 | 不變 |
+
+`before_model` 另有 `session_id`，供沿用 Deep Agents 的 Hook 使用。在 `agent.profile()` 中它與 `run_id` 相同。
 
 ### 規則
 
@@ -48,10 +61,11 @@ Worker 中斷時，已記錄的 Tool 不會重跑，未完成的模型步驟約 
 | CTX-1 | 每次呼叫有自己的 Context。`before_model` 只改變當次請求，不改變保存的對話。 |
 | INT-1 | Hook 在原本的模型或 Tool 步驟內執行，不增加 Temporal 步驟，也不控制重試與逾時。 |
 | INT-2 | 重試時沿用同一個 `invocation_id`，有副作用的 Tool 可用它去重。 |
+| INT-3 | 同一次 `run()` 的 Hook 與 Tool 收到相同的 `run_id`。模型看不到，Hook 不能修改。 |
 | ADP-1 | 具名 adapter 在最終模型選定後轉換請求，結果與原生 middleware 相同。 |
 | ADP-2 | 轉換只影響當次請求。不支援的 middleware 類別或版本在註冊時失敗。 |
 
-`agent.profile()` 目前不把 `invocation_id` 交給 Tool，因此還不能在 Tool 內去重。它改為只執行一次有副作用的 Tool，無法確認結果時回報 `RunOutcomeUnknown`。第一階段的[實驗 Worker](../src/agent_hook_framework/examples/worker.py) 則示範以同一個 ID 去重。
+`agent.profile()` 目前只把 `run_id` 交給 Tool，沒有 `invocation_id`，因此還不能在 Tool 內去重。它改為只執行一次有副作用的 Tool，無法確認結果時回報 `RunOutcomeUnknown`。第一階段的[實驗 Worker](../src/agent_hook_framework/examples/worker.py) 則示範以同一個 ID 去重。
 
 ## 目前不做
 

@@ -158,6 +158,8 @@ class PauseSecondTurn:
 
         if len(context.messages) > 1:
             marker = Path(os.environ["RUNTIME_TEST_FILE"] + ".hold")
+            with Path(os.environ["RUNTIME_TEST_FILE"] + ".runs").open("a") as file:
+                file.write(f"{context.run_id}\n")
             Path(os.environ["RUNTIME_TEST_FILE"] + ".reached").touch()
             while marker.exists():
                 await asyncio.sleep(0.05)

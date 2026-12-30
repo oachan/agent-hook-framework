@@ -49,7 +49,7 @@ PYTHONPATH=tests uv run --no-sync python -m unittest -v test_core
 | 能力、技能與邊界案例 | `test_capabilities`、`test_packaged_harness`、`test_skills`、`test_boundaries`、`test_skills_runtime` |
 | Deep Agents adapter | `test_deepagents_adapter`、`test_middleware_compatibility`、`test_history_repair`、`test_session_memory` |
 | 本機 Deep Agents | `test_local_agent` |
-| 六項能力的移植，見[盤點](portability-inventory.md) | `test_portability`、`test_portability_runtime` |
+| 六項能力的移植，見[盤點](portability-inventory.md)；任務識別 | `test_portability`、`test_portability_runtime` |
 | wrap middleware 封裝，見[實驗結果](wrap-experiment.md) | `test_wrap_runtime` |
 | 實驗 Worker | `test_temporal_integration` |
 

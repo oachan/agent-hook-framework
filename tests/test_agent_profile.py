@@ -9,6 +9,7 @@ from agent_hook_framework.runtime import registry
 
 try:
     import runtime_app as app
+    from agent_hook_framework.runtime.catalog import _load_tool
 except ModuleNotFoundError as exc:
     if exc.name != "langchain_core":
         raise
@@ -106,6 +107,35 @@ class ProfileTests(unittest.TestCase):
 
             with self.assertRaisesRegex(agent.ProfileError, "top level of a module"):
                 make_tool()
+
+    def test_misdeclared_tool_contexts_are_rejected_at_definition(self):
+        def twice(a: agent.ToolContext, b: agent.ToolContext): ...
+        def optional(run: agent.ToolContext | None): ...
+        def positional(run: agent.ToolContext, /): ...
+        def unresolved(run: "missing.ToolContext"): ...
+
+        for target, message in (
+            (twice, "Tool 'invalid' declares agent.ToolContext twice, as a and b"),
+            (optional, "annotate run as exactly agent.ToolContext"),
+            (positional, "run must be a normal parameter"),
+            (unresolved, "cannot resolve the type of run"),
+        ):
+            target.__qualname__ = target.__name__  # Pretend it is at the top level of the module.
+            with self.subTest(target=target), self.assertRaisesRegex(agent.ProfileError, message):
+                agent.tool("invalid", description="x")(target)
+        self.assertNotIn("invalid", registry.TOOLS)
+
+    def test_a_tool_context_leaves_the_rest_of_the_schema_unchanged(self):
+        def plain(ref: str, limit: int = 3) -> str: ...
+        def with_context(ref: str, run: agent.ToolContext, limit: int = 3) -> str: ...
+        def postponed(ref: "str", run: "agent.ToolContext", limit: "int" = 3) -> "str": ...
+
+        schemas = [
+            _load_tool(registry.ToolDefinition("t", call, "x", False, registry._context_parameter("t", call))).schema
+            for call in (plain, with_context, postponed)
+        ]
+        self.assertEqual(schemas[0], schemas[1])
+        self.assertEqual(schemas[0], schemas[2])
 
     def test_hook_in_the_running_script_is_rejected(self):
         code = (

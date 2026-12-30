@@ -248,6 +248,8 @@ class WorkerLifecycleTests(RuntimeTestCase):
             result = await run
         self.assertEqual(result.text, "done:touched")
         self.assertEqual((self.folder / "calls").read_text(), "tool\n")
+        # Both Workers saw the same task.
+        self.assertEqual((self.folder / "calls.runs").read_text().split(), [result.run_id] * 2)
 
     async def test_cancelling_the_caller_cancels_the_run(self):
         run = asyncio.create_task(agent.profile().run("hello"))

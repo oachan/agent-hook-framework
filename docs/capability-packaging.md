@@ -58,7 +58,7 @@ uv run --no-sync python -m agent_hook_framework.examples.on_demand_skills.two_ag
 1. 列出原本 middleware 的行為，逐項問：是改寫模型看到的內容，還是要執行動作？前者放 Hook，後者放 Tool。
 2. Hook 與 Tool 寫成 frozen dataclass，設定只放純資料。
 3. 用一個函式收設定，由同一份資料產生 Hook 與 Tool，避免兩邊不一致。只需要一半時，另一半不必回傳。
-4. 權限由 Tool 自己檢查，不依賴 Hook 是否掛上。
+4. 權限由 Tool 自己檢查，不依賴 Hook 是否掛上。會保存資料時，存與取都用 [`run_id`](usage.md#分開每次任務的資料) 區分。
 5. 與手動掛載及原生行為各對照一次。
 
 | 功能 | Hook | Tool | 還缺什麼 | 依據 |

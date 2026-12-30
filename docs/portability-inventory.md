@@ -33,11 +33,12 @@
 | 只有 Hook | 能把大結果換成代號，但模型要取回時沒有工具可用 | 模擬 |
 | Hook + 讀取 Tool | 可以取回 | 模擬、MVP |
 | 兩次任務共用儲存 | **反例**：以 `tool_call_id` 當代號時，第二次任務讀到第一次的報告 | MVP |
-| 由 `before_tool` 強制填入範圍 | 其他任務讀不到，自己的任務仍可取回 | MVP |
+| Tool 以 `run_id` 區分，不需要 Hook | 其他任務讀不到，自己的任務仍可取回 | MVP |
+| 任務接續成新的執行後再取回 | 以 `run_id` 存放的內容仍可取回 | MVP |
 
 - **資料與授權**：原生由 backend 持有資料，並以 `permissions` 限制路徑。移植後由儲存服務持有，授權要由 Tool 檢查。
-- **介面缺口**：Tool 只收到模型給的參數，不知道自己屬於哪次任務，所以才需要 Hook 填入範圍。漏掛 Hook 就失去隔離。
-- **限制**：範圍目前用 `execution_id`，它是 Temporal 的 run ID，長任務接續成新的 run 後會改變，之前外移的內容就取不回（推論）。
+- **任務範圍**：Tool 宣告 `agent.ToolContext` 就能取得 `run_id`，見[使用說明](usage.md#分開每次任務的資料)。初次盤點時還沒有這個介面，只能由 Hook 填入，漏掛就失去隔離。
+- **不要用 `execution_id` 當範圍**：它是 Temporal 的 run ID，長任務接續後會改變。初次盤點的做法因此取不回先前外移的內容（已重現）。
 
 ## Subagent
 
@@ -124,7 +125,7 @@
 | 跨任務對話與工具狀態、副作用去重 | History、Subagent | 2 |
 | 檔案或物件儲存 | Backend、大結果外移 | 3 |
 | 並行工具 | 同一輪多個 Subagent | 4 |
-| Tool 取得任務識別與對話狀態 | Backend 隔離、工具觸發的 Compaction | 尚未列入 |
+| Tool 取得對話狀態 | 工具觸發的 Compaction | 尚未列入 |
 
 ## 尚未驗證
 

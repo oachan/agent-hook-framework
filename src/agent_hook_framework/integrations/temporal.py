@@ -58,7 +58,9 @@ class ActivityHooks:
             try:
                 response = await invoke(prepared)
                 return await self._dispatcher.after_model(
-                    replace(response, agent_id=prepared.agent_id, model=prepared.model, **identity)
+                    replace(
+                        response, agent_id=prepared.agent_id, run_id=prepared.run_id, model=prepared.model, **identity,
+                    )
                 )
             except ModelRefusalError as exc:
                 refusal = exc
@@ -74,6 +76,7 @@ class ActivityHooks:
         arguments: dict[str, Any],
         agent_id: str | None = None,
         model: str | None = None,
+        run_id: str | None = None,
     ) -> ToolResponseContext:
         identity = _activity_identity()
         request = ToolRequestContext(
@@ -84,6 +87,7 @@ class ActivityHooks:
             execution_id=identity["execution_id"],
             agent_id=agent_id,
             model=model,
+            run_id=run_id,
         )
         prepared = await self._dispatcher.before_tool(request)
         response = await invoke(prepared)
@@ -94,6 +98,7 @@ class ActivityHooks:
                 tool_name=prepared.tool_name,
                 tool_call_id=prepared.tool_call_id,
                 model=prepared.model,
+                run_id=prepared.run_id,
                 **identity,
             )
         )
