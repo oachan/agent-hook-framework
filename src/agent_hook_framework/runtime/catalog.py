@@ -1,8 +1,9 @@
 """Capabilities loaded by a Worker, and their resolution for a stored profile."""
 
 import importlib
-from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+import inspect
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
@@ -12,6 +13,8 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from ..core import HookDispatcher
 from ..errors import CapabilityUnavailable, HookFailed
 from . import registry
+
+_MISSING = "is not installed on the Worker; start it with --app <the module that registers it>"
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,41 +77,58 @@ class Catalog:
     def resolve(self, spec: dict[str, Any]) -> ResolvedProfile:
         """Resolve everything the profile names, or fail before any of it is used."""
         if spec["model"] not in self.models:
-            raise CapabilityUnavailable(f"model {spec['model']} is not installed on the Worker")
-        for field, installed in (("skills", self._skills), ("tools", self._tools)):
-            for index, name in enumerate(spec[field]):
-                if name not in installed:
-                    raise CapabilityUnavailable(f"{field}[{index}] {name} is not installed on the Worker")
+            raise CapabilityUnavailable(f"model {spec['model']} {_MISSING}")
+        for index, name in enumerate(spec["skills"]):
+            if name not in self._skills:
+                raise CapabilityUnavailable(f"skills[{index}] {name} {_MISSING}")
+        tools = {}
+        for index, item in enumerate(spec["tools"]):
+            loaded = self._tools.get(item["name"])
+            if loaded is None:
+                raise CapabilityUnavailable(f"tools[{index}] {item['name']} {_MISSING}")
+            target = registry.TOOLS[item["name"]].target
+            if isinstance(target, type):
+                call = self._build(target, item["config"], f"tools[{index}] {item['name']}").__call__
+                loaded = replace(loaded, native=_native(item["name"], call, loaded.native.description, loaded.native.args_schema))
+            tools[item["name"]] = loaded
         hooks = []
         for index, item in enumerate(spec["hooks"]):
             label = f"{item['name']}@{item['version']}"
             cls = self._hooks.get((item["name"], item["version"]))
             if cls is None:
-                raise CapabilityUnavailable(f"hooks[{index}] {label} is not installed on the Worker")
-            try:
-                hooks.append((label, cls(**item["config"])))
-            except Exception as exc:
-                raise CapabilityUnavailable(
-                    f"hooks[{index}] {label} rejects its settings on the Worker: {type(exc).__name__}: {exc}"
-                ) from exc
+                raise CapabilityUnavailable(f"hooks[{index}] {label} {_MISSING}")
+            hooks.append((label, self._build(cls, item["config"], f"hooks[{index}] {label}")))
         names = {"temperature": "temperature", "max_output_tokens": "max_tokens"}
         return ResolvedProfile(
             spec["model"],
             "\n\n".join(part for part in (spec["system_prompt"], *(self._skills[name] for name in spec["skills"])) if part),
-            {name: self._tools[name] for name in spec["tools"]},
+            tools,
             HookChain(hooks),
             {names[key]: value for key, value in spec["model_settings"].items()},
         )
 
+    @staticmethod
+    def _build(cls: type, config: dict[str, Any], label: str) -> Any:
+        try:
+            return cls(**config)
+        except Exception as exc:
+            raise CapabilityUnavailable(
+                f"{label} rejects its settings on the Worker: {type(exc).__name__}: {exc}"
+            ) from exc
+
 
 def _load_tool(item: registry.ToolDefinition) -> LoadedTool:
-    import inspect
-
-    function: Callable[..., Any] | None = item.function
-    coroutine: Callable[..., Awaitable[Any]] | None = None
-    if inspect.iscoroutinefunction(function):
-        function, coroutine = None, function
-    native = StructuredTool.from_function(
-        func=function, coroutine=coroutine, name=item.name, description=item.description,
-    )
+    call = item.target
+    if isinstance(call, type):
+        # Only the signature is read here; each run builds the instance from its own settings.
+        call = call.__call__.__get__(object.__new__(call))
+    native = _native(item.name, call, item.description)
     return LoadedTool(item.name, native, convert_to_openai_tool(native), item.idempotent)
+
+
+def _native(name: str, call: Callable[..., Any], description: str, args_schema: Any = None) -> StructuredTool:
+    asynchronous = inspect.iscoroutinefunction(call)
+    return StructuredTool.from_function(
+        func=None if asynchronous else call, coroutine=call if asynchronous else None,
+        name=name, description=description, args_schema=args_schema,
+    )

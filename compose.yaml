@@ -1,0 +1,13 @@
+# Local services for trying agents. Data is discarded when the containers are removed.
+services:
+  temporal:
+    image: temporalio/temporal:1.10.2
+    command: ["server", "start-dev", "--ip", "0.0.0.0"]
+    ports: ["127.0.0.1:7233:7233", "127.0.0.1:8233:8233"]
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: agent
+      POSTGRES_DB: agent
+    ports: ["127.0.0.1:5432:5432"]

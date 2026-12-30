@@ -2,11 +2,11 @@
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import ProfileError
-from .registry import hook_reference
+from .registry import hook_reference, tool_reference
 
 DEFAULT_MODEL = "default"
 DEFAULT_MAX_TURNS = 8
@@ -17,6 +17,8 @@ class RunResult:
     text: str
     run_id: str
     turns: int
+    # The recorded conversation, as the model saw it before any before_model changes.
+    messages: tuple[dict[str, Any], ...] = field(repr=False)
 
 
 class Agent:
@@ -38,7 +40,7 @@ class Agent:
         try:
             from .client import run_agent
         except ModuleNotFoundError as exc:
-            if exc.name is None or exc.name.partition(".")[0] not in {"temporalio", "asyncpg"}:
+            if exc.name is None or exc.name.partition(".")[0] not in {"asyncpg", "langchain_core", "temporalio"}:
                 raise
             from ..errors import RuntimeNotConfigured
 
@@ -48,19 +50,23 @@ class Agent:
 
 def profile(
     *,
-    name: str,
+    name: str = "agent",
     model: str = DEFAULT_MODEL,
     system_prompt: str = "",
     skills: Sequence[str] = (),
-    tools: Sequence[str] = (),
+    tools: Sequence[object] = (),
     hooks: Sequence[object] = (),
     model_settings: Mapping[str, Any] | None = None,
     max_turns: int = DEFAULT_MAX_TURNS,
 ) -> Agent:
-    """Define an agent. No request is made and no hook runs here."""
-    for field, value in (("name", name), ("model", model)):
+    """Define an agent. No request is made and no hook runs here.
+
+    Every argument is optional. ``tools`` takes functions decorated with ``@agent.tool``, instances of a
+    decorated dataclass, or the name of a tool that is only installed on the Worker.
+    """
+    for label, value in (("name", name), ("model", model)):
         if not isinstance(value, str) or not value.strip():
-            raise ProfileError(f"{field} must be a non-empty string")
+            raise ProfileError(f"{label} must be a non-empty string")
     if not isinstance(system_prompt, str):
         raise ProfileError("system_prompt must be a string")
     if type(max_turns) is not int or max_turns < 1:
@@ -72,11 +78,22 @@ def profile(
         "model": model,
         "system_prompt": system_prompt,
         "skills": _names("skills", skills),
-        "tools": _names("tools", tools),
+        "tools": _tools(tools),
         "hooks": [hook_reference(item, position) for position, item in enumerate(hooks)],
         "model_settings": _model_settings(model_settings or {}),
         "max_turns": max_turns,
     })
+
+
+def _tools(items: Sequence[Any]) -> list[dict[str, Any]]:
+    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):
+        raise ProfileError("tools must be a list of tools")
+    references = [tool_reference(item, index) for index, item in enumerate(items)]
+    names = [item["name"] for item in references]
+    for index, name in enumerate(names):
+        if name in names[:index]:
+            raise ProfileError(f"tools[{index}] repeats {name!r}")
+    return references
 
 
 def _names(field: str, values: Sequence[str]) -> list[str]:

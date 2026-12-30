@@ -22,7 +22,7 @@ class RuntimeConfig:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "RuntimeConfig":
-        env = os.environ if env is None else env
+        env = dict(os.environ if env is None else env)
         try:
             # A developer's personal temporal.toml must not silently select a runtime.
             connection = ClientConfig.load_client_connect_config(
