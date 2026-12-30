@@ -10,20 +10,24 @@ too. Both connect to the server, so both need the token. ``mcp_tools()`` reads t
 that list, so later changes on the server reach only new profiles.
 """
 
+import asyncio
+import json
 import os
 import re
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 try:
     import httpx2
     import jsonschema
     import referencing
+    from referencing.jsonschema import DRAFT202012, specification_with
     from jsonschema.validators import validator_for
-    from mcp import Client, ConnectionClosedError, InputRequiredRoundsExceededError, MCPError, RequestTimeoutError
+    from mcp import Client, ConnectionClosedError, MCPError, RequestTimeoutError
     from mcp.client.oauth import AuthorizationRequiredError, BearerAuth
-    from mcp_types import INVALID_PARAMS, METHOD_NOT_FOUND, CallToolResult, Tool
+    from mcp_types import INVALID_PARAMS, METHOD_NOT_FOUND, CallToolResult, InputRequiredResult, Tool
     from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 except ModuleNotFoundError as exc:
     if exc.name not in {"httpx2", "jsonschema", "mcp", "mcp_types", "referencing"}:
@@ -33,8 +37,10 @@ except ModuleNotFoundError as exc:
 from .capabilities import Capability
 from .errors import CapabilityUnavailable, ProfileError, ToolError, ToolNotRun
 from .runtime.registry import SOURCES, ExternalTool
+from .runtime.workflow import STEP_TIMEOUT
 
 DEFAULT_TIMEOUT = 60.0
+CLOSE_TIMEOUT = 5.0
 MAX_PAGES = 100
 _SOURCE = "mcp"
 
@@ -59,8 +65,11 @@ def mcp_server(name: str, url: str, *, token_env: str | None = None, timeout: fl
         raise ProfileError("MCP server name must be a non-empty string")
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         raise ProfileError(f"MCP server {name!r} needs an http:// or https:// address")
-    if type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
-        raise ProfileError(f"MCP server {name!r}: timeout must be a positive number of seconds")
+    if "@" in urlsplit(url).netloc:
+        raise ProfileError(f"MCP server {name!r}: use token_env instead of credentials in the address")
+    limit = STEP_TIMEOUT.total_seconds()
+    if type(timeout) not in (int, float) or not 0 < timeout < limit:
+        raise ProfileError(f"MCP server {name!r}: timeout must be above 0 and below {limit:g} seconds, the limit of one step")
     server = _Server(url, token_env, float(timeout))
     if _SERVERS.get(name, server) != server:
         raise ProfileError(f"MCP server {name!r} is already registered with different settings")
@@ -134,8 +143,6 @@ def _client(server: str, protocol: str | None = None) -> Client:
         keep_open_on_network_error=True,
         # Checking results against the output schema would add a tools/list request to every call.
         validate_tool_results=False,
-        # Answering a server's question would send the call again.
-        input_required_max_rounds=0,
     )
 
 
@@ -156,8 +163,15 @@ def _checked_schema(server: str, tool: Tool) -> dict[str, Any]:
         validator_for(tool.input_schema, default=jsonschema.Draft202012Validator).check_schema(tool.input_schema)
     except jsonschema.SchemaError as exc:
         raise ProfileError(f"{label} has an invalid parameter schema: {exc.message}") from exc
-    if any(not reference.startswith("#") for reference in _references(tool.input_schema)):
-        raise ProfileError(f"{label} has a parameter schema that refers to another document, which is not supported")
+    specification = specification_with(tool.input_schema.get("$schema", ""), default=DRAFT202012)
+    resolver = referencing.Registry().with_resource("", specification.create_resource(tool.input_schema)).resolver()
+    for reference in _references(tool.input_schema):
+        if not reference.startswith("#"):
+            raise ProfileError(f"{label} has a parameter schema that refers to another document, which is not supported")
+        try:
+            resolver.lookup(reference)
+        except referencing.exceptions.Unresolvable as exc:
+            raise ProfileError(f"{label} has a parameter schema with a broken reference: {reference}") from exc
     return tool.input_schema
 
 
@@ -183,7 +197,8 @@ class _Runner:
             )
         self._server, self._protocol = server, tool.config["protocol"]
         _client(self._server, self._protocol)  # Reports a missing token before anything runs.
-        self._name, self._remote = tool.name, tool.config["tool"]
+        self._name, self._remote, self._idempotent = tool.name, tool.config["tool"], tool.idempotent
+        self._sends_headers = "x-mcp-header" in json.dumps(tool.parameters)
         self._validator = validator_for(tool.parameters, default=jsonschema.Draft202012Validator)(
             tool.parameters, registry=referencing.Registry(),  # Without a registry, jsonschema may fetch a reference.
         )
@@ -197,44 +212,52 @@ class _Runner:
 
     async def call(self, arguments: dict[str, Any]) -> Any:
         failure = result = None
-        entered = False
+        sent = False
         try:
-            async with _client(self._server, self._protocol) as client:
-                entered = True
+            async with asyncio.timeout(None) as closing, _client(self._server, self._protocol) as client:
                 try:
-                    result = await client.call_tool(self._remote, arguments)
+                    if self._sends_headers:
+                        await _list(client)  # The SDK takes the headers of a tool from its listing.
+                    sent = True
+                    # Not client.call_tool(): it may send the call again when the server asks for headers or input.
+                    result = await client.session.call_tool(self._remote, arguments, allow_input_required=True)
                 except Exception as exc:
-                    failure = exc
+                    failure = await self._classify(client, exc) if sent else exc
+                closing.reschedule(asyncio.get_running_loop().time() + CLOSE_TIMEOUT)
         except Exception as exc:
-            if not entered:
-                raise ToolNotRun(f"cannot connect to the MCP server: {_describe(_root(exc))}") from exc
-            # A failure while closing does not change a reply that has already arrived.
-            failure = None if result is not None else failure or _root(exc)
+            # A failure while closing does not change what is already known about the call.
+            failure = failure or (_root(exc) if result is None else None)
         if failure is not None:
-            _raise_call_failure(failure)
+            if isinstance(failure, AuthorizationRequiredError):
+                raise ToolError("The MCP server refused the credentials of this agent. The tool was not run.") from failure
+            if not sent:
+                raise ToolNotRun(f"cannot connect to the MCP server: {_describe(failure)}") from failure
+            raise failure
+        if isinstance(result, InputRequiredResult):
+            raise RuntimeError("the MCP server asked for further input, which is not supported")
         return _content(self._name, result)
+
+    async def _classify(self, client: Client, failure: Exception) -> Exception:
+        """Recognize calls that certainly did not run. Any other error stays as it is, so the outcome is unknown."""
+        if isinstance(failure, (ConnectionClosedError, RequestTimeoutError)):
+            # A lost reply can end in ConnectError too, when the SDK tries to resume it. Only this message is about the call.
+            unsent = isinstance(failure.__cause__, (httpx2.ConnectError, httpx2.ConnectTimeout)) and (
+                failure.message.startswith("HTTP request failed")
+            )
+            return ToolNotRun("cannot connect to the MCP server") if unsent else failure
+        if not isinstance(failure, MCPError) or failure.code not in (INVALID_PARAMS, METHOD_NOT_FOUND):
+            return failure
+        # These codes mean a refused request, but some servers also send them when a tool breaks halfway.
+        refused = self._idempotent
+        if not refused:
+            try:
+                refused = self._remote not in [tool.name for tool in await _list(client)]
+            except Exception:
+                return failure
+        return ToolError(f"The MCP server refused the call: {failure.message}") if refused else failure
 
 
 SOURCES[_SOURCE] = _Runner
-
-
-def _raise_call_failure(failure: Exception) -> None:
-    """Sort failures by whether the tool may have run. When that is unclear, let the original error through."""
-    if isinstance(failure, AuthorizationRequiredError):
-        raise ToolError("The MCP server refused the credentials of this agent. The tool was not run.") from failure
-    if isinstance(failure, InputRequiredRoundsExceededError):
-        raise RuntimeError("the MCP server asked for further input, which is not supported") from failure
-    if isinstance(failure, ConnectionClosedError) and isinstance(
-        failure.__cause__, (httpx2.ConnectError, httpx2.ConnectTimeout)
-    ):
-        raise ToolNotRun("cannot connect to the MCP server") from failure
-    if (
-        isinstance(failure, MCPError) and not isinstance(failure, (ConnectionClosedError, RequestTimeoutError))
-        and failure.code in (INVALID_PARAMS, METHOD_NOT_FOUND)
-    ):
-        # The protocol reserves these for requests that are refused, such as an unknown tool.
-        raise ToolError(f"The MCP server refused the call: {failure.message}") from failure
-    raise failure
 
 
 def _content(name: str, result: CallToolResult) -> Any:
@@ -253,7 +276,11 @@ def _content(name: str, result: CallToolResult) -> Any:
             unsupported.append("binary file" if block.type == "resource" else block.type)
     text = "\n".join(texts)
     if result.is_error:
-        raise ToolError(text or f"{name} reported an error without details")
+        details = text or result.structured_content or [item["text"] for item in files if "text" in item]
+        raise ToolError(
+            details if isinstance(details, str) else json.dumps(details, ensure_ascii=False) if details
+            else f"{name} reported an error without details"
+        )
     if unsupported:
         raise ToolError(f"{name} ran, but its result contains unsupported content: {', '.join(unsupported)}")
     value = text if result.structured_content is None else result.structured_content

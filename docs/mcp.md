@@ -30,7 +30,8 @@ support = agent.profile(**combine(orders, hooks=[MaskField("address")]))
 - `repeatable` 列出重複執行也無害的工具，只有它們失敗時會重試。Server 自己的標示不採用。
 - 兩個 Server 有同名工具時，`agent.profile()` 會報錯，可用 `prefix="crm_"` 區分。
 - 不同權限請各登記一個名稱，各用自己的 `token_env`。
-- 每次請求最多等 60 秒，可用 `mcp_server(..., timeout=...)` 調整。
+- 每次請求最多等 60 秒，可用 `mcp_server(..., timeout=...)` 調整，但必須少於 300 秒，因為單一步驟最多 5 分鐘。關閉連線最多另等 5 秒。
+- 帶憑證時，非本機的位址必須使用 `https://`。
 
 ### 試跑
 
@@ -89,11 +90,12 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 | 失敗情況 | 可重試的工具 | 其他工具 |
 | --- | --- | --- |
 | `isError` | 模型收到訊息，任務繼續 | 相同 |
-| 未知工具、參數被拒或憑證被拒 | 模型收到拒絕，任務繼續 | 相同 |
+| 憑證被拒，或憑證看不到這個工具 | 模型收到拒絕，任務繼續 | 相同 |
+| Server 拒絕參數（-32602、-32601） | 模型收到拒絕，任務繼續 | 1 次，`RunOutcomeUnknown` |
 | 連不上 Server | 最多嘗試 3 次，然後 `ToolFailed` | 1 次，`ToolFailed`，並說明沒有執行 |
 | 其他協議錯誤、回覆中斷、逾時 | 最多嘗試 3 次，然後 `ToolFailed` | 1 次，`RunOutcomeUnknown` |
 
-「未知工具或參數被拒」依協議錯誤碼 -32602 與 -32601 判斷。如果 Server 在寫入之後才回傳這兩個代碼，系統會誤認為沒有執行。
+-32602 不能證明工具沒有執行：Python SDK 的 Server 在工具寫入後發生資料驗證錯誤時，也會回傳它。所以有副作用的工具收到這類錯誤時，系統會重新讀取清單。工具已不在清單上才當成拒絕，否則回報結果未知。
 
 ### 寫入次數
 
@@ -103,6 +105,7 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 | --- | --- | --- | --- |
 | 寫入後回覆中斷 | 1 | 1 | `RunOutcomeUnknown` |
 | 寫入後不回覆，直到逾時 | 1 | 1 | `RunOutcomeUnknown` |
+| 寫入後 Server 回傳協議錯誤或整個停止（只測單次呼叫） | 1 | 1 | 結果未知 |
 | 寫入前逾時 | 1 | 0 | `RunOutcomeUnknown` |
 | 寫入後取消任務 | 1 | 1 | 取消 |
 
@@ -112,6 +115,7 @@ uv run --no-sync python -m agent_hook_framework.examples.order_mcp.run --local
 
 - 兩種權限並行執行時，各自只看到自己的工具。即使偽造 Profile 去要求未授權的工具，Server 也會拒絕，不寫入也不洩漏資料。
 - 憑證只從環境變數讀取。測試確認它沒有出現在 Profile、模型請求、PostgreSQL、Temporal 歷史或錯誤訊息。
+- Server 的完整位址會出現在 Worker 日誌，所以不要把金鑰寫在網址裡。網址含帳號密碼時會直接報錯。
 - 如果 Server 把憑證寫進工具結果，系統不會偵測。
 - 工具說明與結果都來自 Server，會直接交給模型。只登記信任的 Server。
 
@@ -149,7 +153,7 @@ curl -s http://127.0.0.1:8765/faults -H 'content-type: application/json' -d '["d
 
 ## 缺口與未驗證
 
-- **傳輸**：未測 stdio 與 SSE。較舊的協議版本只確認能查詢一次。
+- **傳輸**：未測 stdio 與 SSE。較舊的協議版本（2025-11-25）只測單次呼叫：查詢、憑證被拒、連不上、寫入後 Server 停止，以及關閉時沒有回應。
 - **授權**：只支援固定的 bearer token。未測需要登入的 OAuth 流程與憑證自動更新。
 - **第三方 Server**：未測。
 - **反問使用者**：不支援。Server 要求補充資料時視為失敗，不會重送。

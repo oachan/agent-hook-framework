@@ -1,8 +1,12 @@
 """Issue #17: discovery, schemas, permissions, and result formats over real MCP connections, without the agent loop."""
 
 import asyncio
+import json
 import os
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -13,6 +17,9 @@ except ModuleNotFoundError as exc:
     if exc.name not in {"mcp", "mcp_types", "starlette", "uvicorn"}:
         raise
     raise unittest.SkipTest("Install the mcp extra for MCP tests") from exc
+
+from mcp import MCPError
+from pydantic import BaseModel
 
 from agent_hook_framework import agent
 from agent_hook_framework.capabilities import combine
@@ -104,11 +111,29 @@ class DiscoveryTests(McpTestCase):
         for schema, message in (
             ({"type": "object", "properties": {"x": {"type": "nonsense"}}}, "invalid parameter schema"),
             ({"type": "object", "properties": {"x": {"$ref": "http://127.0.0.1:9/x.json"}}}, "refers to another document"),
+            ({"type": "object", "properties": {"x": {"$ref": "#/$defs/none"}}}, "broken reference: #/\\$defs/none"),
         ):
             self.server.tools[0] = types.Tool(name="odd", description="Odd.", input_schema=schema)
             with self.subTest(message), self.assertRaisesRegex(agent.ProfileError, message):
                 await self.tool("odd")
             await self.tool("get_receipt")  # A tool that is not selected does no harm.
+
+    async def test_local_references_work(self):
+        self.server.tools[0] = types.Tool(name="odd", input_schema={
+            "type": "object", "properties": {"x": {"$ref": "#/$defs/id"}}, "$defs": {"id": {"type": "string"}},
+        })
+        self.assertIn("5 is not of type", _Runner(await self.tool("odd")).problem({"x": 5}))
+
+    async def test_unsafe_server_settings_are_rejected(self):
+        for url, timeout, message in (
+            ("ftp://x", 1, "http://"), ("https://user:pass@x.example/mcp", 1, "token_env"), ("https://x.example", 300, "below 300"),
+        ):
+            with self.subTest(message), self.assertRaisesRegex(agent.ProfileError, message) as caught:
+                mcp_server(f"bad-{uuid4().hex}", url, timeout=timeout)
+            self.assertNotIn("pass@", str(caught.exception))
+        # A token never travels unencrypted to another machine.
+        with self.assertRaises(agent.CapabilityUnavailable):
+            await mcp_tools(self.register("TEST_MCP_WRITER", "http://mcp.example/mcp"))
 
     async def test_arguments_are_checked_against_the_server_schema(self):
         runner = _Runner(await self.tool("get_receipt"))
@@ -150,9 +175,97 @@ class CallTests(McpTestCase):
         with self.assertRaisesRegex(agent.ToolError, "refused the call: Unknown tool"):
             await _Runner(tool).call({"order_id": "A123"})
         os.environ["TEST_MCP_READER"] = "SECRET-revoked"
-        with self.assertRaisesRegex(agent.ToolError, "refused the credentials.*not run"):
-            await _Runner(tool).call({"order_id": "A123"})
+        for protocol in ("2026-07-28", "2025-11-25"):
+            tool.config["protocol"] = protocol
+            with self.subTest(protocol), self.assertRaisesRegex(agent.ToolError, "refused the credentials.*not run"):
+                await _Runner(tool).call({"order_id": "A123"})
         self.assertEqual((self.server.calls.total(), self.server.writes), (0, []))
+
+    async def test_error_details_in_other_formats_are_kept(self):
+        file = types.EmbeddedResource(type="resource", resource=types.TextResourceContents(uri="orders://log", text="limit reached"))
+        for content, structured, expected in (([], {"code": "LIMIT"}, "LIMIT"), ([file], None, "limit reached"), ([], None, "without details")):
+            result = types.CallToolResult(content=content, structured_content=structured, is_error=True)
+            with self.subTest(expected), patch.object(self.server, "_run", return_value=result):
+                with self.assertRaisesRegex(agent.ToolError, expected):
+                    await self.call("cancel_order", order_id="A123")
+
+    async def test_an_error_after_the_write_is_neither_a_refusal_nor_repeated(self):
+        class Receipt(BaseModel):
+            number: int
+
+        run = self.server._run
+
+        def broken(name, arguments):
+            run(name, arguments)
+            Receipt(number="x")  # The SDK reports this with the same code as invalid parameters.
+
+        def mismatch(name, arguments):
+            run(name, arguments)
+            raise MCPError(types.HEADER_MISMATCH, "mismatch")  # The SDK client would send the call again.
+
+        for fault in (broken, mismatch):
+            self.server.writes.clear()
+            with self.subTest(fault.__name__), patch.object(self.server, "_run", side_effect=fault):
+                with self.assertRaises(MCPError):
+                    await self.call("cancel_order", order_id="A123")
+                self.assertEqual(self.server.writes, ["A123"])
+
+    async def test_a_server_that_dies_after_the_write_is_not_reported_as_not_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for protocol in ("2026-07-28", "2025-11-25"):
+                writes = Path(folder, protocol)
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable, str(Path(__file__).with_name("mcp_crash_server.py")), str(writes),
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                try:
+                    port = int(await process.stdout.readline())
+                    server = self.register("TEST_MCP_WRITER", f"http://127.0.0.1:{port}/mcp", timeout=20)
+                    tool = await self.tool("pay", server)
+                    tool.config["protocol"] = protocol
+                    with self.subTest(protocol), self.assertRaises(MCPError):
+                        await _Runner(tool).call({})
+                    self.assertEqual(writes.read_text(), "write\n")
+                finally:
+                    if process.returncode is None:
+                        process.kill()
+                    await process.wait()
+
+    async def test_a_reply_survives_a_server_that_hangs_while_closing(self):
+        async def serve(reader, writer):
+            """An older server with sessions that answers everything except the final DELETE."""
+            try:
+                while True:
+                    head = (await reader.readuntil(b"\r\n\r\n")).decode().lower()
+                    size = next((int(line[15:]) for line in head.split("\r\n") if line.startswith("content-length:")), 0)
+                    body = json.loads(await reader.readexactly(size)) if size else {}
+                    if head.startswith("delete"):
+                        await asyncio.sleep(3600)
+                    status, content = "405 No", b""
+                    if head.startswith("post"):
+                        status = "202 Accepted"
+                    if "id" in body:
+                        result = {"content": [{"type": "text", "text": "paid"}]}
+                        if body["method"] == "initialize":
+                            result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "x", "version": "1"}}
+                        status, content = "200 OK", json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
+                    writer.write((
+                        f"HTTP/1.1 {status}\r\ncontent-type: application/json\r\nmcp-session-id: s\r\n"
+                        f"content-length: {len(content)}\r\n\r\n"
+                    ).encode() + content)
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            finally:
+                writer.close()
+
+        listener = await asyncio.start_server(serve, "127.0.0.1", 0)
+        self.addCleanup(listener.close)
+        tool = await self.tool("cancel_order")
+        url = f"http://127.0.0.1:{listener.sockets[0].getsockname()[1]}/mcp"
+        tool.config.update(protocol="2025-11-25", server=self.register("TEST_MCP_WRITER", url))
+        with patch("agent_hook_framework.mcp.CLOSE_TIMEOUT", 0.5):
+            self.assertEqual(await asyncio.wait_for(_Runner(tool).call({"order_id": "A123"}), 10), "paid")
 
     async def test_a_server_that_cannot_be_reached_means_not_run(self):
         tool = await self.tool("cancel_order")
