@@ -217,6 +217,17 @@ class Redaction(unittest.TestCase):
             with self.subTest(kinds=kinds, patterns=patterns), self.assertRaises(ValueError):
                 redaction.check_settings(kinds, patterns)
 
+    def test_keys_of_content_blocks_are_covered_too(self):
+        mail = "bob@example.com"
+        block = {"type": "text", "text": mail, mail: "ok", "amy@example.com": mail, "extras": {mail: mail, "id": mail}}
+        self.assertEqual(redaction.redact_content([block]), [{
+            "type": "text", "text": "[REDACTED_EMAIL]", "[REDACTED_EMAIL]": "ok", "[REDACTED_EMAIL]#2": "[REDACTED_EMAIL]",
+            "extras": {"[REDACTED_EMAIL]": "[REDACTED_EMAIL]", "id": mail},
+        }])
+        # A custom pattern does not rename the fields that a provider needs.
+        plain = [{"type": "text", "text": "a"}]
+        self.assertEqual(redaction.redact_content(plain, (), {"word": "text"}), plain)
+
 
 class Clearing(unittest.TestCase):
     def test_only_old_results_of_long_conversations_are_chosen(self):

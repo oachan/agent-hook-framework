@@ -9,7 +9,6 @@ from dataclasses import replace
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.documents import Document
 from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
 from langgraph.errors import ParentCommand
 from langgraph.types import Command, Overwrite, Send
@@ -63,7 +62,7 @@ class RedactMiddleware(_RequestMiddleware):
         return exc
 
     def _result(self, result):
-        """Redact every message that a tool call saves: a message, a ``Command``, or a list of them."""
+        """Redact the content of every message that a tool call saves: a message, a ``Command``, or a list of them."""
         if isinstance(result, list):
             return [self._result(item) for item in result]
         if isinstance(result, Command):
@@ -78,9 +77,9 @@ class RedactMiddleware(_RequestMiddleware):
             return target
         target = copy.copy(target)
         if isinstance(target.arg, (list, tuple)):
-            target.arg = _each(lambda item: self._saved(item) if isinstance(item, BaseMessage) else item, target.arg)
+            target.arg = _each(lambda item: self._message(item) if isinstance(item, BaseMessage) else item, target.arg)
         else:
-            target.arg = self._saved(target.arg) if isinstance(target.arg, BaseMessage) else self._update(target.arg)
+            target.arg = self._message(target.arg) if isinstance(target.arg, BaseMessage) else self._update(target.arg)
         return target
 
     def _update(self, update):
@@ -114,7 +113,7 @@ class RedactMiddleware(_RequestMiddleware):
 
     def _form(self, message):
         if isinstance(message, BaseMessage):
-            return self._saved(message)
+            return self._message(message)
         if isinstance(message, dict) and ("role" in message or "type" in message and _MESSAGE_FIELDS & message.keys()):
             return self._dictionary(message, message.get("role", message.get("type")))
         if _is_pair(message):
@@ -146,32 +145,14 @@ class RedactMiddleware(_RequestMiddleware):
                 result[key] = self._data(item)
         return result
 
-    def _saved(self, message):
-        """Redact a message for the state, which keeps fields that the model does not see."""
-        message = self._message(message)
-        fields = {"response_metadata": message.response_metadata, **(message.model_extra or {})}
-        if isinstance(message, ToolMessage):
-            fields["artifact"] = message.artifact
-        return message.model_copy(update=self._data(fields))
-
     def _message(self, message):
-        shown = message.model_dump(exclude={"artifact"})
+        shown = message.model_dump(exclude={"artifact"})  # It stays as it is: only the content is covered.
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
         return message.model_copy(update=redaction.redact_message(shown, *self._settings))
 
     def _data(self, value):
-        """Redact plain data, and the documents and messages in it, such as what a retriever or another agent returns."""
-        return self._objects(redaction.redact(value, *self._settings))
-
-    def _objects(self, value):
-        if isinstance(value, list):
-            return [self._objects(item) for item in value]
-        if isinstance(value, dict):
-            return {key: self._objects(item) for key, item in value.items()}
-        if isinstance(value, Document):
-            return value.model_copy(update=self._data({"page_content": value.page_content, "metadata": value.metadata}))
-        return self._saved(value) if isinstance(value, BaseMessage) else value
+        return redaction.redact(value, *self._settings)
 
 
 def _each(change, values):

@@ -83,14 +83,21 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 
 - `agent.profile()` 會把工具結果轉成文字，所以其中的圖片資料也會檢查。LangChain 的圖片區塊保持原樣。
 - `agent.profile()` 保存的紀錄中，只有工具結果是遮蔽後的內容。任務原文，以及模型回覆和其中的工具參數，都以原樣保存。LangChain 的工具結果同樣在遮蔽後才存入狀態，包括單筆訊息、`Command`，以及兩者組成的清單。
-- LangChain 的 `Command` 只遮蔽 `messages` 裡的訊息，以及用 `Send` 交給其他節點的 `messages` 與訊息物件。訊息維持原本的格式。工具內的 Agent 以 `Command.PARENT` 交接時也一樣。其他狀態欄位與控制資訊保持原樣。
-- LangChain 工具結果的 `artifact` 不會送到模型，但會存入狀態，所以也會遮蔽。處理的範圍是 JSON 能表示的資料，以及其中的 `Document` 與 LangChain 訊息。自訂物件保持原樣，tuple 會變成 list。
+- LangChain 的 `Command` 會遮蔽 `messages` 裡每則訊息的正文，以及用 `Send` 交給其他節點的 `messages` 與訊息物件。訊息維持原本的格式。工具內的 Agent 以 `Command.PARENT` 交接時也一樣。其他狀態欄位與控制資訊保持原樣。
 - 動態提示詞的 `model` 條件，在 `agent.profile()` 比對註冊名稱（例如 `default`），在 LangChain 比對供應商的模型名稱。兩邊名稱不同時，要各自設定。LangChain 的模型沒有提供名稱時會拋出 `NotSupported`。
 
 與 LangChain 內建 middleware 的差異：
 
 - `PIIMiddleware` 抓不到緊接在中文後面的 Email，這裡可以。它也支援 IP、網址與 MAC 位址，這裡要自己加規則。
 - `ContextEditingMiddleware` 的清除結果相同。token 估算方式不同，所以觸發的時間點可能不同。這裡沒有提供清除工具參數與最少清除量。
+
+**存入狀態的內容只保證遮蔽訊息正文**，也就是工具結果的 `content`。以下內容即使出現在訊息裡，也可能以原文存入 LangChain 的狀態，附加欄位還可能送到模型。工具作者不能把個資放在這些地方：
+
+- `artifact`、`response_metadata`、`additional_kwargs`，以及自行加在訊息上的欄位。
+- `Command` 更新的其他狀態欄位。
+- 正文裡的識別欄位，例如區塊的 `id` 與 `tool_call_id`。
+
+工具需要回傳個資時，請放在正文，或只放查詢用的代號，讓程式另外取得資料。
 
 使用時請注意：
 

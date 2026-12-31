@@ -39,6 +39,7 @@ SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
 MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
 _MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
 FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
+_FIELDS = FIXED | MEDIA | _MEDIA_DATA | {"text", "content", "extras", "name", "input", "output"}  # Never renamed.
 CALLS = {"tool_use", "server_tool_use", "tool_call", "server_tool_call", "function_call"}  # Their name is a tool.
 _JSON_VALUE = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*')  # A string or a number in valid JSON.
 _PROTOCOL_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)_*$")
@@ -93,18 +94,25 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
             return _redact_blocks(value, redact, kinds, patterns)
         return [redact(item, kinds, patterns) for item in value]
     if isinstance(value, dict):
-        result: dict[Any, Any] = {}
-        counts: dict[Any, int] = {}
-        for key, item in value.items():
-            name = redact(key, kinds, patterns) if isinstance(key, (str, int, float)) else key
-            if name != key:
-                base = name
-                while name in result or name in value:
-                    counts[base] = counts.get(base, 1) + 1
-                    name = f"{base}#{counts[base]}"
-            result[name] = redact(item, kinds, patterns)
-        return result
+        names = _names(value, kinds, patterns)
+        return {names[key]: redact(item, kinds, patterns) for key, item in value.items()}
     return value
+
+
+def _names(value: Mapping[Any, Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> dict[Any, Any]:
+    """Return the redacted name of every key. Names stay distinct."""
+    names: dict[Any, Any] = {}
+    taken, counts = set(value), {}
+    for key in value:
+        name = redact(key, kinds, patterns) if isinstance(key, (str, int, float)) else key
+        if name != key:
+            base = name
+            while name in taken:
+                counts[base] = counts.get(base, 1) + 1
+                name = f"{base}#{counts[base]}"
+            taken.add(name)
+        names[key] = name
+    return names
 
 
 def redact_content(content: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None) -> Any:
@@ -154,7 +162,11 @@ def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None)
         elif key == "content":  # Blocks inside a tool result.
             result[key] = redact_content(item, kinds, patterns)
         elif key == "extras" and isinstance(item, dict):  # Where LangChain keeps a provider's own fields.
-            result[key] = {name: value if name in FIXED else redact(value, kinds, patterns) for name, value in item.items()}
+            names = _names(item, kinds, patterns)
+            result[key] = {
+                name if name in FIXED else names[name]: value if name in FIXED else redact(value, kinds, patterns)
+                for name, value in item.items()
+            }
         elif media and isinstance(item, dict):
             result[key] = _block({**item, "type": block["type"]}, kinds, patterns)
             if "type" not in item:
@@ -163,7 +175,8 @@ def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None)
                 result[key]["type"] = item["type"]
         else:
             result[key] = redact(item, kinds, patterns)
-    return result
+    names = _names(result, kinds, patterns)
+    return {key if key in _FIELDS else names[key]: item for key, item in result.items()}
 
 
 def redact_raw_calls(call: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:

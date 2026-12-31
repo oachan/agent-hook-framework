@@ -17,7 +17,6 @@ import portable_hooks_app as app
 import runtime_app
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, AgentState, ClearToolUsesEdit, ContextEditingMiddleware, ModelRequest, PIIMiddleware
-from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, messages_from_dict, messages_to_dict
 from langchain_core.tools import InjectedToolCallId, StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
@@ -184,7 +183,7 @@ class PortableHooks(PortabilityRuntimeCase):
             note: str
 
         def message(call_id):
-            return ToolMessage(secret, tool_call_id=call_id, artifact={"mail": secret})
+            return ToolMessage(secret, tool_call_id=call_id, artifact={"id": 1})
 
         def plain(call_id):
             return {"role": "tool", "content": secret, "tool_call_id": call_id}
@@ -301,24 +300,17 @@ class PortableHooks(PortabilityRuntimeCase):
                 self.assertEqual(command.update["messages"], [expected])
                 self.assertEqual(command.goto[0].arg["messages"], expected)
 
-    def test_langchain_artifacts_are_redacted_at_any_depth(self):
+    def test_langchain_redacts_only_the_content_of_messages(self):
+        """The documentation tells tool authors which fields stay as they are."""
         secret, label = "bob@example.com", "[REDACTED_EMAIL]"
-        document = Document(secret, metadata={"by": secret})
-        inner = ToolMessage(secret, tool_call_id="c", artifact=[document])
-        saved = native.RedactMiddleware()._result(ToolMessage(
-            "x", tool_call_id="c", response_metadata={"raw": secret}, note=secret,
-            artifact={secret: secret, "docs": [document], "messages": (AIMessage(secret), inner)},
-        ))
-        self.assertNotIn(secret, str(saved))
-        self.assertEqual(saved.artifact[label], label)
-        [found] = saved.artifact["docs"]
-        self.assertEqual((found.page_content, found.metadata), (label, {"by": label}))
-        self.assertEqual(saved.artifact["messages"][1].artifact[0].page_content, label)
-        self.assertEqual((saved.note, document.page_content), (label, secret))
-        sent = native.RedactMiddleware()._result(Command(goto=Send("other", (inner, "a"))))
+        artifact = {"rows": [secret]}
+        given = ToolMessage(secret, tool_call_id="c", artifact=artifact, response_metadata={"raw": secret}, note=secret)
+        saved = native.RedactMiddleware()._result(given)
+        self.assertEqual(saved.content, label)
+        self.assertIs(saved.artifact, artifact)
+        self.assertEqual((saved.response_metadata, saved.note), ({"raw": secret}, secret))
+        sent = native.RedactMiddleware()._result(Command(goto=Send("other", (given, "a"))))
         self.assertEqual((sent.goto.arg[0].content, sent.goto.arg[1]), (label, "a"))
-        reply = native.RedactMiddleware()._result(AIMessage("x", response_metadata={"raw": secret}, note=secret))
-        self.assertEqual((reply.response_metadata, reply.note), ({"raw": label}, label))
 
     async def test_langchain_redacts_what_an_agent_in_a_tool_hands_over(self):
         def transfer(tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
