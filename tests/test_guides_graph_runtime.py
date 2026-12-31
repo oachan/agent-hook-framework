@@ -9,7 +9,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -75,6 +78,39 @@ class NativeGraph(unittest.IsolatedAsyncioTestCase):
         take_events()
         await asyncio.gather(*(graph.ainvoke(Command(resume=True), thread("t")) for _ in range(2)))
         self.assertEqual(sorted(names(take_events())), sorted(["request", "approved", "read"] * 2))
+
+
+class SlowSet(set):
+    """Leaves time between a lookup and what the caller does next, so that threads overlap there every time."""
+
+    def __contains__(self, item):
+        found = super().__contains__(item)
+        time.sleep(0.2)
+        return found
+
+
+class ApprovalsFromThreads(unittest.TestCase):
+    def test_two_threads_finish_a_ticket_once(self):
+        saver, start = InMemorySaver(), threading.Barrier(2)
+        waiting = {"policy": "auditors", "section": 1, **AUDIT}
+        asyncio.run(builder.compile(saver).ainvoke(waiting, thread("ticket")))
+        take_events()
+
+        def approve(_):
+            start.wait(timeout=10)
+            try:
+                return asyncio.run(from_graph.resume("ticket", "auditors", True))
+            except ValueError as exc:
+                return exc
+
+        with (
+            patch.object(from_graph, "checkpointer", saver), patch.object(from_graph, "_resuming", SlowSet()),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            results = list(pool.map(approve, range(2)))
+        self.assertEqual({type(result) for result in results}, {str, ValueError})
+        self.assertIn(data.GUIDES["audit"][0], results)
+        self.assertEqual(names(take_events()), ["request", "approved", "read"])
 
 
 class PackagedGraph(GuidesCase):

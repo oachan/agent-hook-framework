@@ -5,6 +5,7 @@ answer requests, let the Worker set ``checkpointer`` to a durable one and mount 
 The model then gets a ticket, and the application finishes that graph with ``resume()``, outside the agent's run.
 """
 
+import threading
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 from uuid import uuid4
@@ -21,6 +22,7 @@ from .native_graph import builder
 PAUSING_NODES = ["ask"]
 checkpointer: Any = None  # Set by the Worker's application. In-memory ones lose every ticket on a restart.
 _resuming: set[str] = set()
+_resuming_lock = threading.Lock()  # Threads may resume too. Never held while a graph runs.
 
 
 @agent.tool("read_guide_with_graph")
@@ -67,9 +69,10 @@ async def resume(ticket: str, policy_ref: str, approved: bool) -> str:
     """
     if type(approved) is not bool:  # The graph only asks whether the value is true, and the text "false" is.
         raise TypeError("approved must be True or False")
-    if ticket in _resuming:
-        raise ValueError("The ticket is being finished")
-    _resuming.add(ticket)
+    with _resuming_lock:
+        if ticket in _resuming:
+            raise ValueError("The ticket is being finished")
+        _resuming.add(ticket)
     try:
         graph, config = builder.compile(checkpointer), {"configurable": {"thread_id": ticket}}
         state = await graph.aget_state(config)
@@ -80,7 +83,8 @@ async def resume(ticket: str, policy_ref: str, approved: bool) -> str:
             raise ValueError("The ticket is already finished")
         return _answer(await graph.ainvoke(Command(resume=approved), config), state.values["name"])
     finally:
-        _resuming.discard(ticket)
+        with _resuming_lock:
+            _resuming.discard(ticket)
 
 
 def guides(policy_ref: str, *, resumable: bool = False) -> Capability:
