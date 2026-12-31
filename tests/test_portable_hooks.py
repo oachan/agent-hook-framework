@@ -242,6 +242,9 @@ class Redaction(unittest.TestCase):
             ({"type": "json", "content": [record]}, {"type": "json", "content": [hidden]}),
             ({"type": "customer", **record}, {"type": "customer", **hidden}),
             (record, hidden),
+            *(({"type": kind, **record}, {"type": kind, **hidden}) for kind in ("phone_call", "input_form", "document")),
+            ({"type": "document", "content": [{"type": "phone_call", **record}]},
+             {"type": "document", "content": [{"type": "phone_call", **hidden}]}),
             ({"type": {mail: mail}}, {"type": {label: label}}),
             ({"type": "tool_result", "tool_use_id": mail, "content": [record]},
              {"type": "tool_result", "tool_use_id": mail, "content": [hidden]}),
@@ -258,6 +261,19 @@ class Redaction(unittest.TestCase):
         for block in ({"type": "text", "text": "a", **fields}, {"type": "tool_use", "extras": fields}):
             self.assertEqual(redaction.redact_content([block]), [block])
 
+    def test_split_text_is_found_in_every_form(self):
+        label = "[REDACTED_EMAIL]"
+        for fields in ({"type": "input_text"}, {"type": "output_text"}, {}):
+            split = [{**fields, "text": "bob@"}, {**fields, "text": "example.com"}]
+            self.assertEqual(redaction.redact_content(split), [{**fields, "text": label}])
+        inner = json.dumps([{"type": "text", "text": "bob@"}, {"type": "text", "text": "example.com"}])
+        for blocks in (["result: ", inner], [inner, " end"], ["a ", inner, " end"]):
+            found = redaction.redact_content(blocks)
+            self.assertEqual(found[blocks.index(inner)], json.dumps([{"type": "text", "text": label}]))
+        # Records that only have a text among other fields are not merged.
+        records = [{"text": "bob@", "n": 1}, {"text": "example.com", "n": 2}]
+        self.assertEqual(redaction.redact_content(records), records)
+
     def test_merging_blocks_loses_no_entry(self):
         first, second, label = "probe@example.com", "other@example.com", "[REDACTED_EMAIL]"
 
@@ -268,6 +284,8 @@ class Redaction(unittest.TestCase):
             text("bob@exa", **{first: 1, "extras": {first: 1}}), text("mple.com", **{second: 2, "extras": {second: 2}}),
         ])
         self.assertEqual(merged, text(label, **{label: 1, f"{label}#2": 2, "extras": {label: 1, f"{label}#2": 2}}))
+        [merged] = redaction.redact_content([text("bob@exa", **{first: 1}), text("mple.com", **{second: None})])
+        self.assertEqual(merged, text(label, **{label: 1, f"{label}#2": None}))
         data = {first: 1, second: 2, "list": [{first: second, "n": {second: 3, first: 4}}], "a": "{"}
         for around in (["prefix "], ["prefix ", " suffix"], [json.dumps(data)]):
             blocks = redaction.redact_content([text(around[0]), text(json.dumps(data)), *map(text, around[1:])])

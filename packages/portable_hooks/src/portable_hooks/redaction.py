@@ -40,15 +40,25 @@ DEFAULT_KINDS = tuple(KINDS)
 SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
 MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
 _MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
-FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
-_FIELDS = FIXED | MEDIA | _MEDIA_DATA | {"text", "content", "extras", "name", "input", "output"}  # Never renamed.
+FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature"}
+_FIELDS = FIXED | MEDIA | _MEDIA_DATA | {"cache_control", "text", "content", "extras", "name", "input", "output"}  # Never renamed.
 CALLS = {"tool_use", "server_tool_use", "tool_call", "server_tool_call", "function_call"}  # Their name is a tool.
-# Any other block is plain data, where a field such as ``signature`` or ``id`` has no meaning to a provider.
-_PROTOCOL = re.compile(
-    r"text|text-plain|(?:in|out)put_\w+|refusal|document|search_result|non_standard|computer_screenshot"
-    r"|\w*call(?:_output)?|\w*tool_result",
-)
-_HOLDS_BLOCKS = re.compile(r"document|search_result|\w*call_output|\w*tool_result")
+# The types that providers and LangChain define. Any other block is plain data, such as a record of a "phone_call",
+# where a field like ``signature`` or ``id`` has no meaning to a provider.
+_TEXTS = {"text", "input_text", "output_text"}
+_RESULTS = {
+    "tool_result", "server_tool_result", "mcp_tool_result", "web_search_tool_result", "web_fetch_tool_result",
+    "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result",
+    "tool_search_tool_result", "function_call_output", "custom_tool_call_output", "computer_call_output",
+    "local_shell_call_output", "shell_call_output", "apply_patch_call_output",
+}
+_WITHOUT_IDS = {"document", "search_result"}  # Also natural names for plain records.
+_PROTOCOL = _TEXTS | _RESULTS | _WITHOUT_IDS | MEDIA | CALLS | {
+    "text-plain", "refusal", "non_standard", "input_image", "input_file", "input_video", "output_audio", "mcp_tool_use",
+    "invalid_tool_call", "custom_tool_call", "web_search_call", "file_search_call", "computer_call", "mcp_call",
+    "code_interpreter_call", "image_generation_call", "local_shell_call", "shell_call", "apply_patch_call",
+    "tool_search_call", "computer_screenshot",
+}
 _OPAQUE = re.compile(r"[A-Za-z0-9+/=_.:-]{32,}")  # A provider's signature, unlike a name or an address.
 # In valid JSON: a string, with the colon after a key, a bracket, or a number.
 _JSON_TOKEN = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:)?|[{}]|-?\d[\d.eE+-]*')
@@ -86,7 +96,7 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
     if isinstance(value, str):
         if value.lstrip()[:1] in ("{", "[", '"'):
             try:
-                data = json.loads(value, object_pairs_hook=_keep_repeated, parse_float=_Float)
+                data = _read_json(value)
                 changed = redact(data, kinds, patterns)
                 start, end = len(value) - len(value.lstrip()), len(value.rstrip())
                 return value if changed == data else value[:start] + _write_json(changed) + value[end:]
@@ -164,7 +174,7 @@ def redact_message(
 
 def holds_blocks(kind: Any) -> bool:
     """Whether the ``content`` list of a block of this type holds more blocks. In other data it is only a field."""
-    return isinstance(kind, str) and _HOLDS_BLOCKS.fullmatch(kind) is not None
+    return isinstance(kind, str) and kind in _RESULTS | _WITHOUT_IDS
 
 
 def _fixed(key: Any, item: Any) -> bool:
@@ -180,12 +190,13 @@ def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None)
         return redact(block, kinds, patterns)
     if kind in SIGNED:
         return block
-    media, call = kind in MEDIA, kind in CALLS
-    if not (media or call or _PROTOCOL.fullmatch(kind)):
+    if kind not in _PROTOCOL:
         return redact(block, kinds, patterns)
+    media, call = kind in MEDIA, kind in CALLS
     result = {}
     for key, item in block.items():
-        if _fixed(key, item) or call and key == "name" or media and key in _MEDIA_DATA and isinstance(item, str):
+        kept = kind not in _WITHOUT_IDS and _fixed(key, item) or call and key == "name"
+        if kept or media and key in _MEDIA_DATA and isinstance(item, str):
             result[key] = item
         elif key == "content" and holds_blocks(kind):
             result[key] = redact_content(item, kinds, patterns)
@@ -222,7 +233,9 @@ def redact_raw_calls(call: Any, kinds: Sequence[str], patterns: Mapping[str, str
 
 def _text(block: Any) -> str | None:
     if isinstance(block, dict):
-        block = block.get("text") if block.get("type") == "text" else None
+        kind = block.get("type")
+        known = isinstance(kind, str) and kind in _TEXTS or block.keys() == {"text"}  # Bedrock gives no type.
+        block = block.get("text") if known else None
     return block if isinstance(block, str) else None
 
 
@@ -269,7 +282,10 @@ def _redact_run(
     for text in texts:
         start = edges[-1]
         if _is_json(text):
-            values += [(start + first, start + last, new) for first, last, new in _json_changes(text, kinds, patterns)]
+            changes, alone = _json_changes(text, kinds, patterns), redact(text, kinds, patterns)
+            if _read_json(_replace(text, changes, 0, len(text))) != _read_json(alone):
+                changes = [(0, len(text), alone)]  # Its data holds split text itself, so strings were merged in it.
+            values += [(start + first, start + last, new) for first, last, new in changes]
         else:
             spans += [(start + first, start + last, name) for first, last, name in _spans(text, kinds, patterns)]
         edges.append(start + len(text))
@@ -308,7 +324,11 @@ def _json_changes(text: str, kinds: Sequence[str], patterns: Mapping[str, str] |
             data = json.loads(token[0], parse_float=_Float)
             if (changed := redact(data, kinds, patterns)) != data:
                 changes.append((*token.span(), _write_json(changed)))
-    return changes
+    return sorted(changes)
+
+
+def _read_json(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_keep_repeated, parse_float=_Float)
 
 
 def _replacements(
@@ -330,29 +350,32 @@ def _replacements(
 
 
 def _merge(blocks: list[Any], text: str) -> dict[str, Any]:
-    merged: dict[str, Any] = {"type": "text"}
+    fields = [block if isinstance(block, dict) else {"type": "text"} for block in blocks]
+    return {**_merge_fields(fields), "text": text}
+
+
+def _merge_fields(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """The last value of a field counts, but lists are joined, and no entry whose key was redacted is lost."""
+    merged: dict[str, Any] = {}
+    counts: dict[str, int] = {}
+    taken = {key for block in blocks for key in block}
     for block in blocks:
-        _add_fields(merged, block if isinstance(block, dict) else {})
-    return {**merged, "text": text}
-
-
-def _add_fields(merged: dict[str, Any], block: Mapping[str, Any]) -> None:
-    for key, item in block.items():
-        old = merged.get(key)
-        if item is None and key in merged:
-            continue
-        if isinstance(item, list) and isinstance(old, list):  # Such as citations.
-            merged[key] = old + item
-        elif key == "extras" and isinstance(item, dict) and isinstance(old, dict):
-            merged[key] = dict(old)
-            _add_fields(merged[key], item)
-        else:
-            if key in merged and isinstance(key, str) and _LABEL.match(key):  # Two keys that differed before redaction.
-                base, number = _LABEL.match(key)[0], 2
-                while f"{base}#{number}" in merged or f"{base}#{number}" in block:
-                    number += 1
-                key = f"{base}#{number}"
+        for key, item in block.items():
+            old = merged.get(key)
+            if key in merged and isinstance(key, str) and (label := _LABEL.match(key)):
+                base = label[0]
+                while key in taken:
+                    counts[base] = counts.get(base, 1) + 1
+                    key = f"{base}#{counts[base]}"
+                taken.add(key)
+            elif isinstance(item, list) and isinstance(old, list):  # Such as citations.
+                item = old + item
+            elif key == "extras" and isinstance(item, dict) and isinstance(old, dict):
+                item = _merge_fields([old, item])
+            elif item is None and key in merged:
+                continue
             merged[key] = item
+    return merged
 
 
 class _Float(float):
