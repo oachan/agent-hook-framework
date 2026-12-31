@@ -243,6 +243,7 @@ class Redaction(unittest.TestCase):
             ({"type": "customer", **record}, {"type": "customer", **hidden}),
             (record, hidden),
             *(({"type": kind, **record}, {"type": kind, **hidden}) for kind in ("phone_call", "input_form", "document")),
+            ({"type": "document", "extras": {"id": mail}}, {"type": "document", "extras": {"id": label}}),
             ({"type": "document", "content": [{"type": "phone_call", **record}]},
              {"type": "document", "content": [{"type": "phone_call", **hidden}]}),
             ({"type": {mail: mail}}, {"type": {label: label}}),
@@ -270,9 +271,24 @@ class Redaction(unittest.TestCase):
         for blocks in (["result: ", inner], [inner, " end"], ["a ", inner, " end"]):
             found = redaction.redact_content(blocks)
             self.assertEqual(found[blocks.index(inner)], json.dumps([{"type": "text", "text": label}]))
-        # Records that only have a text among other fields are not merged.
-        records = [{"text": "bob@", "n": 1}, {"text": "example.com", "n": 2}]
-        self.assertEqual(redaction.redact_content(records), records)
+        # Records in plain data stay separate, whatever they look like.
+        for fields in ({}, {"type": "output_text"}, {"n": 1}):
+            comments = [{**fields, "text": text} for text in ("bob@example.com", "paid 300", "amy@example.com")]
+            hidden = [{**fields, "text": text} for text in (label, "paid 300", label)]
+            self.assertEqual(redact({"comments": comments}), {"comments": hidden})
+            self.assertEqual(json.loads(redaction.redact_content(["a ", json.dumps(comments)])[1]), hidden)
+        data = json.dumps({"r": [{"type": "text", "text": "bob@"}, {"type": "text", "text": "example.com"}], "keep": "data"})
+        self.assertEqual(redaction.redact_content(["a ", data])[1], redact(data))
+
+    def test_json_beside_other_text_may_be_nested_deeply(self):
+        deep = '{"a":' * 600 + "4111111111111111" + "}" * 600
+        self.assertNotIn("4111111111111111", str(redaction.redact_content([deep, "x"])))
+        text = "bob@example.com"
+        for _ in range(10):
+            text = json.dumps([{"type": "text", "text": text}, {"type": "text", "text": "x"}])
+        started = time.perf_counter()
+        self.assertNotIn("bob@example.com", str(redaction.redact_content([text, "x"])))
+        self.assertLess(time.perf_counter() - started, 5)
 
     def test_merging_blocks_loses_no_entry(self):
         first, second, label = "probe@example.com", "other@example.com", "[REDACTED_EMAIL]"

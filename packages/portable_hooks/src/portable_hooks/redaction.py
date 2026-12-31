@@ -192,10 +192,10 @@ def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None)
         return block
     if kind not in _PROTOCOL:
         return redact(block, kinds, patterns)
-    media, call = kind in MEDIA, kind in CALLS
+    media, call, with_ids = kind in MEDIA, kind in CALLS, kind not in _WITHOUT_IDS
     result = {}
     for key, item in block.items():
-        kept = kind not in _WITHOUT_IDS and _fixed(key, item) or call and key == "name"
+        kept = key == "type" or with_ids and _fixed(key, item) or call and key == "name"
         if kept or media and key in _MEDIA_DATA and isinstance(item, str):
             result[key] = item
         elif key == "content" and holds_blocks(kind):
@@ -203,7 +203,7 @@ def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None)
         elif key == "extras" and isinstance(item, dict):  # Where LangChain keeps a provider's own fields.
             names = _names(item, kinds, patterns)
             result[key] = {
-                name if name in FIXED else names[name]: value if _fixed(name, value) else redact(value, kinds, patterns)
+                name if name in FIXED else names[name]: value if with_ids and _fixed(name, value) else redact(value, kinds, patterns)
                 for name, value in item.items()
             }
         elif media and key in MEDIA | {"source"} and isinstance(item, dict):
@@ -231,10 +231,12 @@ def redact_raw_calls(call: Any, kinds: Sequence[str], patterns: Mapping[str, str
     }
 
 
-def _text(block: Any) -> str | None:
+def _text(block: Any, in_content: bool = False) -> str | None:
+    """Return the text of a text block. In plain data only ``type: text`` counts, since records may look like the rest."""
     if isinstance(block, dict):
-        kind = block.get("type")
-        known = isinstance(kind, str) and kind in _TEXTS or block.keys() == {"text"}  # Bedrock gives no type.
+        known = block.get("type") == "text" or in_content and (
+            block.get("type") in ("input_text", "output_text") or block.keys() == {"text"}  # Bedrock gives no type.
+        )
         block = block.get("text") if known else None
     return block if isinstance(block, str) else None
 
@@ -256,7 +258,7 @@ def _redact_blocks(
     result: list[Any] = []
     run: list[Any] = []
     for block in blocks:
-        if _text(block) is None:
+        if _text(block, redact_one is _block) is None:
             result += _redact_run(run, redact_one, kinds, patterns)
             run = []
             result.append(redact_one(block, kinds, patterns))
@@ -272,19 +274,22 @@ def _redact_run(
     blocks = [redact_one(block, kinds, patterns) for block in run]
     if len(run) < 2:
         return blocks
-    texts = [_text(block) or "" for block in run]
+    texts = [_text(block, redact_one is _block) or "" for block in run]
     whole = "".join(texts)
     if _is_json(whole):
         changed = redact(whole, kinds, patterns)
         return blocks if changed == whole else [_merge(blocks, changed)]
     # Matches that are visible in one block alone count too, and so do those in the data of a block that is JSON.
     spans, values, edges = _spans(whole, kinds, patterns), [], [0]
-    for text in texts:
+    for text, block in zip(texts, blocks):
         start = edges[-1]
         if _is_json(text):
-            changes, alone = _json_changes(text, kinds, patterns), redact(text, kinds, patterns)
-            if _read_json(_replace(text, changes, 0, len(text))) != _read_json(alone):
-                changes = [(0, len(text), alone)]  # Its data holds split text itself, so strings were merged in it.
+            changes, alone = _json_changes(text, kinds, patterns), _text(block, redact_one is _block) or ""
+            if not _same_json(_replace(text, changes, 0, len(text)), alone):
+                # Its data holds split text itself, which was joined there. Matches in the block are covered by that.
+                changes = [(0, len(text), alone)]
+                end = start + len(text)
+                spans = [span for span in spans if not (start <= span[0] and span[1] <= end)]
             values += [(start + first, start + last, new) for first, last, new in changes]
         else:
             spans += [(start + first, start + last, name) for first, last, name in _spans(text, kinds, patterns)]
@@ -325,6 +330,13 @@ def _json_changes(text: str, kinds: Sequence[str], patterns: Mapping[str, str] |
             if (changed := redact(data, kinds, patterns)) != data:
                 changes.append((*token.span(), _write_json(changed)))
     return sorted(changes)
+
+
+def _same_json(text: str, other: str) -> bool:
+    try:
+        return _read_json(text) == _read_json(other)
+    except (ValueError, RecursionError):  # Nested too deeply: the block was checked as text, and its values one by one.
+        return True
 
 
 def _read_json(text: str) -> Any:

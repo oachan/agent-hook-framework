@@ -98,7 +98,7 @@ class PortableHooks(PortabilityRuntimeCase):
                 self.assertEqual((requests, paid), await self.on_langchain(task, middleware))
                 self.assertEqual(len(requests), 4)
                 self.assertEqual(paid, [50] if name in ("rules", "all") else [50, 500])
-                text = str(requests)
+                text = str(requests).replace(task.split(":")[0], "")  # A random key may hold the same digits.
                 self.assertEqual("bob@example.com" in text or "4111" in text or "0912" in text, name not in ("redaction", "all"))
                 last = requests[-1]
                 if name in ("clearing", "all"):
