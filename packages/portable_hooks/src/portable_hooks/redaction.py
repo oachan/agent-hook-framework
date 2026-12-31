@@ -20,12 +20,14 @@ def _taiwan_id(text: str) -> bool:
 
 
 # Letters and digits around a match are excluded explicitly: \b treats a Chinese character as part of the word.
-# The end of an escape such as \n or \u8a71 is a boundary too, for JSON inside other text.
-_ESCAPED = r"(?<=\\[nrtbf])|(?<=\\u[0-9a-fA-F]{4})"
+# The end of an escape such as \n, \xa0, or \u8a71 is a boundary too, for JSON and Python objects written as text.
+_ESCAPED = r"(?<=\\[nrtbf])|(?<=\\x[0-9a-fA-F]{2})|(?<=\\u[0-9a-fA-F]{4})|(?<=\\U[0-9a-fA-F]{8})"
+# Any other backslash is only a character, as in DOMAIN\user or DOMAIN\u1234@example.com.
+_BACKSLASH = r"(?<=\\)(?!(?:[nrtbf]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})(?!@))"
 _START, _END = rf"(?:(?<![A-Za-z0-9])|{_ESCAPED})", r"(?![A-Za-z0-9])"
 KINDS: dict[str, tuple[re.Pattern[str], Callable[[str], bool] | None]] = {
     "email": (
-        re.compile(rf"(?:(?<![A-Za-z0-9._%+\\-])|{_ESCAPED})[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{{2,}}"), None,
+        re.compile(rf"(?:(?<![A-Za-z0-9._%+\\-])|{_ESCAPED}|{_BACKSLASH})[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{{2,}}"), None,
     ),
     "credit_card": (
         re.compile(_START + r"(?:[2-6]\d{3}(?:[ -]?\d{4}){3}|3[47]\d{2}[ -]?\d{6}[ -]?\d{5})" + _END), _luhn,

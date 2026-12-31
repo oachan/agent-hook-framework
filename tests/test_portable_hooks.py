@@ -217,6 +217,23 @@ class Redaction(unittest.TestCase):
             with self.subTest(kinds=kinds, patterns=patterns), self.assertRaises(ValueError):
                 redaction.check_settings(kinds, patterns)
 
+    def test_data_after_an_escape_or_a_backslash_is_found(self):
+        samples = {"probe@example.com": "EMAIL", "4111111111111111": "CREDIT_CARD", "A123456789": "TW_ID", "0912345678": "TW_MOBILE"}
+        for sample, kind in samples.items():
+            for before in ("\n", "\t", "\x1f", "\xa0", "\u200b", "信箱", "\U0001f600", "\\"):
+                written = [
+                    str({"value": before + sample}), str([(before + sample).encode()]), ascii(before + sample),
+                    "text " + json.dumps(before + sample), "text " + json.dumps(str({"value": before + sample})),
+                ]
+                for text in written:
+                    with self.subTest(text=text):
+                        self.assertEqual(redact(text), text.replace(sample, f"[REDACTED_{kind}]"))
+        self.assertEqual(redact(r"CORP\probe@example.com"), r"CORP\[REDACTED_EMAIL]")
+        self.assertEqual(redact(r"CORP\u1234@example.com"), r"CORP\[REDACTED_EMAIL]")
+        self.assertEqual(redact(r"CORP\xavier@example.com"), r"CORP\[REDACTED_EMAIL]")
+        # This may be a line break, so its letter stays.
+        self.assertEqual(redact(r"CORP\nancy@example.com"), r"CORP\n[REDACTED_EMAIL]")
+
     def test_keys_of_content_blocks_are_covered_too(self):
         mail = "bob@example.com"
         block = {"type": "text", "text": mail, mail: "ok", "amy@example.com": mail, "extras": {mail: mail, "id": mail}}

@@ -5,6 +5,7 @@ import json
 import os
 import unittest
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from types import SimpleNamespace
 from typing import Annotated, NamedTuple
@@ -201,6 +202,9 @@ class PortableHooks(PortabilityRuntimeCase):
 
         forms = {
             "text": lambda call_id: secret,
+            "object with a space that does not break": lambda call_id: {"mail": "\xa0" + secret, "at": datetime(2026, 1, 1)},
+            "bytes": lambda call_id: ("信箱" + secret).encode(),
+            "domain and name": lambda call_id: "CORP\\" + secret,
             "message": message,
             "list of messages": lambda call_id: [message(call_id)],
             "command": lambda call_id: Command(update={"messages": [message(call_id)], "note": secret}),
@@ -243,7 +247,8 @@ class PortableHooks(PortabilityRuntimeCase):
                     saved = [item for item in state["messages"] if not (item.type == "human" and item.text == task)]
                     self.assertNotIn(secret, str([item.model_dump() for item in saved]))
                     [result] = [item for item in saved if item.type == "tool"]
-                    self.assertEqual((result.content, result.tool_call_id), ("[REDACTED_EMAIL]", "c0"))
+                    self.assertEqual(result.tool_call_id, "c0")
+                    self.assertIn("[REDACTED_EMAIL]", result.content)
                     if "note" in state:
                         self.assertEqual(state["note"], secret)
 

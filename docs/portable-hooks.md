@@ -91,9 +91,11 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 - `PIIMiddleware` 抓不到緊接在中文後面的 Email，這裡可以。它也支援 IP、網址與 MAC 位址，這裡要自己加規則。
 - `ContextEditingMiddleware` 的清除結果相同。token 估算方式不同，所以觸發的時間點可能不同。這裡沒有提供清除工具參數與最少清除量。
 
-**存入狀態的內容只保證遮蔽訊息正文**，也就是工具結果的 `content`。以下內容即使出現在訊息裡，也可能以原文存入 LangChain 的狀態，附加欄位還可能送到模型。工具作者不能把個資放在這些地方：
+**存入狀態的內容只保證遮蔽訊息正文**，也就是工具結果的 `content`。以下內容可能以原文存入 LangChain 的狀態，附加欄位還可能送到模型。工具作者不能把個資放在這些地方：
 
 - `artifact`、`response_metadata`、`additional_kwargs`，以及自行加在訊息上的欄位。
+- 正文裡的圖片、檔案內容與推理區塊。
+- 使用者訊息與模型回覆。它們在狀態中是原文，送給模型時才遮蔽。`ToolStrategy` 的結構化輸出也是模型回覆，雖然 LangChain 會把它存成一則工具訊息。
 - `Command` 更新的其他狀態欄位，以及直接放在 `Send` 清單裡的字典。
 - 正文裡的識別欄位，例如區塊的 `id` 與 `tool_call_id`。
 - 正文區塊裡不是 JSON 資料的 Python 物件，例如 bytes、`Decimal` 與 `Enum`。整份正文是物件時，會先轉成文字再遮蔽。
