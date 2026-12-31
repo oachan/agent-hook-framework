@@ -124,20 +124,20 @@ asyncio.run(check())
 
 ## 能力相容性矩陣
 
-**已實測**指來源所列的本機實驗，**推論**指依現有行為推估的移植條件，**未確認**表示仍缺平台保證或完整驗證。沒有一列代表正式平台已通過測試。
+同一列可分別標示已驗證的行為與待確認的條件。**已實測**只涵蓋來源所列的本機實驗情境，**推論**指依現有行為推估的移植條件，**未確認**表示仍缺平台保證或完整驗證。沒有一列代表正式平台已通過測試。
 
 | 能力 | 最低條件 | 條件不足時能保留什麼 | 依據 |
 | --- | --- | --- | --- |
 | 授權後查詢指引 | 自訂 Tool、可信身分與資料來源 | 可提供公開指引，缺身分就拒絕受限查詢 | 推論 [#6](https://github.com/oachan/agent-hook-framework/issues/6) |
-| Skills 目錄與按需讀取 | 能改系統提示、讀當輪工具並掛載讀取 Tool | 只供按名稱查詢，沒有自動目錄與讀取提示 | 推論 [#28](https://github.com/oachan/agent-hook-framework/issues/28)、[技能實驗](skills-experiment.md) |
+| Skills 目錄與按需讀取 | 能改系統提示、讀當輪工具並掛載讀取 Tool | 只供按名稱查詢，沒有自動目錄與讀取提示 | `agent.profile()` 已實測，與原生 Deep Agents 部分等價。跨框架移植未確認 [#28](https://github.com/oachan/agent-hook-framework/issues/28)、[技能實驗](skills-experiment.md) |
 | 動態提示、當輪訊息遮蔽 | 可讀所需欄位並寫回提示或訊息 | 唯讀只能觀察，無法阻止原文送給模型 | 已實測 [#22](https://github.com/oachan/agent-hook-framework/issues/22)、[跨框架對照](portable-hooks.md#行為與限制) |
 | 工具呼叫規則 | 能檢查最終參數並在執行前拒絕 | 可在自有 Tool 驗權，無法涵蓋繞過它的代管工具 | 已實測 [#22](https://github.com/oachan/agent-hook-framework/issues/22)、[工具規則](portable-hooks.md#行為與限制) |
 | MCP 工具 | 自訂 Tool、Client、Server 連線與授權 | 缺連線或權限就不能執行遠端操作，本機工具仍可獨立使用 | 已實測 [#17](https://github.com/oachan/agent-hook-framework/issues/17)、[Streamable HTTP 實驗](mcp.md) |
 | Backend 與共用資源 | 儲存、任務隔離、資源建立與釋放 | 可逐次建立資源，未確認隔離與回收前不跨任務共用 | 未確認 [#19](https://github.com/oachan/agent-hook-framework/issues/19)、[Backend](portability-inventory.md#backend) |
 | 模型在 Tool 參數寫摘要 | Tool 收摘要，Hook 讀歷史並裁切當輪訊息，無須另存摘要 | 模型可忽略提醒。不能改訊息時只能留下摘要，請求不會變短 | 已實測 [#8](https://github.com/oachan/agent-hook-framework/issues/8)、[工具觸發壓縮](portability-inventory.md#compaction) |
 | 自動摘要與壓縮 | 摘要模型、訊息改寫、保存摘要與截斷位置 | 可注入現成摘要，缺狀態時可能重複摘要 | 已實測 [#8](https://github.com/oachan/agent-hook-framework/issues/8)、[自動摘要](portability-inventory.md#summary) |
-| 跨任務記憶 | 持久儲存、可信的使用者或專案範圍 | 只能從本次任務歷史重建，不能承諾跨任務沿用 | 推論 [#19](https://github.com/oachan/agent-hook-framework/issues/19)、[記憶實驗](capability-experiments.md#memory) |
+| 跨任務記憶 | 持久儲存、可信的使用者或專案範圍 | 只能從本次任務歷史重建，不能承諾跨任務沿用 | 已實測以共用字典跨任務讀寫，依 Profile 設定隔離範圍。持久儲存與身分驗證未確認 [#19](https://github.com/oachan/agent-hook-framework/issues/19)、[記憶實驗](capability-experiments.md#memory) |
 | 單一 Tool 重試 | 在自有 Tool 內包裝重試，寫入須能安全重做 | 外層 Hook 看不到每次嘗試。無法安全重做時只呼叫一次，結果不明就先查證 | 已實測 [#8](https://github.com/oachan/agent-hook-framework/issues/8)、[多次呼叫](wrap-experiment.md#多次呼叫) |
-| 模型重試與備援 | 平台開放模型設定或允許包裝模型呼叫 | 只能沿用平台既有策略，無法自行指定重試或切換模型 | 未確認 [#8](https://github.com/oachan/agent-hook-framework/issues/8)、[模型封裝實驗](wrap-experiment.md#包住模型呼叫的-middleware) |
+| 模型重試與備援 | 平台開放模型設定或允許包裝模型呼叫 | 只能沿用平台既有策略，無法自行指定重試或切換模型 | 已實測在註冊的模型內重試與切換備援。平台是否允許自訂模型設定或包裝模型呼叫未確認 [#8](https://github.com/oachan/agent-hook-framework/issues/8)、[模型封裝實驗](wrap-experiment.md#包住模型呼叫的-middleware) |
 | 人工核准與 LangGraph 恢復 | 可信核准來源、持久 checkpoint、暫停與恢復入口 | 保留原 runtime，否則拒絕需要核准的操作，不能把等待當成功 | 推論 [#6](https://github.com/oachan/agent-hook-framework/issues/6) |
 | 子 Agent | 委派 Tool 與子 Agent 的執行環境 | 父層只能攔截委派與回傳，子層要另掛檢查 | 已實測 [#8](https://github.com/oachan/agent-hook-framework/issues/8)、[子 Agent 實驗](portability-inventory.md#subagent) |
