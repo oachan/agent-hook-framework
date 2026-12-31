@@ -102,9 +102,12 @@ class RedactMiddleware(_RequestMiddleware):
         """Redact one message or a list. Each keeps its form, since another graph may not use message objects."""
         if isinstance(value, Overwrite):
             return Overwrite(self._messages(value.value))
-        if isinstance(value, dict) and "__overwrite__" in (*value, value.get("type")):  # The same, as plain data.
-            key = "__overwrite__" if "__overwrite__" in value else "value"
-            return {**value, key: self._messages(value[key])}
+        if isinstance(value, dict):
+            # The same, as plain data. LangGraph checks in this order, and takes any other dictionary as a message.
+            if value.keys() == {"__overwrite__"}:
+                return {"__overwrite__": self._messages(value["__overwrite__"])}
+            if value.get("type") == "__overwrite__" and "value" in value:
+                return {"type": "__overwrite__", "value": self._messages(value["value"])}
         if isinstance(value, (list, tuple)) and not _is_pair(value):
             return _each(self._form, value)
         return self._form(value)

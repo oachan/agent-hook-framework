@@ -189,6 +189,15 @@ class PortableHooks(PortabilityRuntimeCase):
         def plain(call_id):
             return {"role": "tool", "content": secret, "tool_call_id": call_id}
 
+        def overwrite(value):
+            return Command(update=(("messages", value),))
+
+        def task_message():
+            return HumanMessage(task)
+
+        def call_message(call_id):
+            return AIMessage("", tool_calls=[runtime_app.call("find_contact", call_id, name="bob")])
+
         forms = {
             "text": lambda call_id: secret,
             "message": message,
@@ -202,6 +211,14 @@ class PortableHooks(PortabilityRuntimeCase):
             ),
             "pairs": lambda call_id: Command(update=(("messages", [plain(call_id)]), ("note", secret))),
             "object": lambda call_id: Command(update=Update([plain(call_id)], secret)),
+            # LangGraph takes the first as a message, and the others as messages that replace the state.
+            "message with a key like an overwrite": lambda call_id: Command(
+                update=(("messages", {**plain(call_id), "__overwrite__": "other"}),),
+            ),
+            "overwrite with two values": lambda call_id: overwrite(
+                {"type": "__overwrite__", "value": [task_message(), call_message(call_id), message(call_id)], "__overwrite__": "other"},
+            ),
+            "overwrite": lambda call_id: overwrite({"__overwrite__": [task_message(), call_message(call_id), message(call_id)]}),
         }
         for form, build in forms.items():
             def find_contact(name: str, tool_call_id: Annotated[str, InjectedToolCallId]):
