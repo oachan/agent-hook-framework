@@ -96,11 +96,12 @@ class PaymentGuard:
 | 拋出其他錯誤 | 不執行 | 以 `HookFailed` 結束 |
 
 - **順序很重要。** 第一個回應的 Hook 之後，其他 `before_tool` 不再執行。權限檢查要排在快取之前，否則會被跳過。
-- 回應仍會經過所有 `after_tool`，遮蔽與稽核照常運作。此時 `context.result_metadata["tool_executed"]` 是 `False`。稽核請寫在 `after_tool`，才不會漏記。
+- 拒絕與直接回應仍會經過 `after_tool`，此時 `context.result_metadata["tool_executed"]` 是 `False`。
+- **只靠 `after_tool` 會漏記。** 參數驗證失敗、Tool 拋出 `agent.ToolError` 以外的例外，或模型要求未掛載的工具時，都不會觸發 `after_tool`。稽核還要核對分派、驗證與步驟錯誤，見[工具呼叫對照](platform-hooks.md#本專案的執行與保存順序)。
 - Hook 執行時還沒有檢查模型給的參數，讀取前請自行確認。
 - 結果只能是可轉成 JSON 的資料。
 - 保存的對話不會標示 Tool 沒有執行。
-- `after_tool` 執行時副作用已經發生，在那裡拋出任何錯誤都會結束任務。
+- 若 Tool 已執行，`after_tool` 無法撤銷已發生的副作用。在這個掛點拋出錯誤會結束任務。
 
 ## 分開每次任務的資料
 
