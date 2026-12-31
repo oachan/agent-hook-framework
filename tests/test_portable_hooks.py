@@ -264,13 +264,18 @@ class Clearing(unittest.TestCase):
         for kind in ("image", "image_url", "input_image", "audio", "file", "input_file", "media", "reasoning", "thinking", "tool_use"):
             with self.subTest(kind=kind):
                 self.assertEqual(size([{"type": kind, "text": long, "data": long}]), 0)
-        self.assertEqual(size([{"type": "document", "source": {"type": "base64", "data": long}}]), 0)
+        for block in (
+            {"type": "document", "source": {"type": "base64", "data": long}},
+            {"type": "document", "source": {"type": "content", "content": [image]}},
+            {"type": "non_standard", "value": image}, {"type": "text-plain", "base64": long},
+        ):
+            self.assertEqual(size([block]), 0)
         self.assertLess(size([{"type": "tool_result", "tool_use_id": "c", "content": [image]}]), 100)
         for block in (
             {"type": "text", "text": long}, {"type": "output_text", "text": long}, {"text": long}, long,
             {"type": "json", "json": {"k": long}}, {"type": "json", "text": "x", "json": {"k": long}}, {"k": long},
             {"text": "x", "data": {"k": long}}, {"type": "json", "json": [{"type": "file", "name": long}]},
-            {"type": "document", "source": {"type": "text", "data": long}},
+            {"type": "document", "source": {"type": "text", "data": long}}, {"type": "text-plain", "text": long},
             {"type": "tool_result", "tool_use_id": "c", "content": [{"type": "text", "text": long}, image]},
             {"type": "server_tool_use", "id": "c", "name": "search", "input": {"q": long}},
         ):

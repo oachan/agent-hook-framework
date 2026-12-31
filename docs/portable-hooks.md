@@ -83,8 +83,8 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 
 - `agent.profile()` 會把工具結果轉成文字，所以其中的圖片資料也會檢查。LangChain 的圖片區塊保持原樣。
 - `agent.profile()` 保存的紀錄中，只有工具結果是遮蔽後的內容。任務原文，以及模型回覆和其中的工具參數，都以原樣保存。LangChain 的工具結果同樣在遮蔽後才存入狀態，包括單筆訊息、`Command`，以及兩者組成的清單。
-- LangChain 的 `Command` 只遮蔽 `messages` 裡的訊息，以及用 `Send` 交給其他節點的 `messages`。其中字典或文字格式的訊息會轉成訊息物件。其他狀態欄位與控制資訊保持原樣。
-- LangChain 工具結果的 `artifact` 不會送到模型，但會存入狀態，所以也會遮蔽。只處理純資料與 `Document`，自訂物件保持原樣。
+- LangChain 的 `Command` 只遮蔽 `messages` 裡的訊息，以及用 `Send` 交給其他節點的 `messages`。訊息維持原本的格式。工具內的 Agent 以 `Command.PARENT` 交接時也一樣。其他狀態欄位與控制資訊保持原樣。
+- LangChain 工具結果的 `artifact` 不會送到模型，但會存入狀態，所以也會遮蔽。處理的範圍是純資料，以及其中的 `Document` 與 LangChain 訊息。自訂物件保持原樣，tuple 會變成 list。
 - 動態提示詞的 `model` 條件，在 `agent.profile()` 比對註冊名稱（例如 `default`），在 LangChain 比對供應商的模型名稱。兩邊名稱不同時，要各自設定。LangChain 的模型沒有提供名稱時會拋出 `NotSupported`。
 
 與 LangChain 內建 middleware 的差異：
@@ -98,7 +98,7 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 - 模型看不到遮蔽前的內容，所以無法把原始 Email 或卡號填進工具參數。
 - `ToolRulesHook` 檢查的是當下的參數，要放在會修改參數的 Hook 後面，否則改寫後的參數不會再檢查。規則裡的參數沒有提供或型別不對時，一律拒絕。`one_of` 只接受文字、數字、布林與 `None`，型別也要相同，例如 `1` 不等於 `1.0`。
 - Hook 出錯時，平台可能選擇放行。權限仍要由工具或後端把關。
-- token 數由文字、結構化內容與工具參數估算，不含圖片、錄音、檔案、推理內容、system prompt 與工具定義。是否計入由區塊的類型決定。
+- token 數由文字、結構化內容與工具參數估算，不含圖片、錄音、檔案、推理內容、system prompt 與工具定義。是否計入由區塊的類型決定，沒有標示類型的圖片會當成結構化內容計入。
 - 只有能確認對應到單一呼叫的工具結果才會清除。識別是空的、找不到呼叫，或在同一輪重複時，結果會保留。不同輪可以使用相同的識別。
 
 ## 重跑驗證

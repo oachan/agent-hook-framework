@@ -131,7 +131,7 @@ def redact_message(
         changed["name"] = None
     if message.get("additional_kwargs"):
         changed["additional_kwargs"] = {
-            key: _raw_call(item, kinds, patterns) if key in ("tool_calls", "function_call")
+            key: redact_raw_calls(item, kinds, patterns) if key in ("tool_calls", "function_call")
             else item if _PROTOCOL_KEY.search(key) else redact(item, kinds, patterns)
             for key, item in message["additional_kwargs"].items()
         }
@@ -166,15 +166,15 @@ def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None)
     return result
 
 
-def _raw_call(call: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
+def redact_raw_calls(call: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
     """Redact the arguments of tool calls in the provider's own form: a list, one call, or its ``function`` part."""
     if isinstance(call, list):
-        return [_raw_call(item, kinds, patterns) for item in call]
+        return [redact_raw_calls(item, kinds, patterns) for item in call]
     if not isinstance(call, dict):
         return redact(call, kinds, patterns)
     return {
         key: item if key in _FIXED or key in ("name", "index")
-        else _raw_call(item, kinds, patterns) if key == "function" else redact(item, kinds, patterns)
+        else redact_raw_calls(item, kinds, patterns) if key == "function" else redact(item, kinds, patterns)
         for key, item in call.items()
     }
 

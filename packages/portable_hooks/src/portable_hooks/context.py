@@ -8,10 +8,10 @@ from typing import Any
 from .redaction import CALLS, MEDIA, SIGNED
 
 CLEARED = "[cleared]"
-_TEXT = {"text", "input_text", "output_text"}
+_TEXT = {"text", "text-plain", "input_text", "output_text"}
 # Calls that the platform runs are in ``tool_calls`` and counted there. Those that the provider runs are only blocks.
 _NOT_COUNTED = MEDIA | SIGNED | (CALLS - {"server_tool_use", "server_tool_call"}) | {
-    "input_image", "input_file", "input_video", "output_audio", "image_generation_call", "media",
+    "input_image", "input_file", "input_video", "output_audio", "image_generation_call", "computer_screenshot", "media",
 }
 
 
@@ -86,9 +86,14 @@ def _counted(content: Any) -> list[str]:
             return []
         if kind in _TEXT and isinstance(content.get("text"), str):
             return [content["text"]]
+        if kind == "text-plain":
+            return []  # A text file, by its data or address.
+        if kind == "non_standard":  # Where LangChain keeps a provider's own block.
+            return _counted(content.get("value"))
         source = content.get("source")
-        if kind == "document" and isinstance(source, dict) and source.get("type") not in ("text", "content"):
-            return []  # A file, by its data or address.
+        if kind == "document" and isinstance(source, dict):
+            # Its text is in one of these fields. Otherwise it is a file, by its data or address.
+            return _counted(source.get({"text": "data", "content": "content"}.get(source.get("type"))))
         if isinstance(content.get("content"), list):  # A tool result inside a message may hold images too.
             rest = {key: item for key, item in content.items() if key != "content"}
             return [_json(rest), *_counted(content["content"])]

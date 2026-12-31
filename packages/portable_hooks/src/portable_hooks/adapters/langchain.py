@@ -10,7 +10,8 @@ from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.documents import Document
-from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage, convert_to_messages
+from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
+from langgraph.errors import ParentCommand
 from langgraph.types import Command, Overwrite, Send
 
 from .. import context, prompt, redaction, tool_rules
@@ -43,10 +44,21 @@ class RedactMiddleware(_RequestMiddleware):
         return request.override(messages=[self._message(message) for message in request.messages])
 
     def wrap_tool_call(self, request, handler):
-        return self._result(handler(request))
+        try:
+            return self._result(handler(request))
+        except ParentCommand as exc:
+            raise self._handoff(exc)
 
     async def awrap_tool_call(self, request, handler):
-        return self._result(await handler(request))
+        try:
+            return self._result(await handler(request))
+        except ParentCommand as exc:
+            raise self._handoff(exc)
+
+    def _handoff(self, exc):
+        """An agent that runs inside the tool hands a ``Command`` to this one by raising it."""
+        exc.args = (self._result(exc.args[0]), *exc.args[1:])
+        return exc
 
     def _result(self, result):
         """Redact every message that a tool call saves: a message, a ``Command``, or a list of them."""
@@ -54,15 +66,19 @@ class RedactMiddleware(_RequestMiddleware):
             return [self._result(item) for item in result]
         if isinstance(result, Command):
             goto = result.goto
-            goto = type(goto)(map(self._send, goto)) if isinstance(goto, (list, tuple)) else self._send(goto)
+            goto = _each(self._send, goto) if isinstance(goto, (list, tuple)) else self._send(goto)
             return replace(result, update=self._update(result.update), goto=goto)
-        return self._messages(result)
+        return self._form(result)
 
     def _send(self, target):
         """Redact the messages that a ``Send`` hands to another node, which may save them as its own."""
-        if isinstance(target, Send) and not isinstance(target.arg, (list, tuple)):
-            target = copy.copy(target)
-            target.arg = self._message(target.arg) if isinstance(target.arg, BaseMessage) else self._update(target.arg)
+        if not isinstance(target, Send):
+            return target
+        target = copy.copy(target)
+        if isinstance(target.arg, (list, tuple)):
+            target.arg = [self._saved(item) if isinstance(item, BaseMessage) else item for item in target.arg]
+        else:
+            target.arg = self._saved(target.arg) if isinstance(target.arg, BaseMessage) else self._update(target.arg)
         return target
 
     def _update(self, update):
@@ -81,34 +97,82 @@ class RedactMiddleware(_RequestMiddleware):
         return update
 
     def _messages(self, value):
-        """Redact one message or a list, in any form that LangChain turns into messages, such as a dictionary."""
-        if value is None:
-            return None
+        """Redact one message or a list. Each keeps its form, since another graph may not use message objects."""
         if isinstance(value, Overwrite):
             return Overwrite(self._messages(value.value))
         if isinstance(value, dict) and "__overwrite__" in (*value, value.get("type")):  # The same, as plain data.
             key = "__overwrite__" if "__overwrite__" in value else "value"
             return {**value, key: self._messages(value[key])}
-        if isinstance(value, list):
-            return [self._message(message) for message in convert_to_messages(value)]
-        return self._message(convert_to_messages([value])[0])
+        if isinstance(value, (list, tuple)) and not _is_pair(value):
+            return _each(self._form, value)
+        return self._form(value)
+
+    def _form(self, message):
+        if isinstance(message, BaseMessage):
+            return self._saved(message)
+        if isinstance(message, dict) and ("role" in message or "type" in message):
+            return self._dictionary(message, message.get("role", message.get("type")))
+        if _is_pair(message):
+            return message[0], redaction.redact_content(message[1], *self._settings)
+        return self._data(message)
+
+    def _dictionary(self, message, kind):
+        """Redact a message written as ``{"role", "content"}``, ``{"type", "content"}``, or ``{"type", "data"}``."""
+        result = {}
+        for key, item in message.items():
+            if key in ("role", "type", "id", "tool_call_id"):
+                result[key] = item
+            elif key == "name":
+                if kind == "tool" or self._data(item) == item:  # An author's name that is personal data is left out.
+                    result[key] = item
+            elif key == "data" and isinstance(item, dict):
+                result[key] = self._dictionary(item, kind)
+            elif key == "content":
+                result[key] = redaction.redact_content(item, *self._settings)
+            elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
+                result[key] = redaction.redact_raw_calls(item, *self._settings)
+            elif key == "additional_kwargs" and isinstance(item, dict):
+                result[key] = redaction.redact_message({key: item}, *self._settings).get(key, item)
+            else:
+                result[key] = self._data(item)
+        return result
+
+    def _saved(self, message):
+        """Redact a message for the state, which keeps fields that the model does not see."""
+        message = self._message(message)
+        if not isinstance(message, ToolMessage):
+            return message
+        fields = {name: getattr(message, name) for name in ("artifact", "response_metadata", *(message.model_extra or ()))}
+        return message.model_copy(update=self._data(fields))
 
     def _message(self, message):
         shown = message.model_dump(exclude={"artifact"})
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
-        changed = redaction.redact_message(shown, *self._settings)
-        if getattr(message, "artifact", None) is not None:  # The model does not see it, but the state keeps it.
-            changed["artifact"] = self._artifact(message.artifact)
-        return message.model_copy(update=changed)
+        return message.model_copy(update=redaction.redact_message(shown, *self._settings))
 
-    def _artifact(self, value):
-        if isinstance(value, Document):  # What a retriever returns.
-            fields = {"page_content": value.page_content, "metadata": value.metadata}
-            return value.model_copy(update=redaction.redact(fields, *self._settings))
-        if isinstance(value, (list, tuple)) and any(isinstance(item, Document) for item in value):
-            return [self._artifact(item) for item in value]
-        return redaction.redact(value, *self._settings)
+    def _data(self, value):
+        """Redact plain data, and the documents and messages in it, such as what a retriever or another agent returns."""
+        return self._objects(redaction.redact(value, *self._settings))
+
+    def _objects(self, value):
+        if isinstance(value, list):
+            return [self._objects(item) for item in value]
+        if isinstance(value, dict):
+            return {key: self._objects(item) for key, item in value.items()}
+        if isinstance(value, Document):
+            return value.model_copy(update=self._data({"page_content": value.page_content, "metadata": value.metadata}))
+        return self._saved(value) if isinstance(value, BaseMessage) else value
+
+
+def _each(change, values):
+    """Keep a list a list and a tuple a tuple: LangGraph treats them differently."""
+    return tuple(map(change, values)) if isinstance(values, tuple) else list(map(change, values))
+
+
+def _is_pair(value):
+    """Whether this is one message as ``(role, content)``."""
+    return isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str)
 
 
 class ClearResultsMiddleware(_RequestMiddleware):
