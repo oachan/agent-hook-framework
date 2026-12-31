@@ -16,7 +16,7 @@ from pydantic import PrivateAttr
 
 from agent_hook_framework import HookDispatcher, ModelRequestContext, ToolResponseContext, agent
 from agent_hook_framework.integrations.deepagents import create_local_agent
-from agent_hook_framework.skills import MAX_FILE_BYTES, FilterResultHook, ReadSkill, Skill, SkillCatalogHook, Skills
+from agent_hook_framework.skills import MAX_FILE_BYTES, FilterResultHook, ReadSkill, Skill, SkillCatalogHook, Skills, skills
 from profile_double import ProfileDouble
 
 MARKER = "FMT-7Q2X"
@@ -295,14 +295,20 @@ class SkillDefinitionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(dict(alpha.files), {"reference/real.md": "kept"})
                 self.assertEqual(len(logs.output), 7)
 
-            (root / "gamma").symlink_to(outside / "gamma")
-            with self.assertRaisesRegex(ValueError, "gamma.*link"):
-                Skills.from_directory(root)
-            (root / "gamma").unlink()
-            (root / "gamma").mkdir()
-            (root / "gamma" / "SKILL.md").symlink_to(outside / "gamma" / "SKILL.md")
-            with self.assertRaisesRegex(ValueError, "gamma.*link"):
-                Skills.from_directory(root)
+            for link in (root / "gamma", root / "gamma" / "SKILL.md"):
+                link.parent.mkdir(exist_ok=True)
+                link.symlink_to(outside / link.relative_to(root))
+                with self.subTest(link=link.name):
+                    for only in (None, ["gamma"], ["beta", "gamma"]):
+                        with self.assertRaisesRegex(ValueError, "gamma.*link"):
+                            skills(root, only=only)
+                    # A linked skill that is not allowed does not get in the way of the others.
+                    for only in (["beta"], []):
+                        [tool] = skills(root, only=iter(only))["tools"]
+                        self.assertEqual(list(tool.instructions), only)
+                    with self.assertRaisesRegex(ValueError, "Unknown skills: missing"):
+                        skills(root, only=["beta", "missing"])
+                link.unlink()
 
     def test_skill_directories_load_and_report_the_bad_file(self):
         with tempfile.TemporaryDirectory() as root:

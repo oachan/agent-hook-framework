@@ -195,6 +195,20 @@ class PortableSkills(PortabilityRuntimeCase):
         self.assertEqual(third[-1][4], "error")
         self.assertNotIn(BETA, str(third))
 
+    async def test_a_linked_skill_stops_only_the_agents_that_may_use_it(self):
+        (self.folder / "shared").symlink_to("beta")
+        (self.folder / "file").mkdir()
+        (self.folder / "file" / "SKILL.md").symlink_to("../beta/SKILL.md")
+        (_, second), _, _ = await self.on_both(READ_ALPHA, only=["alpha"])
+        self.assertIn(ALPHA, second[-1][1])
+        for name in ("shared", "file"):
+            (_, second), _, _ = await self.on_both({"name": name}, only=["alpha"])
+            self.assertEqual((second[-1][4], BETA in str(second)), ("error", False))
+            for build in (ours.skills, native.SkillsMiddleware):
+                with self.assertRaisesRegex(ValueError, "link"):
+                    build(self.folder, only=[name])
+        await self.on_both(READ_ALPHA, only=[])
+
     async def test_a_catalog_already_in_the_prompt_is_repeated_only_by_the_profile(self):
         [request], *_ = await self.on_both()
         catalog = request[0][1].removeprefix(f"{SYSTEM}\n\n")

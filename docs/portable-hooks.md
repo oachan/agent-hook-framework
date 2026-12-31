@@ -75,7 +75,7 @@ assistant = agent.profile(**skills("skills", only=["order_summary"]))
 
 使用前先依上方說明安裝接合層，並在 Worker 的指令加上 `--app agent_hook_framework.skills`，載入技能的 Hook 與 Tool。只使用其他四項能力時不必加，`read_skill` 這個名稱也不會被占用。還要加入其他 Hook 或 Tool 時，使用 [`combine()`](capability-packaging.md#使用)。
 
-原有的 `agent_hook_framework.skills.skills()` 用法不變。從 `portable_hooks.adapters.agent_profile` 匯入的版本會另外檢查平台權限。
+原有的 `agent_hook_framework.skills.skills()` 呼叫方式不變，從目錄載入時也適用下方的符號連結限制。從 `portable_hooks.adapters.agent_profile` 匯入的版本會另外檢查平台權限。
 
 ### 在 LangChain 使用
 
@@ -113,7 +113,7 @@ assistant = create_agent(
 - `only=[]` 時不加入技能目錄，`read_skill` 仍會註冊，但所有技能名稱都會被拒絕。要同時移除目錄與工具，請不要掛載這項能力。
 - 初始請求只包含技能名稱、簡述與讀取指示。模型呼叫 `read_skill(name="order_summary")` 後，才會在工具結果中取得正文。讀取附檔時，另傳相對路徑，例如 `file="reference/codes.md"`。
 - 未開放及不存在的技能都會回傳錯誤，並列出這個 Agent 可用的技能。
-- 不跟隨符號連結，避免一個技能帶入另一個技能或目錄外的內容。附檔是連結時會略過並記錄警告，技能目錄或 `SKILL.md` 是連結時會在建立時報錯。硬連結無法分辨，會視為一般檔案。
+- 傳入的根目錄可以是符號連結，裡面的連結則不跟隨，避免一個技能帶入另一個技能或目錄外的內容。附檔是連結時會略過並記錄警告。要載入的技能子目錄或 `SKILL.md` 是連結時，會在建立時報錯；沒有列在 `only` 的不受影響。目前不檢查硬連結，會視為一般檔案。
 - 建立能力時就會載入本機技能內容。按需讀取指的是正文送到模型的時機。請使用可信任的技能目錄，不要在正文或附檔放入機密。`agent.profile()` 會將技能內容隨任務存進 PostgreSQL。
 
 ### 共用規則與框架差異

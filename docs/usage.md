@@ -181,7 +181,8 @@ assistant = agent.profile(**skills("skills", only=["order_summary"]))
 
 - Worker 的 `--app` 模組要匯入 `agent_hook_framework.skills`，Hook 與 Tool 才會註冊。技能內容隨任務傳送，新增或修改技能不必重啟 Worker。
 - 匯入後 `read_skill` 這個 Tool 名稱即被占用，自己的 Tool 請用其他名稱。
-- 技能目錄內的其他文字檔會成為附檔。在 `SKILL.md` 寫相對路徑（例如 `reference/codes.md`），模型需要時才讀取。隱藏檔不會載入，非文字檔與超過 100 KB 的檔案會略過並記錄警告。
+- 技能目錄內的其他文字檔會成為附檔。在 `SKILL.md` 寫相對路徑（例如 `reference/codes.md`），模型需要時才讀取。隱藏檔不會載入，非文字檔、超過 100 KB 的檔案與符號連結附檔會略過並記錄警告。
+- 傳給 `skills()` 的根目錄可以是符號連結。要載入的技能子目錄或 `SKILL.md` 如果是符號連結，建立能力時會報錯。原本透過連結共用技能時，請改成直接指定來源根目錄，或將技能複製到目錄內。
 - `only` 是這個 profile 的允許清單，省略時允許整個目錄。名稱打錯時會在建立時列出可用名稱。
 - `description` 是模型判斷要不要讀取的唯一依據，請寫「何時使用」。
 - 技能也可直接寫在程式裡：`skills(Skills([Skill("order_summary", "何時使用", "完整指引")]))`。從目錄讀取需要 PyYAML，已隨 `runtime` 與 `deepagents` extra 安裝。

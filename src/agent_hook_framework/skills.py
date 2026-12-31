@@ -63,20 +63,26 @@ class Skills:
             self._skills[skill.name] = skill
 
     @classmethod
-    def from_directory(cls, path: str | Path) -> "Skills":
+    def from_directory(cls, path: str | Path, *, only: Iterable[str] | None = None) -> "Skills":
         """Load every ``<path>/<name>/SKILL.md``, the layout that Deep Agents uses. Needs PyYAML.
+
+        ``only`` keeps just the named skills, like ``select()``.
 
         Other text files in a skill's directory become its supporting files. Hidden files are ignored. Files that
         are not UTF-8 text or are over ``MAX_FILE_BYTES`` are left out with a warning.
 
         Links inside ``path`` are never followed, because one skill could then carry the text of another past the
-        allow list. A linked supporting file is left out with a warning; a linked skill is an error.
+        allow list. A linked supporting file is left out with a warning. A linked skill is an error, unless ``only``
+        leaves it out.
         """
         root = Path(path)
         files = sorted(root.glob("*/SKILL.md"))
         if not files:
             raise ValueError(f"No */SKILL.md found in {root}")
-        return cls(_parse(file) for file in files)
+        if only is None:
+            return cls(_parse(file) for file in files)
+        names = list(only)
+        return cls(_parse(file) for file in files if file.parent.name in names or not _is_linked(file)).select(*names)
 
     def __iter__(self) -> Iterator[Skill]:
         return iter(self._skills.values())
@@ -100,11 +106,12 @@ class Skills:
 
 def skills(source: Skills | str | Path, *, only: Sequence[str] | None = None) -> Capability:
     """Give an agent on-demand skills. ``only`` is the allow list; leave it out to allow the whole source."""
-    chosen = source if isinstance(source, Skills) else Skills.from_directory(source)
     if isinstance(only, str):
         raise TypeError("only must be a list of skill names")
-    if only is not None:
-        chosen = chosen.select(*only)
+    if not isinstance(source, Skills):
+        chosen = Skills.from_directory(source, only=only)
+    else:
+        chosen = source if only is None else source.select(*only)
     return {"hooks": [chosen.catalog_hook()], "tools": [chosen.read_tool()]}
 
 
@@ -232,10 +239,14 @@ def _tool_name(schema: dict[str, Any]) -> str | None:
     return function.get("name") if isinstance(function, dict) else schema.get("name")
 
 
+def _is_linked(file: Path) -> bool:
+    return file.parent.is_symlink() or file.is_symlink()
+
+
 def _parse(file: Path) -> Skill:
     import yaml
 
-    if file.parent.is_symlink() or file.is_symlink():
+    if _is_linked(file):
         raise ValueError(f"{file}: a skill must not be a link; copy it into the directory")
     match = re.match(r"---\s*\n(.*?)\n---\s*(?:\n|$)(.*)", file.read_text(encoding="utf-8"), re.DOTALL)
     if match is None:
