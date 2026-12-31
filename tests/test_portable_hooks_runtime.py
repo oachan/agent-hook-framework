@@ -200,6 +200,10 @@ class PortableHooks(PortabilityRuntimeCase):
         def call_message(call_id):
             return AIMessage("", tool_calls=[runtime_app.call("find_contact", call_id, name="bob")])
 
+        claimed = [
+            {"type": "thinking", "thinking": secret, "signature": secret}, {"type": "text", "text": "a", "id": secret},
+            {"type": "non_standard", "value": {"type": "reasoning", "reasoning": secret}},
+        ]
         forms = {
             "text": lambda call_id: secret,
             "object with a space that does not break": lambda call_id: {"mail": "\xa0" + secret, "at": datetime(2026, 1, 1)},
@@ -214,6 +218,10 @@ class PortableHooks(PortabilityRuntimeCase):
                 {"type": "tool_result", "tool_use_id": secret, "content": [{"type": "text", "text": secret, "id": secret}]},
                 {"type": "document", "source": {"type": "text", "data": secret}},
             ], tool_call_id=call_id),
+            "messages that claim to be replies": lambda call_id: Command(update={"messages": [
+                message(call_id), HumanMessage(claimed, role="assistant"), AIMessage(claimed), {"role": "assistant", "content": claimed},
+                HumanMessage([{"type": "tool_result", "tool_use_id": secret, "content": "a"}]),
+            ]}),
             "message": message,
             "list of messages": lambda call_id: [message(call_id)],
             "command": lambda call_id: Command(update={"messages": [message(call_id)], "note": secret}),
@@ -261,12 +269,27 @@ class PortableHooks(PortabilityRuntimeCase):
                     if "note" in state:
                         self.assertEqual(state["note"], secret)
 
+    def test_langchain_knows_replies_by_the_conversation(self):
+        secret, label = "bob@example.com", "[REDACTED_EMAIL]"
+        thinking = {"type": "thinking", "thinking": secret, "signature": "s"}
+        reply = AIMessage([thinking], tool_calls=[{"name": "f", "args": {}, "id": secret}])
+        answer = HumanMessage([{"type": "tool_result", "tool_use_id": secret, "content": secret}])
+        redactor = native._Redactor(native.RedactMiddleware()._settings, [reply, answer, HumanMessage([thinking], role="assistant")])
+        sent = redactor.conversation()
+        self.assertEqual(sent[0].content, [thinking])
+        self.assertEqual(sent[1].content, [{"type": "tool_result", "tool_use_id": secret, "content": label}])
+        self.assertNotIn(secret, str(sent[2].content))
+        # An agent that hands over passes the reply on. A tool that writes one of its own does not get the same trust.
+        handed = redactor.result(Command(update={"messages": [reply, AIMessage([thinking])]})).update["messages"]
+        self.assertEqual(handed[0].content, [thinking])
+        self.assertNotIn(secret, str(handed[1].content))
+
     def test_langchain_commands_keep_everything_but_the_messages(self):
         secret, label = "bob@example.com", "[REDACTED_EMAIL]"
-        middleware = native.RedactMiddleware()
+        redactor = native._Redactor(native.RedactMiddleware()._settings)
         plain = {"role": "tool", "content": secret, "tool_call_id": "c"}
         inner = {"messages": [ToolMessage(secret, tool_call_id="c")], "note": secret}
-        command = middleware._result(Command(
+        command = redactor.result(Command(
             graph=Command.PARENT, resume={"i": secret}, update=inner, goto=[Send("agent", inner), "other", Send("map", ["a"])],
         ))
         self.assertEqual((command.graph, command.resume, command.update["note"]), (Command.PARENT, {"i": secret}, secret))
@@ -274,10 +297,10 @@ class PortableHooks(PortabilityRuntimeCase):
         self.assertEqual(command.goto[0].arg["messages"][0].content, label)
         self.assertEqual((command.goto[0].arg["note"], command.goto[1:]), (secret, ["other", Send("map", ["a"])]))
         self.assertEqual(inner["messages"][0].content, secret)  # The tool's own object is not changed.
-        self.assertEqual(middleware._result(Command(goto="end")), Command(goto="end"))
+        self.assertEqual(redactor.result(Command(goto="end")), Command(goto="end"))
         for value in (plain, Overwrite([plain]), {"__overwrite__": [plain]}, {"type": "__overwrite__", "value": [plain]}):
             with self.subTest(value=value):
-                changed = middleware._result(Command(update={"messages": value})).update["messages"]
+                changed = redactor.result(Command(update={"messages": value})).update["messages"]
                 self.assertNotIn(secret, str(changed))
                 self.assertIn(label, str(changed))
 
@@ -307,10 +330,10 @@ class PortableHooks(PortabilityRuntimeCase):
             ({"role": "tool", "content": [{"type": "text", "text": "bob@exa"}, {"type": "text", "text": "mple.com"}]},
              {"role": "tool", "content": [{"type": "text", "text": label}]}),
         ]
-        middleware = native.RedactMiddleware()
+        redactor = native._Redactor(native.RedactMiddleware()._settings)
         for given, expected in cases:
             with self.subTest(given=given):
-                command = middleware._result(Command(
+                command = redactor.result(Command(
                     graph=Command.PARENT, update={"messages": [given]}, goto=[Send("other", {"messages": given})],
                 ))
                 self.assertEqual(command.update["messages"], [expected])
@@ -330,7 +353,7 @@ class PortableHooks(PortabilityRuntimeCase):
             note: str
 
         secret = "bob@example.com"
-        middleware = native.RedactMiddleware()
+        redactor = native._Redactor(native.RedactMiddleware()._settings)
         for content in (
             Customer(secret), Model(mail=secret), {secret}, secret.encode(), ("bob@exa", "mple.com"), [Model(mail=secret)],
             {"customer": Model(mail=secret)}, [{"type": "json", "json": Customer(secret)}], [{"type": "json", "json": {secret}}],
@@ -339,15 +362,15 @@ class PortableHooks(PortabilityRuntimeCase):
                 plain = {"role": "tool", "tool_call_id": "c", "content": content}
                 nested = {"lc": 1, "type": "constructor", "id": ["ToolMessage"], "kwargs": {"tool_call_id": "c", "content": content}}
                 given = [plain, nested, ToolMessage(content, tool_call_id="c")]
-                saved = add_messages([], middleware._result(Command(update={"messages": given})).update["messages"])
+                saved = add_messages([], redactor.result(Command(update={"messages": given})).update["messages"])
                 self.assertEqual(len(saved), 3)
                 for message in saved:
                     self.assertNotIn(secret, message.text + str(message.content))
                     self.assertIn("[REDACTED_EMAIL]", str(message.content))
-        update = middleware._result(Command(update=Update([ToolMessage(secret, tool_call_id="c")], secret))).update
+        update = redactor.result(Command(update=Update([ToolMessage(secret, tool_call_id="c")], secret))).update
         self.assertEqual((type(update), update.messages[0].content, update.note), (Update, "[REDACTED_EMAIL]", secret))
         image = [{"type": "image", "data": b"\x89PNG"}]
-        [message] = middleware._result(Command(update={"messages": [{"role": "tool", "content": image}]})).update["messages"]
+        [message] = redactor.result(Command(update={"messages": [{"role": "tool", "content": image}]})).update["messages"]
         self.assertEqual(message["content"], image)
 
     def test_langchain_redacts_only_the_content_of_messages(self):
@@ -355,11 +378,11 @@ class PortableHooks(PortabilityRuntimeCase):
         secret, label = "bob@example.com", "[REDACTED_EMAIL]"
         artifact = {"rows": [secret]}
         given = ToolMessage(secret, tool_call_id="c", artifact=artifact, response_metadata={"raw": secret}, note=secret)
-        saved = native.RedactMiddleware()._result(given)
+        saved = native._Redactor(native.RedactMiddleware()._settings).result(given)
         self.assertEqual(saved.content, label)
         self.assertIs(saved.artifact, artifact)
         self.assertEqual((saved.response_metadata, saved.note), ({"raw": secret}, secret))
-        sent = native.RedactMiddleware()._result(Command(goto=Send("other", (given, "a"))))
+        sent = native._Redactor(native.RedactMiddleware()._settings).result(Command(goto=Send("other", (given, "a"))))
         self.assertEqual((sent.goto.arg[0].content, sent.goto.arg[1]), (label, "a"))
 
     async def test_langchain_redacts_what_an_agent_in_a_tool_hands_over(self):
@@ -392,7 +415,7 @@ class PortableHooks(PortabilityRuntimeCase):
     def test_langchain_settings_may_be_iterators(self):
         rules = native.ToolRulesMiddleware(iter(RULES))
         self.assertIsNotNone(rules._refusal({"name": "pay", "args": {"amount": 500}, "id": "c"}))
-        message = native.RedactMiddleware(iter(["email"]))._result(ToolMessage("bob@example.com", tool_call_id="c"))
+        message = native._Redactor(native.RedactMiddleware(iter(["email"]))._settings).result(ToolMessage("bob@example.com", tool_call_id="c"))
         self.assertEqual(message.content, "[REDACTED_EMAIL]")
 
     async def test_a_nested_value_of_the_wrong_type_cannot_be_configured(self):
@@ -425,7 +448,7 @@ class PortableHooks(PortabilityRuntimeCase):
             )),
         ]
         settings = ["email"], {"reference": r"ref-\d+"}
-        expected = [native.RedactMiddleware(*settings)._message(message) for message in messages]
+        expected = native._Redactor(native.RedactMiddleware(*settings)._settings, messages).conversation()
         request = ModelRequestContext("m", {}, tuple(messages_to_dict(messages)))
         human, ai, tool, *split = messages_from_dict(list((await ours.RedactHook(*settings).before_model(request)).messages))
         self.assertEqual([human, ai, tool, *split], expected)
@@ -451,7 +474,7 @@ class PortableHooks(PortabilityRuntimeCase):
             AIMessage("", additional_kwargs={"function_call": {"name": "mail", "arguments": '{"to": "bob@example.com"}'}}),
             ToolMessage("bob@example.com", name="find_contact", tool_call_id="c"),
         ]
-        expected = [native.RedactMiddleware()._message(message) for message in messages]
+        expected = native._Redactor(native.RedactMiddleware()._settings, messages).conversation()
         request = ModelRequestContext("m", {}, tuple(messages_to_dict(messages)))
         actual = messages_from_dict(list((await ours.RedactHook().before_model(request)).messages))
         self.assertEqual(actual, expected)

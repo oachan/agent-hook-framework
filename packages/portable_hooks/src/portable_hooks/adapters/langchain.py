@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool, ToolException
 from langgraph.errors import ParentCommand
 from langgraph.types import Command, Overwrite, Send
@@ -51,29 +51,52 @@ class RedactMiddleware(_RequestMiddleware):
         self._settings = (kinds, patterns)
 
     def edit(self, request):
-        return request.override(messages=[self._message(message) for message in request.messages])
+        return request.override(messages=_Redactor(self._settings, request.messages).conversation())
 
     def wrap_tool_call(self, request, handler):
+        redactor = self._redactor(request)
         try:
-            return self._result(handler(request))
+            return redactor.result(handler(request))
         except ParentCommand as exc:
-            raise self._handoff(exc)
+            raise redactor.handoff(exc)
 
     async def awrap_tool_call(self, request, handler):
+        redactor = self._redactor(request)
         try:
-            return self._result(await handler(request))
+            return redactor.result(await handler(request))
         except ParentCommand as exc:
-            raise self._handoff(exc)
+            raise redactor.handoff(exc)
 
-    def _handoff(self, exc):
+    def _redactor(self, request):
+        state = request.state
+        messages = state if isinstance(state, list) else (
+            state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
+        )
+        return _Redactor(self._settings, messages or ())
+
+
+class _Redactor:
+    """Redact messages by who wrote them. Of what a tool returns, only a reply that is in the conversation is a reply."""
+
+    def __init__(self, settings, conversation=()) -> None:
+        self._settings = settings
+        self._conversation = conversation
+        self._replies = [message for message in conversation if isinstance(message, AIMessage)]
+        calls = [call.get("id") for message in self._replies for call in (*message.tool_calls, *message.invalid_tool_calls)]
+        self._call_ids = {call_id for call_id in calls if isinstance(call_id, str)}
+
+    def conversation(self):
+        return [self._message(message, isinstance(message, AIMessage)) for message in self._conversation]
+
+    def handoff(self, exc):
         """An agent that runs inside the tool hands a ``Command`` to this one by raising it."""
-        exc.args = (self._result(exc.args[0]), *exc.args[1:])
+        exc.args = (self.result(exc.args[0]), *exc.args[1:])
         return exc
 
-    def _result(self, result):
+    def result(self, result):
         """Redact the content of every message that a tool call saves: a message, a ``Command``, or a list of them."""
         if isinstance(result, list):
-            return [self._result(item) for item in result]
+            return [self.result(item) for item in result]
         if isinstance(result, Command):
             goto = result.goto
             goto = _each(self._send, goto) if isinstance(goto, (list, tuple)) else self._send(goto)
@@ -128,7 +151,7 @@ class RedactMiddleware(_RequestMiddleware):
         if isinstance(message, dict) and ("role" in message or "type" in message and _MESSAGE_FIELDS & message.keys()):
             return self._dictionary(message, message.get("role", message.get("type")))
         if _is_pair(message):
-            return self._data(message[0]), self._content(message[1], message[0])
+            return self._data(message[0]), self._content(message[1])
         return self._data(message)
 
     def _dictionary(self, message, kind):
@@ -144,10 +167,10 @@ class RedactMiddleware(_RequestMiddleware):
                 result[key] = self._dictionary(item, kind)
             elif key == "kwargs" and isinstance(item, dict):  # The kind is in the class name.
                 path = message.get("id")
-                name = str(path[-1]) if isinstance(path, list) and path else ""
-                result[key] = self._dictionary(item, {"T": "tool", "A": "ai"}.get(name[:1], kind))
+                is_tool = isinstance(path, list) and str(path[-1:]).startswith("['ToolMessage")
+                result[key] = self._dictionary(item, "tool" if is_tool else kind)
             elif key == "content":
-                result[key] = self._content(item, kind, message.get("tool_call_id"))
+                result[key] = self._content(item, message.get("tool_call_id"))
             elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
                 result[key] = redaction.redact_raw_calls(item, *self._settings)
             elif key == "additional_kwargs" and isinstance(item, dict):
@@ -156,21 +179,25 @@ class RedactMiddleware(_RequestMiddleware):
                 result[key] = self._data(item)
         return result
 
-    def _message(self, message):
+    def _message(self, message, from_model=None):
+        if from_model is None:
+            from_model = message in self._replies
         shown = message.model_dump(exclude={"artifact"})  # It stays as it is: only the content is covered.
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
-        return message.model_copy(update=redaction.redact_message(shown, *self._settings))
+        return message.model_copy(update=redaction.redact_message(
+            shown, *self._settings, from_model=from_model, call_ids=self._call_ids,
+        ))
 
-    def _content(self, value, role, tool_call_id=None):
+    def _content(self, value, tool_call_id=None):
         """Redact content that is not in a message object yet. LangChain writes other objects in it as text later."""
         value = list(value) if isinstance(value, tuple) else value
         try:
             json.dumps(value)
         except (TypeError, ValueError, RecursionError):
             value = ToolMessage(value, tool_call_id="").model_dump()["content"]
-        message = {"role": role, "content": value, "tool_call_id": tool_call_id}
-        return redaction.redact_message(message, *self._settings)["content"]
+        ids = {tool_call_id} if isinstance(tool_call_id, str) else self._call_ids
+        return redaction.redact_content(value, *self._settings, ids=ids)
 
     def _data(self, value):
         return redaction.redact(value, *self._settings)
