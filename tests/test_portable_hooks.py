@@ -1,0 +1,428 @@
+"""The portable logic on its own. This module imports nothing but the package and the standard library."""
+
+import json
+import subprocess
+import sys
+import time
+import unittest
+from copy import deepcopy
+from pathlib import Path
+
+SOURCE = Path(__file__).parents[1] / "packages" / "portable_hooks" / "src"
+sys.path.insert(0, str(SOURCE))
+from portable_hooks import (  # noqa: E402
+    NotSupported,
+    check_tool_call,
+    compose_prompt,
+    context,
+    needs,
+    prompt,
+    prompt_needs,
+    redact,
+    redact_content,
+    redact_message,
+    redaction,
+    require,
+    results_to_clear,
+    tool_rules,
+)
+
+
+def conversation(rounds, size=400):
+    messages = [{"role": "user", "content": "task"}]
+    for index in range(rounds):
+        call = {"id": f"c{index}", "name": "log" if index == 0 else "lookup", "args": {"key": index}}
+        messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        messages.append({"role": "tool", "content": "x" * size, "tool_call_id": call["id"]})
+    return messages
+
+
+class Independence(unittest.TestCase):
+    def test_the_logic_loads_without_installed_packages(self):
+        code = (
+            f"import sys; sys.path.insert(0, {str(SOURCE)!r}); import portable_hooks; "
+            "print({name.partition('.')[0] for name in sys.modules} - set(sys.stdlib_module_names) - {'__main__'})"
+        )
+        output = subprocess.run([sys.executable, "-I", "-S", "-c", code], capture_output=True, text=True, check=True)
+        self.assertEqual(output.stdout.strip(), "{'portable_hooks'}")
+
+
+class Redaction(unittest.TestCase):
+    def test_known_kinds_are_replaced_also_next_to_chinese_text(self):
+        for text, expected in {
+            "寄給bob@example.com謝謝": "寄給[REDACTED_EMAIL]謝謝",
+            "卡號4111-1111-1111-1111。": "卡號[REDACTED_CREDIT_CARD]。",
+            "378282246310005": "[REDACTED_CREDIT_CARD]",
+            "身分證A123456789號": "身分證[REDACTED_TW_ID]號",
+            "電話0912-345-678或+886 912 345 678": "電話[REDACTED_TW_MOBILE]或[REDACTED_TW_MOBILE]",
+        }.items():
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), expected)
+
+    def test_a_number_before_a_card_does_not_hide_it(self):
+        for text in ("2026 4111 1111 1111 1111", "3000 4111-1111-1111-1111", "4111111111111111 4111111111111111"):
+            with self.subTest(text=text):
+                self.assertNotIn("1111", redact(text))
+
+    def test_json_text_is_redacted_as_data_and_stays_valid(self):
+        data = {"note": "電話\n0912345678\n4111111111111111\nbob@example.com", "card": 4111111111111111}
+        for ensure_ascii in (True, False):
+            text = json.dumps(data, ensure_ascii=ensure_ascii)
+            self.assertEqual(json.loads(redact(text)), redact(data))
+            inside = redact(f"Result: {text}")
+            for secret in ("0912345678", "4111111111111111", "bob@example.com"):
+                self.assertNotIn(secret, inside)
+            self.assertEqual(redact(redact(text)), redact(text))
+        self.assertEqual(redact('{"a":  1}'), '{"a":  1}')
+
+    def test_repeated_json_keys_are_all_checked(self):
+        text = '{"to": "bob@example.com", "to": "none", "to#2": 1}'
+        self.assertEqual(json.loads(redact(text)), {"to": "[REDACTED_EMAIL]", "to#3": "none", "to#2": 1})
+        self.assertEqual(redact('{"a": 1, "a": 2}'), '{"a": 1, "a": 2}')
+
+    def test_numbers_are_checked_by_their_digits(self):
+        for number in (4111111111111111, 4111111111111111.0):
+            self.assertEqual(redact(number), "[REDACTED_CREDIT_CARD]")
+            self.assertEqual(redact(f'{{"card": {number}}}'), '{"card": "[REDACTED_CREDIT_CARD]"}')
+        self.assertEqual(redact(886912345678.0), "[REDACTED_TW_MOBILE]")
+        for number in (912345678, 1.5, float("inf"), 10**5000, True):
+            self.assertIs(redact(number), number)
+
+    def test_text_that_is_split_between_blocks(self):
+        cache = {"cache_control": {"type": "ephemeral"}}
+        first, second = {"type": "text", "text": "Card 4111 1111"}, {"type": "text", "text": " 1111 1111.", **cache}
+        image = {"type": "image", "base64": "eA=="}
+        self.assertEqual(redact_content([image, first, second]), [
+            image, {"type": "text", "text": "Card [REDACTED_CREDIT_CARD].", **cache},
+        ])
+        address = "write bob.smith@mail.example.com now"
+        for cut in range(1, len(address)):
+            for second_cut in (cut, len(address) - 1):
+                texts = [address[:cut], address[cut:max(cut, second_cut)], address[max(cut, second_cut):]]
+                blocks = redact_content([{"type": "text", "text": text} for text in texts])
+                self.assertEqual("".join(block["text"] for block in blocks), "write [REDACTED_EMAIL] now")
+        # Seen in one block only, as JSON or behind a letter that belongs to another block.
+        for texts in (["x", "0912345678"], ['{"a": "bob\\u0040example.com"}', "b"], ['{"card": 41111111', "11111111}"]):
+            joined = "".join(block["text"] for block in redact_content([{"type": "text", "text": text} for text in texts]))
+            self.assertIn("[REDACTED_", joined)
+            self.assertNotRegex(joined, r"0912345678|u0040|1111")
+        whole = [{"type": "text", "text": "a"}, "b", {"type": "text", "text": "c"}]
+        self.assertEqual(redact_content(whole), whole)
+
+    def test_identifiers_stay_equal_in_every_form(self):
+        rule = ([], {"reference": r"ref-\d+"})
+        block = {"type": "tool_use", "id": "ref-1", "name": "ref-2", "input": {"id": "ref-3"}}
+        self.assertEqual(redact_content([block], *rule), [{**block, "input": {"id": "[REDACTED_REFERENCE]"}}])
+        changed = redact_message({"content": "", "additional_kwargs": {
+            "function_call": {"name": "ref-2", "arguments": '{"id": "ref-3"}'}, "note": "ref-4",
+            "__openai_function_call_ids__": {"ref-1": "ref-5"},
+        }}, *rule)["additional_kwargs"]
+        self.assertEqual(changed, {
+            "function_call": {"name": "ref-2", "arguments": '{"id": "[REDACTED_REFERENCE]"}'}, "note": "[REDACTED_REFERENCE]",
+            "__openai_function_call_ids__": {"ref-1": "ref-5"},
+        })
+
+    def test_similar_text_is_kept(self):
+        for text in ("4111111111111112", "A123456788", "order 20261230", "1798641439246191", "user@host", "A1234567890"):
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), text)
+
+    def test_nested_data_numbers_and_keys_are_covered_without_losing_entries(self):
+        data = {4111111111111111: 0, "a@example.com": 1, "b@example.com": [4111111111111111, True, None, 2.5], "note": ("c@example.com",)}
+        original = deepcopy(data)
+        self.assertEqual(redact(data), {
+            "[REDACTED_CREDIT_CARD]": 0, "[REDACTED_EMAIL]": 1, "[REDACTED_EMAIL]#2": ["[REDACTED_CREDIT_CARD]", True, None, 2.5],
+            "note": ["[REDACTED_EMAIL]"],
+        })
+        self.assertEqual(data, original)
+        self.assertEqual(redact(redact(data)), redact(data))
+
+    def test_a_split_never_protects_less_than_the_whole_text(self):
+        patterns = {"order": r"(?<=ID: )\d+", "price": r"\d+(?= TWD)", "password": 'password: "[^"]+"', "token": r"token=\{[^}]*\}",
+                    "field": '"password": "[^"]+"', "pw": r'pw: "\d{10}-\w+"', "cfg": r'cfg=\{"k":"[^"]+"'}
+        for text in (
+            r"note\n0912345678 end", r"x \u8a71A123456789 end", 'Result: {"note": "\\n4111111111111111"} end', "ID: 12345 end",
+            "pay 12345 TWD", 'Result: {"password": "hunter2"}', 'pw: "0912345678-hunter2"',
+            'cfg={"k":"hunter2","to":"bob@example.com"}', 'the password: "hunter2" end', 'a token={"k": 1} end', "bob@example.com amy@example.com",
+        ):
+            whole = redact(text, patterns=patterns)
+            self.assertIn("[REDACTED_", whole)
+            for first in range(len(text) + 1):
+                for second in range(first, len(text) + 1):
+                    texts = [text[:first], text[first:second], text[second:]]
+                    blocks = [{"type": "text", "text": part} for part in texts]
+                    for changed in (redact_content(blocks, patterns=patterns), redact(blocks, patterns=patterns)):
+                        joined = "".join(block["text"] for block in changed)
+                        # A piece that looks complete by itself may be replaced as well, so compare what is left.
+                        for secret in ("0912345678", "A123456789", "41111111", "12345", "hunter2", '"k"', "example"):
+                            self.assertNotIn(secret, joined, texts)
+
+    def test_json_between_other_text_stays_json(self):
+        data = '{"to":"bob\\u0040example.com", "card": 4111111111111111, "n": 1.10}'
+        self.assertEqual(redact_content(["Found:", data, "Done."]), [
+            "Found:", '{"to":"[REDACTED_EMAIL]", "card": "[REDACTED_CREDIT_CARD]", "n": 1.10}', "Done.",
+        ])
+
+    def test_many_equal_keys_stay_fast(self):
+        text = "{" + ",".join(['"a": "bob@example.com"', '"bob@example.com": 1'] * 10_000) + "}"
+        started = time.perf_counter()
+        self.assertNotIn("bob", redact(text))
+        self.assertLess(time.perf_counter() - started, 3)
+
+    def test_provider_fields_survive(self):
+        signed = {"type": "text", "text": "hi", "extras": {"signature": "A123456789"}}
+        self.assertEqual(redact_content([signed]), [signed])
+        merged = redact_content([
+            {"type": "text", "text": "bob@exam", "citations": [1]}, {"type": "text", "text": "ple.com", "citations": None},
+        ])
+        self.assertEqual(merged, [{"type": "text", "text": "[REDACTED_EMAIL]", "citations": [1]}])
+        self.assertEqual(redact({4111111111111111.0: 1}), {"[REDACTED_CREDIT_CARD]": 1})
+
+    def test_only_blocks_that_share_a_match_are_merged(self):
+        def cited(text, source):
+            return {"type": "text", "text": text, "citations": [source]}
+
+        self.assertEqual(
+            redact_content([cited("one ", 1), cited("bob@exam", 2), cited("ple.com", 3), cited(" two", 4)]),
+            [cited("one ", 1), {"type": "text", "text": "[REDACTED_EMAIL]", "citations": [2, 3]}, cited(" two", 4)],
+        )
+
+    def test_other_values_in_json_stay_as_they_were(self):
+        rest = '"n": 1e400, "p": 12345678901234567890.123, "z": 1.10, "half": "\\ud83d", "none": null, "yes": true'
+        self.assertEqual(
+            redact(' {"to": "bob@example.com", ' + rest + "}\n"), ' {"to": "[REDACTED_EMAIL]", ' + rest + "}\n",
+        )
+        redact('{"to": "bob@example.com", "half": "\\ud83d"}').encode()
+
+    def test_content_blocks_keep_what_the_provider_checks(self):
+        signed = {"type": "thinking", "thinking": "bob@example.com", "signature": "s"}
+        self.assertEqual(redact_content([
+            signed, {"type": "text", "text": "bob@example.com "}, "bob@example.com",
+            {"type": "tool_use", "id": "bob@example.com", "name": "mail", "input": {"to": "bob@example.com"}},
+            {"unknown": "bob@example.com"},
+            {"type": "file", "file": {"filename": "bob@example.com", "file_data": "data:,bob@example.com"}},
+        ]), [
+            signed, {"type": "text", "text": "[REDACTED_EMAIL] "}, "[REDACTED_EMAIL]",
+            {"type": "tool_use", "id": "bob@example.com", "name": "mail", "input": {"to": "[REDACTED_EMAIL]"}},
+            {"unknown": "[REDACTED_EMAIL]"},
+            {"type": "file", "file": {"filename": "[REDACTED_EMAIL]", "file_data": "data:,bob@example.com"}},
+        ])
+
+    def test_own_patterns_and_unsafe_settings(self):
+        self.assertEqual(redact("EMP-123 bob@example.com", [], {"employee": r"EMP-\d+"}), "[REDACTED_EMPLOYEE] bob@example.com")
+        for kinds, patterns in (
+            (["emial"], {}), ([], {}), ("email", {}), ([], {"x": "("}), ([], {"x": "a*"}), ([], {"x": "REDACTED"}),
+            ([], {"email": "a"}), ([], {"x": "EMAIL"}), ([], {"x": "SECOND", "second": "abc"}),
+        ):
+            with self.subTest(kinds=kinds, patterns=patterns), self.assertRaises(ValueError):
+                redaction.check_settings(kinds, patterns)
+
+
+class Clearing(unittest.TestCase):
+    def test_only_old_results_of_long_conversations_are_chosen(self):
+        messages = conversation(5)
+        self.assertEqual(results_to_clear(messages, trigger_tokens=10_000, keep=2), [])
+        self.assertEqual(results_to_clear(messages, trigger_tokens=100, keep=2), [2, 4, 6])
+        self.assertEqual(results_to_clear(messages, trigger_tokens=100, keep=2, exclude=["log"]), [4, 6])
+        self.assertEqual(results_to_clear(messages, trigger_tokens=100, keep=5), [])
+        self.assertEqual(results_to_clear(messages, trigger_tokens=100, keep=0), [2, 4, 6, 8, 10])
+
+    def test_repeated_call_ids_and_unmatched_results(self):
+        messages = conversation(3)
+        for message in messages:
+            for call in message.get("tool_calls", ()):
+                call["id"] = "same"
+            if message["role"] == "tool":
+                message["tool_call_id"] = "same"
+        self.assertEqual(results_to_clear(messages, trigger_tokens=0, keep=1, exclude=["log"]), [4])
+        messages[2]["tool_call_id"] = "other"
+        self.assertEqual(results_to_clear(messages, trigger_tokens=0, keep=1), [4])
+
+    def test_structured_results_count_but_images_do_not(self):
+        def size(block):
+            return context.estimate_tokens([{"role": "tool", "content": [block]}])
+
+        self.assertGreater(size({"type": "json", "json": {"k": "z" * 4000}}), 1000)
+        self.assertEqual(size({"type": "image", "base64": "z" * 4000}), 0)
+
+    def test_a_name_in_place_of_a_list_is_rejected(self):
+        with self.assertRaises(ValueError):
+            context.check_settings(1, 1, "log")
+
+    def test_chinese_text_counts_more_than_ascii(self):
+        self.assertEqual(results_to_clear(conversation(2), trigger_tokens=250, keep=1), [])
+        messages = conversation(2)
+        messages[2]["content"] = "字" * 400
+        self.assertEqual(results_to_clear(messages, trigger_tokens=250, keep=1), [2])
+
+
+class ToolRules(unittest.TestCase):
+    def test_limits_and_blocked_tools(self):
+        rules = [
+            {"tool": "pay", "argument": "amount", "min": 1, "max": 100},
+            {"tool": "pay", "argument": "currency", "one_of": ["TWD", "USD"], "reason": "只能用台幣或美元。"},
+            {"tool": "delete"},
+        ]
+        tool_rules.check_settings(rules)
+        good = {"amount": 100, "currency": "TWD"}
+        self.assertIsNone(check_tool_call("pay", good, rules))
+        self.assertIsNone(check_tool_call("pay", {**good, "amount": 1}, rules))
+        self.assertIsNone(check_tool_call("lookup", {}, rules))
+        for change, reason in (
+            ({"amount": 100.5}, "at most 100"), ({"amount": 0}, "at least 1"), ({"amount": "500"}, "must be a number"),
+            ({"amount": True}, "must be a number"), ({"amount": float("nan")}, "must be a number"),
+            ({"currency": "JPY"}, "只能用台幣或美元。"),
+        ):
+            with self.subTest(change=change):
+                self.assertIn(reason, check_tool_call("pay", {**good, **change}, rules))
+        self.assertIn("must be given", check_tool_call("pay", {"currency": "TWD"}, rules))
+        self.assertIn("not allowed", check_tool_call("delete", {}, rules))
+
+    def test_one_of_compares_types_exactly(self):
+        rules = [{"tool": "t", "argument": "a", "one_of": [1, "x", None, 2.5]}]
+        tool_rules.check_settings(rules)
+        for value in (1, "x", None, 2.5):
+            self.assertIsNone(check_tool_call("t", {"a": value}, rules))
+        for value in (True, 1.0, "1", [1], {"a": 1}):
+            self.assertIsNotNone(check_tool_call("t", {"a": value}, rules))
+
+    def test_rules_that_would_never_apply_are_rejected(self):
+        for rule in (
+            {}, {"tool": "pay", "maximum": 1}, {"tool": "pay", "max": 1}, {"tool": "pay", "argument": "amount"},
+            {"tool": "pay", "argument": "a", "max": "1"}, {"tool": "pay", "argument": "a", "one_of": []},
+            {"tool": "pay", "argument": "a", "one_of": [[1]]}, {"tool": "pay", "argument": "a", "one_of": [{"b": 1}]},
+            {"tool": "pay", "argument": "a", "one_of": [float("nan")]}, {"tool": "pay", "argument": "a", "max": float("inf")},
+            {"tool": "pay", "argument": [], "max": 1}, {"tool": "pay", "argument": "", "max": 1}, "pay",
+        ):
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                tool_rules.check_settings([rule])
+
+
+class Prompt(unittest.TestCase):
+    SECTIONS = [
+        {"text": "Always."}, {"text": "Refund rules.", "tool": "refund"}, {"text": "For small.", "model": "small"},
+        {"text": "Wrap up.", "after_tool_results": 2},
+    ]
+
+    def test_only_matching_sections_are_added_once(self):
+        self.assertEqual(compose_prompt("Base.", self.SECTIONS), "Base.\n\nAlways.")
+        full = compose_prompt("Base.", self.SECTIONS, model="small", tools=["refund"], tool_results=2)
+        self.assertEqual(full, "Base.\n\nAlways.\n\nRefund rules.\n\nFor small.\n\nWrap up.")
+        self.assertEqual(compose_prompt(full, self.SECTIONS, model="small", tools=["refund"], tool_results=2), full)
+        self.assertEqual(compose_prompt("", self.SECTIONS), "Always.")
+        self.assertEqual(compose_prompt("Say Always. Then stop.", self.SECTIONS), "Say Always. Then stop.\n\nAlways.")
+
+    def test_blocks_keep_their_form(self):
+        blocks = [{"type": "text", "text": "Base.", "cache_control": {"type": "ephemeral"}}]
+        result = compose_prompt(blocks, self.SECTIONS)
+        self.assertEqual(result, [*blocks, {"type": "text", "text": "Always."}])
+        self.assertEqual(compose_prompt(result, self.SECTIONS), result)
+
+    def test_invalid_sections(self):
+        for section in ({}, {"text": " "}, {"text": "a", "tools": "b"}, {"text": "a", "after_tool_results": 0}):
+            with self.subTest(section=section), self.assertRaises(ValueError):
+                prompt.check_settings([section])
+
+
+class SimulatedPlatform:
+    """A platform with a flat event format of its own. ``allowed`` is what it really lets a hook do.
+
+    Like a real one, it ignores a hook that does more, without an error.
+    """
+
+    def __init__(self, allowed):
+        self.allowed = allowed
+
+    def model(self, event, hook):
+        patch = hook(deepcopy(event) if needs.READ_HISTORY in self.allowed else {**event, "messages": event["messages"][-1:]})
+        return {**event, **patch} if needs.MODIFY_MESSAGES in self.allowed else event
+
+    def call(self, tool, arguments, before, after):
+        """Return what the tool received, or None when it did not run, and the result for the model."""
+        patch = before({"tool": tool.__name__, "arguments": deepcopy(arguments)}) or {}
+        if "deny" in patch and needs.REFUSE_CALL in self.allowed:
+            return None, patch["deny"]
+        result = tool(**arguments)
+        return arguments, after(deepcopy(result)) if needs.MODIFY_RESULT in self.allowed else result
+
+
+class PlatformPermissions(unittest.TestCase):
+    READS = frozenset(need for need in needs.ALL if need.endswith(":read"))
+    CAPABILITIES = {
+        "redaction": needs.REDACTION, "clearing": needs.CLEARING, "rules": needs.TOOL_RULES,
+        "prompt": prompt_needs([{"text": "a", "tool": "pay", "model": "m"}]),
+    }
+
+    def run_hooks(self, allowed):
+        """Run redaction and tool rules on a platform. Return the model's messages, and each call with its result."""
+        platform = SimulatedPlatform(allowed)
+
+        def pay(amount):
+            return {"paid": amount, "receipt": "bob@example.com"}
+
+        def before(event):
+            reason = check_tool_call(event["tool"], event["arguments"], [{"tool": "pay", "argument": "amount", "max": 100}])
+            return {"deny": reason} if reason else None
+
+        event = {"messages": [{"role": "user", "content": "amy@example.com"}, {"role": "user", "content": "0912345678"}]}
+        received = platform.model(event, lambda shown: {
+            "messages": [{**message, **redact_message(message)} for message in shown["messages"]],
+        })
+        return received["messages"], [platform.call(pay, {"amount": amount}, before, redact) for amount in (1, 500)]
+
+    def test_a_platform_that_allows_everything(self):
+        messages, [allowed, refused] = self.run_hooks(needs.ALL)
+        self.assertEqual([message["content"] for message in messages], ["[REDACTED_EMAIL]", "[REDACTED_TW_MOBILE]"])
+        self.assertEqual(allowed, ({"amount": 1}, {"paid": 1, "receipt": "[REDACTED_EMAIL]"}))
+        self.assertIsNone(refused[0])
+
+    def test_a_platform_that_only_shows_ignores_the_hooks_so_they_must_not_be_enabled(self):
+        messages, calls = self.run_hooks(self.READS)
+        self.assertEqual([message["content"] for message in messages], ["amy@example.com", "0912345678"])
+        self.assertEqual([arguments for arguments, _ in calls], [{"amount": 1}, {"amount": 500}])
+        self.assertIn("bob@example.com", str(calls))
+        for name, required in self.CAPABILITIES.items():
+            with self.subTest(name=name), self.assertRaisesRegex(NotSupported, name):
+                require(name, required, self.READS)
+        require("audit", {needs.READ_CALL, needs.READ_RESULT}, self.READS)
+
+    def test_a_platform_that_shows_only_the_newest_message_cannot_protect_older_ones(self):
+        messages, _ = self.run_hooks(needs.ALL - {needs.READ_HISTORY})
+        self.assertNotIn("amy@example.com", str(messages[-1:]))
+        self.assertNotEqual([message["content"] for message in messages], ["[REDACTED_EMAIL]", "[REDACTED_TW_MOBILE]"])
+
+    def test_what_each_capability_needs(self):
+        self.assertEqual(self.CAPABILITIES, {
+            "redaction": {
+                "before_model.history:read", "before_model.messages:modify", "after_tool.result:read", "after_tool.result:modify",
+            },
+            "clearing": {"before_model.history:read", "before_model.messages:modify"},
+            "rules": {"before_tool.call:read", "before_tool.call:refuse"},
+            "prompt": {"before_model.system_prompt:modify", "before_model.tools:read", "before_model.model:read"},
+        })
+        self.assertIn(needs.READ_HISTORY, prompt_needs([{"text": "a", "after_tool_results": 1}]))
+
+    def test_each_missing_or_unconfirmed_permission_stops_what_needs_it(self):
+        # What is not confirmed is left out of the list, so it counts as missing.
+        for name, required in self.CAPABILITIES.items():
+            require(name, required, needs.ALL)
+            for need in needs.ALL:
+                with self.subTest(name=name, need=need):
+                    if need in required:
+                        with self.assertRaisesRegex(NotSupported, need):
+                            require(name, required, needs.ALL - {need})
+                    else:
+                        require(name, required, needs.ALL - {need})
+
+    def test_a_misspelled_permission_is_an_error(self):
+        for required, offered in (({"before_tool.cal:refuse"}, needs.ALL), ({needs.READ_CALL}, {"before_tool.cal:read"})):
+            with self.assertRaises(ValueError):
+                require("typo", required, offered)
+
+    def test_a_prompt_needs_only_what_its_conditions_use(self):
+        self.assertEqual(prompt_needs([{"text": "a"}]), {needs.MODIFY_PROMPT})
+        self.assertEqual(prompt_needs([{"text": "a", "tool": "x"}]), {needs.MODIFY_PROMPT, needs.READ_TOOLS})
+
+
+if __name__ == "__main__":
+    unittest.main()

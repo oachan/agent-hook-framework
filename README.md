@@ -47,6 +47,7 @@ uv run --no-sync python -m agent_hook_framework.examples.order_support.run --sho
 | --- | --- |
 | 寫 Hook、Tool、skill，查參數、環境設定與錯誤 | [使用說明](docs/usage.md) |
 | 把 Hook 與 Tool 封裝成可重用的能力 | [能力封裝](docs/capability-packaging.md) |
+| 在 `agent.profile()` 與 LangChain 重用同一套 Hook 規則 | [跨框架重用 Hook](docs/portable-hooks.md) |
 | 接上 MCP Server 的工具 | [MCP 能力與試跑](docs/mcp.md) |
 | 把既有的 Pydantic AI 或 LangGraph 能力交給其他 Agent，評估遷移成本與行為差異 | [跨框架能力封裝與比較](docs/framework-portability.md) |
 | 了解目標、Hook 契約與執行方式 | [架構](docs/architecture.md) |
