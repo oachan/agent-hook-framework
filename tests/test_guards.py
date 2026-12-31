@@ -26,7 +26,8 @@ class Paused(Exception):
 
 def wrap(function, name="pay", *, rules=(), kinds=("email",), patterns=None, **options):
     return guards.wrap(
-        function, name, rules=rules, kinds=kinds, patterns=patterns, refusal=Refused, keep=(Refused, NotRun), ignore=(Paused,), **options,
+        function, name, rules=rules, kinds=kinds, patterns=patterns, refusal=Refused, keep=(Refused, NotRun),
+        control=lambda error: isinstance(error, Paused), **options,
     )
 
 

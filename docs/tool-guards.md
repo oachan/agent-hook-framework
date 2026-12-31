@@ -1,6 +1,6 @@
-# 在 Tool 內檢查與遮蔽
+# 只靠自訂 Tool 保留能力
 
-平台的 Hook 不能拒絕呼叫或改寫結果時，可以把檢查與遮蔽放進自己的 Tool。做法只需要平台允許註冊自訂 Tool，規則與 [`portable_hooks`](portable-hooks.md) 的 Hook 相同。何時該用這種做法，見[能力相容性矩陣](platform-hooks.md#能力相容性矩陣)。
+平台的 Hook 不能拒絕呼叫、改寫結果或修改提示詞時，可以把檢查、遮蔽與[技能目錄](#把技能目錄放進-tool-說明)放進自己的 Tool。做法只需要平台允許註冊自訂 Tool，規則與 [`portable_hooks`](portable-hooks.md) 的 Hook 相同。何時該用這種做法，見[能力相容性矩陣](platform-hooks.md#能力相容性矩陣)。
 
 結果來自本機測試與腳本模型，不代表已在正式平台驗證。
 
@@ -60,6 +60,24 @@ def read_report(region: str) -> str:
 
 規則只看參數，不知道使用者是誰。依身分授權時，仍要由 Tool 或後端用可信的身分檢查。
 
+## 把技能目錄放進 Tool 說明
+
+[`skills()`](portable-hooks.md#技能按需讀取) 把技能目錄放在提示詞，平台不允許修改提示詞時會拒絕啟用，不會自動改用其他做法。這時可以改用 `skills_tool()`，目錄會放在 `read_skill` 的說明裡，不需要掛載 Hook。
+
+```python
+from agent_hook_framework import agent
+from portable_hooks.adapters.agent_profile import skills_tool
+
+assistant = agent.profile(tools=[skills_tool("skills", only=["order_summary"])])
+```
+
+LangChain 從 `portable_hooks.adapters.langchain` 匯入同名函式，放進 `create_agent(model, tools=[skills_tool("skills")])`。安裝方式與[技能按需讀取](portable-hooks.md#技能按需讀取)相同。`agent.profile()` 的 Worker 只需加上 `--app portable_hooks.adapters.agent_profile`。
+
+- 說明只列出開放的技能名稱與簡述，正文在模型呼叫後才送出。讀取規則與 `skills()` 相同，未開放的技能無法讀取。
+- 每個 Agent 的目錄與技能內容隨任務保存，互不影響。
+- 與 `skills()` 擇一使用。同時使用時兩個 Tool 同名，會報錯。
+- 只測過模型收到的內容與讀取結果。真實模型看 Tool 說明時，是否同樣會主動讀取技能，由 [#18](https://github.com/oachan/agent-hook-framework/issues/18) 評估。
+
 ## 限制
 
 - 只保護有加上這層的 Tool，管不到平台內建工具。
@@ -76,7 +94,7 @@ def read_report(region: str) -> str:
 [啟動服務並載入 `dev.env`](development.md#執行測試) 後：
 
 ```sh
-PYTHONPATH=tests uv run --no-sync python -m unittest -v test_guards test_guards_runtime
+PYTHONPATH=tests uv run --no-sync python -m unittest -v test_guards test_guards_runtime test_portable_skills_runtime
 ```
 
 `test_guards` 不需要服務。只在 Python 3.12 測過，3.11 尚未驗證。

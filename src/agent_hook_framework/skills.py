@@ -63,17 +63,26 @@ class Skills:
             self._skills[skill.name] = skill
 
     @classmethod
-    def from_directory(cls, path: str | Path) -> "Skills":
+    def from_directory(cls, path: str | Path, *, only: Iterable[str] | None = None) -> "Skills":
         """Load every ``<path>/<name>/SKILL.md``, the layout that Deep Agents uses. Needs PyYAML.
+
+        ``only`` keeps just the named skills, like ``select()``.
 
         Other text files in a skill's directory become its supporting files. Hidden files are ignored. Files that
         are not UTF-8 text or are over ``MAX_FILE_BYTES`` are left out with a warning.
+
+        Links inside ``path`` are never followed, because one skill could then carry the text of another past the
+        allow list. A linked supporting file is left out with a warning. A linked skill is an error, unless ``only``
+        leaves it out.
         """
         root = Path(path)
         files = sorted(root.glob("*/SKILL.md"))
         if not files:
             raise ValueError(f"No */SKILL.md found in {root}")
-        return cls(_parse(file) for file in files)
+        if only is None:
+            return cls(_parse(file) for file in files)
+        names = list(only)
+        return cls(_parse(file) for file in files if file.parent.name in names or not _is_linked(file)).select(*names)
 
     def __iter__(self) -> Iterator[Skill]:
         return iter(self._skills.values())
@@ -97,11 +106,12 @@ class Skills:
 
 def skills(source: Skills | str | Path, *, only: Sequence[str] | None = None) -> Capability:
     """Give an agent on-demand skills. ``only`` is the allow list; leave it out to allow the whole source."""
-    chosen = source if isinstance(source, Skills) else Skills.from_directory(source)
     if isinstance(only, str):
         raise TypeError("only must be a list of skill names")
-    if only is not None:
-        chosen = chosen.select(*only)
+    if not isinstance(source, Skills):
+        chosen = Skills.from_directory(source, only=only)
+    else:
+        chosen = source if only is None else source.select(*only)
     return {"hooks": [chosen.catalog_hook()], "tools": [chosen.read_tool()]}
 
 
@@ -126,6 +136,10 @@ class ReadSkill:
 
         When the instructions refer to a supporting file, call again with its relative path as `file`.
         """
+        return self.read(name, file)
+
+    def read(self, name: str, file: str = SKILL_FILE) -> str:
+        """Return the text, or raise ``ToolError`` with a reason that the model may see."""
         if name not in self.instructions:
             # Unknown and forbidden names look the same, so the reply does not reveal other skills.
             allowed = ", ".join(self.instructions) or "none"
@@ -155,14 +169,19 @@ class SkillCatalogHook:
         object.__setattr__(self, "skills", dict(self.skills))
 
     async def before_model(self, context: ModelRequestContext) -> ModelRequestContext | None:
+        text = self.text(_tool_name(schema) for schema in context.tools)
+        return replace(context, system_message=_append_text(context.system_message, text)) if text else None
+
+    def text(self, tools: Iterable[str | None]) -> str:
+        """Return the catalog for a request that offers these tools. It is empty when there are no skills."""
         if not self.skills:
-            return None
+            return ""
         lines = ["Available skills:"]
         lines += [f"- {name}: {' '.join(description.split())}" for name, description in self.skills.items()]
         # Without the tool, asking for it would only provoke calls that cannot succeed.
-        if self.tool_name in {_tool_name(schema) for schema in context.tools}:
+        if self.tool_name in tools:
             lines.append(f"When a task matches a skill, call `{self.tool_name}` with its name before you start.")
-        return replace(context, system_message=_append_text(context.system_message, "\n".join(lines)))
+        return "\n".join(lines)
 
 
 @agent.hook("results.filter")
@@ -220,9 +239,15 @@ def _tool_name(schema: dict[str, Any]) -> str | None:
     return function.get("name") if isinstance(function, dict) else schema.get("name")
 
 
+def _is_linked(file: Path) -> bool:
+    return file.parent.is_symlink() or file.is_symlink()
+
+
 def _parse(file: Path) -> Skill:
     import yaml
 
+    if _is_linked(file):
+        raise ValueError(f"{file}: a skill must not be a link; copy it into the directory")
     match = re.match(r"---\s*\n(.*?)\n---\s*(?:\n|$)(.*)", file.read_text(encoding="utf-8"), re.DOTALL)
     if match is None:
         raise ValueError(f"{file} must start with a --- block holding name and description")
@@ -245,7 +270,12 @@ def _supporting_files(root: Path) -> dict[str, str]:
     for item in sorted(root.rglob("*")):
         path = item.relative_to(root)
         hidden = any(part.startswith(".") or part == "__pycache__" for part in path.parts)
-        if hidden or path.as_posix() == SKILL_FILE or not item.is_file():
+        if hidden or path.as_posix() == SKILL_FILE:
+            continue
+        if item.is_symlink():
+            logger.warning("Left out %s: links are not followed", item)
+            continue
+        if not item.is_file():
             continue
         if item.stat().st_size > MAX_FILE_BYTES:
             logger.warning("Left out %s: larger than %d bytes", item, MAX_FILE_BYTES)

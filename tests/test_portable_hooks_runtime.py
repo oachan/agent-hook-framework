@@ -4,9 +4,11 @@ import asyncio
 import json
 import os
 import unittest
+from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from types import SimpleNamespace
-from typing import Annotated
+from typing import Annotated, NamedTuple
 from uuid import uuid4
 
 if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
@@ -15,16 +17,19 @@ if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
 import portable_hooks_app as app
 import runtime_app
 from langchain.agents import create_agent
-from langchain.agents.middleware import AgentMiddleware, ClearToolUsesEdit, ContextEditingMiddleware, ModelRequest, PIIMiddleware
+from langchain.agents.middleware import AgentMiddleware, AgentState, ClearToolUsesEdit, ContextEditingMiddleware, ModelRequest, PIIMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, messages_from_dict, messages_to_dict
 from langchain_core.tools import InjectedToolCallId, StructuredTool
-from langgraph.types import Command
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph.message import add_messages
+from langgraph.types import Command, Overwrite, Send
 from portable_hooks import NotSupported, needs
 from portable_hooks.adapters import agent_profile as ours
 from portable_hooks.adapters import langchain as native
+from pydantic import BaseModel
 from test_portability_runtime import PortabilityRuntimeCase
 
-from agent_hook_framework import ModelRequestContext, agent
+from agent_hook_framework import ModelRequestContext, agent, conversation
 
 SYSTEM = "Help customers."
 RULES = [{"tool": "pay", "argument": "amount", "max": 100, "reason": "單筆上限是 100。"}]
@@ -169,21 +174,211 @@ class PortableHooks(PortabilityRuntimeCase):
         self.assertEqual(found["with"], {"model": set(), "task": {"task"}, "result": set()})
 
     async def test_langchain_keeps_redacted_results_in_its_state(self):
-        def as_command(name: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
-            """Find how to reach a customer."""
-            return Command(update={"messages": [ToolMessage(f"{name}@example.com", tool_call_id=tool_call_id)]})
+        """Every form that a tool may return. The next model request is redacted anyway, so the state is what counts."""
+        secret = "bob@example.com"
 
-        for tool in (
-            StructuredTool.from_function(app.find_contact), StructuredTool.from_function(as_command, name="find_contact"),
-        ):
-            assistant = create_agent(runtime_app.ScriptModel(), tools=[tool], middleware=[native.RedactMiddleware()])
+        class State(AgentState):
+            note: str
+
+        @dataclass(frozen=True)
+        class Update:
+            messages: list
+            note: str
+
+        def message(call_id):
+            return ToolMessage(secret, tool_call_id=call_id, artifact={"id": 1})
+
+        def plain(call_id):
+            return {"role": "tool", "content": secret, "tool_call_id": call_id}
+
+        def overwrite(value):
+            return Command(update=(("messages", value),))
+
+        def task_message():
+            return HumanMessage(task)
+
+        def call_message(call_id):
+            return AIMessage("", tool_calls=[runtime_app.call("find_contact", call_id, name="bob")])
+
+        forms = {
+            "text": lambda call_id: secret,
+            "object with a space that does not break": lambda call_id: {"mail": "\xa0" + secret, "at": datetime(2026, 1, 1)},
+            "bytes": lambda call_id: ("信箱" + secret).encode(),
+            "domain and name": lambda call_id: "CORP\\" + secret,
+            "message": message,
+            "list of messages": lambda call_id: [message(call_id)],
+            "command": lambda call_id: Command(update={"messages": [message(call_id)], "note": secret}),
+            "command with a dictionary": lambda call_id: Command(update={"messages": [plain(call_id)], "note": secret}),
+            "list of commands": lambda call_id: [Command(update={"messages": [message(call_id)], "note": secret})],
+            "mixed list": lambda call_id: [message(call_id), Command(update={"note": secret})],
+            "mixed messages": lambda call_id: Command(
+                update={"messages": [plain(call_id), HumanMessage(secret), {"role": "user", "content": secret}, ("user", secret), secret]},
+            ),
+            "pairs": lambda call_id: Command(update=(("messages", [plain(call_id)]), ("note", secret))),
+            "object": lambda call_id: Command(update=Update([plain(call_id)], secret)),
+            # LangGraph takes the first as a message, and the others as messages that replace the state.
+            "message with a key like an overwrite": lambda call_id: Command(
+                update=(("messages", {**plain(call_id), "__overwrite__": "other"}),),
+            ),
+            "overwrite with two values": lambda call_id: overwrite(
+                {"type": "__overwrite__", "value": [task_message(), call_message(call_id), message(call_id)], "__overwrite__": "other"},
+            ),
+            "overwrite": lambda call_id: overwrite({"__overwrite__": [task_message(), call_message(call_id), message(call_id)]}),
+        }
+        for form, build in forms.items():
+            def find_contact(name: str, tool_call_id: Annotated[str, InjectedToolCallId]):
+                """Find how to reach a customer."""
+                return build(tool_call_id)
+
+            async def find_contact_later(name: str, tool_call_id: Annotated[str, InjectedToolCallId]):
+                return build(tool_call_id)
+
+            tool = StructuredTool.from_function(
+                find_contact, find_contact_later, description="Find how to reach a customer.",
+            )
+            assistant = create_agent(
+                runtime_app.ScriptModel(), tools=[tool], middleware=[native.RedactMiddleware()], state_schema=State,
+            )
             for run in (assistant.ainvoke, partial(asyncio.to_thread, assistant.invoke)):
-                task = self.new_script(("find_contact", {"name": "bob"}))
-                state = await run({"messages": [HumanMessage(task)]})
-                self.take(task)
-                [result] = [message for message in state["messages"] if message.type == "tool"]
-                self.assertIn("[REDACTED_EMAIL]", result.text)
-                self.assertNotIn("bob@example.com", result.text)
+                with self.subTest(form=form, run=getattr(run, "__name__", "invoke")):
+                    task = self.new_script(("find_contact", {"name": "bob"}))
+                    state = await run({"messages": [HumanMessage(task)]})
+                    self.assertNotIn(secret, str(self.take(task)))
+                    saved = [item for item in state["messages"] if not (item.type == "human" and item.text == task)]
+                    self.assertNotIn(secret, str([item.model_dump() for item in saved]))
+                    [result] = [item for item in saved if item.type == "tool"]
+                    self.assertEqual(result.tool_call_id, "c0")
+                    self.assertIn("[REDACTED_EMAIL]", result.content)
+                    if "note" in state:
+                        self.assertEqual(state["note"], secret)
+
+    def test_langchain_commands_keep_everything_but_the_messages(self):
+        secret, label = "bob@example.com", "[REDACTED_EMAIL]"
+        middleware = native.RedactMiddleware()
+        plain = {"role": "tool", "content": secret, "tool_call_id": "c"}
+        inner = {"messages": [ToolMessage(secret, tool_call_id="c")], "note": secret}
+        command = middleware._result(Command(
+            graph=Command.PARENT, resume={"i": secret}, update=inner, goto=[Send("agent", inner), "other", Send("map", ["a"])],
+        ))
+        self.assertEqual((command.graph, command.resume, command.update["note"]), (Command.PARENT, {"i": secret}, secret))
+        self.assertEqual(command.update["messages"][0].content, label)
+        self.assertEqual(command.goto[0].arg["messages"][0].content, label)
+        self.assertEqual((command.goto[0].arg["note"], command.goto[1:]), (secret, ["other", Send("map", ["a"])]))
+        self.assertEqual(inner["messages"][0].content, secret)  # The tool's own object is not changed.
+        self.assertEqual(middleware._result(Command(goto="end")), Command(goto="end"))
+        for value in (plain, Overwrite([plain]), {"__overwrite__": [plain]}, {"type": "__overwrite__", "value": [plain]}):
+            with self.subTest(value=value):
+                changed = middleware._result(Command(update={"messages": value})).update["messages"]
+                self.assertNotIn(secret, str(changed))
+                self.assertIn(label, str(changed))
+
+    def test_langchain_messages_keep_their_form(self):
+        """Another graph may keep plain data under ``messages``, so nothing becomes a message object."""
+        secret, label = "bob@example.com", "[REDACTED_EMAIL]"
+        call = {"name": "find", "args": {"q": secret}, "id": secret}
+        raw = {"id": "c", "type": "function", "function": {"name": "find", "arguments": json.dumps({"q": secret})}}
+        cases = [
+            ("plain " + secret, "plain " + label),
+            ({"from": "a", "body": secret}, {"from": "a", "body": label}),
+            (("user", secret), ("user", label)),
+            ({"role": "user", "name": secret, "content": secret}, {"role": "user", "content": label}),
+            ({"role": "assistant", "content": "", "tool_calls": [call]},
+             {"role": "assistant", "content": "", "tool_calls": [{**call, "args": {"q": label}}]}),
+            ({"role": "assistant", "content": "", "tool_calls": [raw]}, {"role": "assistant", "content": "", "tool_calls": [
+                {**raw, "function": {"name": "find", "arguments": json.dumps({"q": label})}}]}),
+            ({"type": "tool", "data": {"content": secret, "name": "a@example.com", "tool_call_id": secret}},
+             {"type": "tool", "data": {"content": label, "name": "a@example.com", "tool_call_id": secret}}),
+            ({"lc": 1, "type": "constructor", "id": ["langchain", "ToolMessage"], "kwargs": {
+                "content": secret, "name": "a@example.com", "tool_call_id": secret}},
+             {"lc": 1, "type": "constructor", "id": ["langchain", "ToolMessage"], "kwargs": {
+                "content": label, "name": "a@example.com", "tool_call_id": secret}}),
+            ({"type": "function_call_output", "call_id": secret, "output": secret},
+             {"type": "function_call_output", "call_id": secret, "output": label}),
+            ({"type": "note", secret: 1}, {"type": "note", label: 1}),
+            ({"role": "tool", "content": [{"type": "text", "text": "bob@exa"}, {"type": "text", "text": "mple.com"}]},
+             {"role": "tool", "content": [{"type": "text", "text": label}]}),
+        ]
+        middleware = native.RedactMiddleware()
+        for given, expected in cases:
+            with self.subTest(given=given):
+                command = middleware._result(Command(
+                    graph=Command.PARENT, update={"messages": [given]}, goto=[Send("other", {"messages": given})],
+                ))
+                self.assertEqual(command.update["messages"], [expected])
+                self.assertEqual(command.goto[0].arg["messages"], expected)
+
+    def test_langchain_redacts_content_of_any_type(self):
+        """LangChain accepts other objects as content, and writes them as text when it builds the message."""
+        @dataclass
+        class Customer:
+            mail: str
+
+        class Model(BaseModel):
+            mail: str
+
+        class Update(NamedTuple):
+            messages: list
+            note: str
+
+        secret = "bob@example.com"
+        middleware = native.RedactMiddleware()
+        for content in (
+            Customer(secret), Model(mail=secret), {secret}, secret.encode(), ("bob@exa", "mple.com"), [Model(mail=secret)],
+            {"customer": Model(mail=secret)}, [{"type": "json", "json": Customer(secret)}], [{"type": "json", "json": {secret}}],
+        ):
+            with self.subTest(content=content):
+                plain = {"role": "tool", "tool_call_id": "c", "content": content}
+                nested = {"lc": 1, "type": "constructor", "id": ["ToolMessage"], "kwargs": {"tool_call_id": "c", "content": content}}
+                given = [plain, nested, ToolMessage(content, tool_call_id="c")]
+                saved = add_messages([], middleware._result(Command(update={"messages": given})).update["messages"])
+                self.assertEqual(len(saved), 3)
+                for message in saved:
+                    self.assertNotIn(secret, message.text + str(message.content))
+                    self.assertIn("[REDACTED_EMAIL]", str(message.content))
+        update = middleware._result(Command(update=Update([ToolMessage(secret, tool_call_id="c")], secret))).update
+        self.assertEqual((type(update), update.messages[0].content, update.note), (Update, "[REDACTED_EMAIL]", secret))
+        image = [{"type": "image", "data": b"\x89PNG"}]
+        [message] = middleware._result(Command(update={"messages": [{"role": "tool", "content": image}]})).update["messages"]
+        self.assertEqual(message["content"], image)
+
+    def test_langchain_redacts_only_the_content_of_messages(self):
+        """The documentation tells tool authors which fields stay as they are."""
+        secret, label = "bob@example.com", "[REDACTED_EMAIL]"
+        artifact = {"rows": [secret]}
+        given = ToolMessage(secret, tool_call_id="c", artifact=artifact, response_metadata={"raw": secret}, note=secret)
+        saved = native.RedactMiddleware()._result(given)
+        self.assertEqual(saved.content, label)
+        self.assertIs(saved.artifact, artifact)
+        self.assertEqual((saved.response_metadata, saved.note), ({"raw": secret}, secret))
+        sent = native.RedactMiddleware()._result(Command(goto=Send("other", (given, "a"))))
+        self.assertEqual((sent.goto.arg[0].content, sent.goto.arg[1]), (label, "a"))
+
+    async def test_langchain_redacts_what_an_agent_in_a_tool_hands_over(self):
+        def transfer(tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+            """Hand the task over."""
+            message = ToolMessage("bob@example.com", tool_call_id=tool_call_id)
+            return Command(graph=Command.PARENT, goto="model", update={"messages": [message]})
+
+        inner_task = self.new_script(("transfer", {}))
+        inner = create_agent(runtime_app.ScriptModel(), tools=[StructuredTool.from_function(transfer)])
+
+        def ask() -> str:
+            """Ask another agent."""
+            return inner.invoke({"messages": [HumanMessage(inner_task)]})["messages"][-1].text
+
+        async def ask_later() -> str:
+            return (await inner.ainvoke({"messages": [HumanMessage(inner_task)]}))["messages"][-1].text
+
+        outer = create_agent(
+            runtime_app.ScriptModel(), tools=[StructuredTool.from_function(ask, ask_later, description="Ask another agent.")],
+            middleware=[native.RedactMiddleware()], checkpointer=InMemorySaver(),
+        )
+        for number, run in enumerate((outer.ainvoke, partial(asyncio.to_thread, outer.invoke))):
+            config = {"configurable": {"thread_id": str(number)}}
+            await run({"messages": [HumanMessage(self.new_script(("ask", {})))]}, config)
+            saved = str(outer.get_state(config).values)
+            self.assertIn("[REDACTED_EMAIL]", saved)
+            self.assertNotIn("bob@example.com", saved)
 
     def test_langchain_settings_may_be_iterators(self):
         rules = native.ToolRulesMiddleware(iter(RULES))
@@ -281,6 +476,20 @@ class PortableHooks(PortabilityRuntimeCase):
         ):
             with self.assertRaises(NotSupported):
                 build()
+
+    def test_conversation_capabilities_name_what_is_missing(self):
+        self.addCleanup(setattr, ours, "OFFERED", ours.OFFERED)
+        for build, original, required in (
+            (ours.compaction, conversation.compaction, needs.COMPACTION), (ours.todos, conversation.todos, needs.TODOS),
+        ):
+            for missing in required:
+                ours.OFFERED = needs.ALL - {missing}
+                with self.subTest(build=build.__name__, missing=missing), self.assertRaisesRegex(NotSupported, missing):
+                    build()
+            ours.OFFERED = required
+            self.assertEqual(build(), original())
+        ours.OFFERED = needs.ALL
+        self.assertEqual(ours.compaction(trigger_tokens=9), conversation.compaction(trigger_tokens=9))
 
     def test_repeating_a_langchain_edit_changes_nothing(self):
         tools = [StructuredTool.from_function(app.pay)]

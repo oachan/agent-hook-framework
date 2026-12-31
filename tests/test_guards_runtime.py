@@ -16,7 +16,8 @@ import runtime_app
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException
-from langgraph.types import Command
+from langgraph.errors import ParentCommand
+from langgraph.types import Command, interrupt
 from portable_hooks.adapters import agent_profile as ours
 from portable_hooks.adapters import langchain as native
 from test_portability_runtime import PortabilityRuntimeCase
@@ -153,6 +154,23 @@ class Guards(PortabilityRuntimeCase):
             with self.subTest(value=type(value).__name__):
                 content, _, _ = await self.on_langchain("contact", {}, native.guarded_tool(contact, "contact", kinds=iter(["email"])))
                 self.assertEqual(content, expected)
+
+    def test_langgraph_control_passes_but_a_handover_is_redacted(self):
+        def hand_over():
+            """Hand over."""
+            raise ParentCommand(Command(graph=Command.PARENT, update={"messages": [ToolMessage("bob@example.com", tool_call_id="c")]}))
+
+        with self.assertRaises(ParentCommand) as caught:
+            native.guarded_tool(hand_over, "hand_over").invoke({})
+        self.assertEqual(caught.exception.args[0].update["messages"][0].content, "[REDACTED_EMAIL]")
+
+        def ask():
+            """Ask a person."""
+            return interrupt("ok?")
+
+        key = self.new_script("ask", {})
+        state = create_agent(runtime_app.ScriptModel(), tools=[native.guarded_tool(ask, "ask")]).invoke({"messages": [HumanMessage(key)]})
+        self.assertEqual(state["__interrupt__"][0].value, "ok?")
 
 
 if __name__ == "__main__":

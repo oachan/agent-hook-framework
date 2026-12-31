@@ -24,13 +24,14 @@ def wrap(
     patterns: Mapping[str, str] | None,
     refusal: type[Exception],
     keep: tuple[type[Exception], ...] = (),
-    ignore: tuple[type[Exception], ...] = (),
+    control: Callable[[Exception], bool] = lambda error: False,
     clean: Callable[[Any], Any] | None = None,
 ) -> Callable[..., Any]:
     """Return the function with the rules checked before it runs, and personal data hidden in what leaves it.
 
     ``refusal`` is raised for a call that breaks a rule. An error message with personal data is replaced: the types in
-    ``keep`` stay what they are, those in ``ignore`` are left alone, and any other becomes ``ToolCrashed``.
+    ``keep`` stay what they are, and any other becomes ``ToolCrashed``. ``control`` returns True for an error that is
+    not a failure but steers the platform. It may redact that error itself, which is then raised as it is.
     ``clean`` redacts a result that is not plain data.
     """
     if isinstance(function, type) or not inspect.isroutine(function):
@@ -70,7 +71,7 @@ def wrap(
     def failure(error: Exception) -> Exception | None:
         """Return the error to raise instead, or None to keep it with its type and traceback."""
         text = str(error)
-        if not hides or isinstance(error, ignore) or hide(text) == text:
+        if not hides or control(error) or hide(text) == text:
             return None
         kind = next((kind for kind in keep if isinstance(error, kind)), None)
         return kind(hide(text)) if kind else ToolCrashed(hide(f"{type(error).__name__}: {text}"))

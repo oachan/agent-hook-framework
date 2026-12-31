@@ -16,7 +16,7 @@ from pydantic import PrivateAttr
 
 from agent_hook_framework import HookDispatcher, ModelRequestContext, ToolResponseContext, agent
 from agent_hook_framework.integrations.deepagents import create_local_agent
-from agent_hook_framework.skills import MAX_FILE_BYTES, FilterResultHook, ReadSkill, Skill, SkillCatalogHook, Skills
+from agent_hook_framework.skills import MAX_FILE_BYTES, FilterResultHook, ReadSkill, Skill, SkillCatalogHook, Skills, skills
 from profile_double import ProfileDouble
 
 MARKER = "FMT-7Q2X"
@@ -272,6 +272,43 @@ class SkillDefinitionTests(unittest.IsolatedAsyncioTestCase):
                 (skill,) = Skills.from_directory(root)
         self.assertEqual(skill.files, {"reference/codes.md": "codes"})
         self.assertEqual([Path(record.args[0]).name for record in logs.records], ["big.txt", "data.bin", "logo.png"])
+
+    def test_links_are_never_followed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root, outside = base / "skills", base / "outside"
+            for path, name in ((root / "alpha", "alpha"), (root / "beta", "beta"), (outside / "gamma", "gamma")):
+                (path / "reference").mkdir(parents=True)
+                (path / "SKILL.md").write_text(f"---\nname: {name}\ndescription: d\n---\nBODY-{name}\n")
+                (path / "reference" / "real.md").write_text("kept")
+            (base / "secret.txt").write_text("SECRET")
+            (root / "alpha" / ".hidden").write_text("SECRET")
+            for link, target in {
+                "other.md": "../beta/SKILL.md", "reference/up.md": "../../beta/reference/real.md", "folder": "../beta",
+                "secret.md": str(base / "secret.txt"), "shown.md": ".hidden", "broken.md": "nowhere", "loop.md": "loop.md",
+            }.items():
+                (root / "alpha" / link).symlink_to(target)
+            (base / "linked").symlink_to(root)
+            for source in (root, base / "linked"):  # The caller chooses the root, so it may be a link.
+                with self.assertLogs("agent_hook_framework.skills", "WARNING") as logs:
+                    [alpha] = Skills.from_directory(source).select("alpha")
+                self.assertEqual(dict(alpha.files), {"reference/real.md": "kept"})
+                self.assertEqual(len(logs.output), 7)
+
+            for link in (root / "gamma", root / "gamma" / "SKILL.md"):
+                link.parent.mkdir(exist_ok=True)
+                link.symlink_to(outside / link.relative_to(root))
+                with self.subTest(link=link.name):
+                    for only in (None, ["gamma"], ["beta", "gamma"]):
+                        with self.assertRaisesRegex(ValueError, "gamma.*link"):
+                            skills(root, only=only)
+                    # A linked skill that is not allowed does not get in the way of the others.
+                    for only in (["beta"], []):
+                        [tool] = skills(root, only=iter(only))["tools"]
+                        self.assertEqual(list(tool.instructions), only)
+                    with self.assertRaisesRegex(ValueError, "Unknown skills: missing"):
+                        skills(root, only=["beta", "missing"])
+                link.unlink()
 
     def test_skill_directories_load_and_report_the_bad_file(self):
         with tempfile.TemporaryDirectory() as root:

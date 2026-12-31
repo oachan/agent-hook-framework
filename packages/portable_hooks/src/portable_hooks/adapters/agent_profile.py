@@ -2,17 +2,25 @@
 
     assistant = agent.profile(hooks=[RedactHook(), ToolRulesHook([{"tool": "delete_order"}])])
 
-The Worker's ``--app`` module must import this module, which registers the hooks.
+The Worker's ``--app`` module must import this module, which registers the hooks. For ``skills()``, it must import
+``agent_hook_framework.skills`` too.
 """
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from agent_hook_framework import agent
+from agent_hook_framework.capabilities import Capability
 from agent_hook_framework.errors import ToolNotRun
+from agent_hook_framework.runtime.registry import SOURCES, ExternalTool
 
 from .. import context, guards, needs, prompt, redaction, tool_rules
+from . import _skills
+
+if TYPE_CHECKING:
+    from agent_hook_framework.skills import Skills
 
 # Each one has an effect in tests/test_portable_hooks_runtime.py, against the real runtime.
 OFFERED = needs.ALL
@@ -128,3 +136,70 @@ def guard(
         # The runtime decides by these types whether the model may correct the call, and whether the tool ran.
         keep=(agent.ToolError, ToolNotRun),
     )
+
+
+def skills(source: "Skills | str | Path", *, only: Sequence[str] | None = None) -> Capability:
+    """Give an agent on-demand skills: ``agent.profile(**skills("skills", only=["order_summary"]))``."""
+    needs.require("On-demand skills", needs.SKILLS, OFFERED)
+    # Imported here, because it takes the tool name read_skill, which agents without skills may use for their own.
+    from agent_hook_framework import skills as framework_skills
+
+    return framework_skills.skills(source, only=only)
+
+
+def skills_tool(source: "Skills | str | Path", *, only: Sequence[str] | None = None) -> ExternalTool:
+    """Give an agent on-demand skills with a tool alone: ``agent.profile(tools=[skills_tool("skills")])``.
+
+    For a platform whose hooks cannot change the prompt: the catalog is in the tool's description. Use it instead of
+    ``skills()``, not next to it. The Worker needs only this module.
+    """
+    needs.require("On-demand skills in a tool", needs.SKILLS_TOOL, OFFERED)
+    reader, description = _skills.reader_and_description(source, only)
+    return ExternalTool(
+        _skills.name(), description, _skills.PARAMETERS, _SKILLS_SOURCE,
+        {"instructions": reader.instructions, "files": reader.files}, idempotent=True,
+    )
+
+
+class _SkillReader:
+    """Runs on the Worker, from the settings that ``skills_tool()`` stored with the run."""
+
+    def __init__(self, tool: ExternalTool) -> None:
+        from agent_hook_framework.skills import ReadSkill
+
+        self._name, self._reader = tool.name, ReadSkill(**tool.config)
+
+    def problem(self, arguments: dict[str, Any]) -> str | None:
+        known = _skills.PARAMETERS["properties"]
+        if unknown := sorted(set(arguments) - set(known)):
+            return f"{self._name} does not accept {', '.join(unknown)}."
+        wrong = [key for key in known if key in arguments and not isinstance(arguments[key], str)]
+        wrong += [key for key in _skills.PARAMETERS["required"] if key not in arguments]
+        return f"invalid arguments for {self._name}. Give {' and '.join(wrong)} as text." if wrong else None
+
+    async def call(self, arguments: dict[str, Any]) -> str:
+        return self._reader.read(arguments["name"], arguments.get("file", _skills.PARAMETERS["properties"]["file"]["default"]))
+
+
+_SKILLS_SOURCE = "portable.skills"
+SOURCES[_SKILLS_SOURCE] = _SkillReader
+
+
+def compaction(*, trigger_tokens: int = 50_000) -> Capability:
+    """Let the model replace the older conversation with its own summary, where the platform allows it.
+
+    The Worker's ``--app`` must import ``agent_hook_framework.conversation`` too, also for ``todos()``.
+    """
+    needs.require("Compaction", needs.COMPACTION, OFFERED)
+    # Imported here for the same reason as in skills().
+    from agent_hook_framework import conversation
+
+    return conversation.compaction(trigger_tokens=trigger_tokens)
+
+
+def todos() -> Capability:
+    """Give the model a to-do list that lasts for one run, where the platform allows it."""
+    needs.require("The to-do list", needs.TODOS, OFFERED)
+    from agent_hook_framework import conversation
+
+    return conversation.todos()

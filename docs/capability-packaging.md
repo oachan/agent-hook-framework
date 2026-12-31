@@ -93,7 +93,7 @@ uv run --no-sync python -m agent_hook_framework.examples.on_demand_skills.two_ag
 | 依賴 | `agent-hook-framework[runtime]`，不需要 Deep Agents |
 | 狀態與清理 | 無跨任務狀態。技能內容會隨每次任務存進 PostgreSQL，目前沒有自動清理 |
 
-隱藏檔（例如 `.env`）與 `__pycache__` 不會載入。非文字檔與超過 100 KB 的檔案會略過，並記錄警告。
+隱藏檔（例如 `.env`）與 `__pycache__` 不會載入。非文字檔、超過 100 KB 的檔案與符號連結會略過，並記錄警告。根目錄可以是符號連結，要載入的技能子目錄或 `SKILL.md` 是符號連結時會報錯。目前不檢查硬連結，會視為一般檔案。
 
 **接收者**
 
