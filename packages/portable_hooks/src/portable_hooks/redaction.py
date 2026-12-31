@@ -46,10 +46,10 @@ FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature"}
 _MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
 # Never renamed.
 _FIELDS = FIXED | MEDIA | _MEDIA_DATA | {"cache_control", "text", "content", "extras", "name", "input", "output"}
-# An address, an uploaded file, or encoded bytes. Anything else in a media field is checked like other data.
-_MEDIA_VALUE = re.compile(
-    r"(?:https?|gs|s3)://\S+|file[-_]\w+|(?:data:[^,\s]*;base64,[A-Za-z0-9+/_\s-]*|[A-Za-z0-9+/_\s-]{64,})={0,2}\s*",
-)
+# An address, an uploaded file, or encoded bytes, maybe in long lines. Anything else in a media field, such as text with
+# spaces, is checked like other data.
+_BASE64 = r"(?:[A-Za-z0-9+/_-]{60,}\r?\n)*[A-Za-z0-9+/_-]*={0,2}\s*"
+_MEDIA_VALUE = re.compile(rf"(?:https?|gs|s3)://\S+|file[-_]\w+|data:[^,\s]*;base64,{_BASE64}|(?=[^\s=]{{60}}){_BASE64}")
 _MODEL = {"assistant", "ai", "AIMessageChunk"}
 _TYPE_NAME = re.compile(r"[a-z][a-z0-9_-]*")
 # In valid JSON: a string, with the colon after a key, a bracket, or a number.
@@ -157,6 +157,8 @@ def redact_message(
     accept only plain names.
     """
     role, content, ids = message.get("role") or message.get("type"), message.get("content"), [message.get("tool_call_id")]
+    if message.get("type") == "tool" or message.get("tool_call_id"):
+        role = "tool"  # Whatever role the tool gave its own message.
     if role != "tool" and isinstance(content, list):  # Anthropic's own form has results in a user message.
         ids = [block.get("tool_use_id") for block in content if isinstance(block, dict) and block.get("type") == "tool_result"]
     ids = {item for item in ids if isinstance(item, str)}
@@ -183,11 +185,13 @@ def _block(
     if not isinstance(kind, str):
         return redact(block, kinds, patterns)
     media, result = kind in MEDIA, {}
+    # A text file may hold its text as it is, unless it says that it is encoded.
+    plain = str(block.get("mime_type") or block.get("media_type")).startswith("text/") and block.get("source_type") != "base64"
     for key, item in block.items():
         text = item if isinstance(item, str) else ""
         if key == "type" and _TYPE_NAME.fullmatch(text) or key in FIXED - {"signature"} and text in ids:
             result[key] = item
-        elif media and key in _MEDIA_DATA and _MEDIA_VALUE.fullmatch(text):
+        elif media and key in _MEDIA_DATA and not (plain and key == "data") and _MEDIA_VALUE.fullmatch(text):
             result[key] = item
         elif key == "content" and kind in RESULTS:
             result[key] = redact_content(item, kinds, patterns, ids=ids)
@@ -215,6 +219,8 @@ def _model_block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] |
             kept = {name: value for name, value in item.items() if name in FIXED and isinstance(value, str)}
             rest = {name: redact(value, kinds, patterns) for name, value in item.items()}
             result[key] = {**_rename(rest, kinds, patterns), **kept}
+        elif kind == "non_standard" and key == "value":  # Where LangChain keeps a provider's own block.
+            result[key] = _model_block(item, kinds, patterns)
         elif media and isinstance(item, dict):
             result[key] = _media(item, kind, _model_block, kinds, patterns)
         else:
@@ -226,6 +232,8 @@ def _media(
     item: dict[str, Any], kind: str, redact_one: Callable[..., Any], kinds: Sequence[str], patterns: Mapping[str, str] | None,
 ) -> dict[str, Any]:
     """Redact the part of a media block that holds its data, which may have a type of its own, such as base64."""
+    if item.get("type") == "text":
+        return redact(item, kinds, patterns)
     result = redact_one({**item, "type": kind}, kinds, patterns)
     if "type" in item:
         return {**result, "type": redact(item["type"], kinds, patterns)}

@@ -208,6 +208,12 @@ class PortableHooks(PortabilityRuntimeCase):
             "data with a signature": lambda call_id: ToolMessage(
                 [{"type": "json", "content": [{"signature": {secret: secret}, "mail": secret}]}], tool_call_id=call_id,
             ),
+            "data like blocks": lambda call_id: ToolMessage([
+                {"type": "document", "content": [{"type": "text", "id": secret, "signature": secret}]},
+                {"type": "tool_call", "name": {secret: secret}}, {"type": "reasoning", "reasoning": secret},
+                {"type": "tool_result", "tool_use_id": secret, "content": [{"type": "text", "text": secret, "id": secret}]},
+                {"type": "document", "source": {"type": "text", "data": secret}},
+            ], tool_call_id=call_id),
             "message": message,
             "list of messages": lambda call_id: [message(call_id)],
             "command": lambda call_id: Command(update={"messages": [message(call_id)], "note": secret}),

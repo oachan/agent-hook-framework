@@ -232,6 +232,11 @@ class Redaction(unittest.TestCase):
             with self.subTest(message=message):
                 self.assertEqual(redact_message({**message, "content": [block]})["content"], [expected])
         self.assertEqual(redact_content([block]), [hidden])
+        # A tool can not pass its message off as a reply.
+        for claim in ({"role": "assistant", "type": "tool"}, {"role": "assistant", "tool_call_id": "c"}):
+            self.assertEqual(redact_message({**claim, "content": [block]})["content"], [hidden])
+        kept = {"type": "non_standard", "value": {"type": "thinking", "thinking": mail, "signature": "s"}}
+        self.assertEqual(redact_content([kept], from_model=True), [kept])
         # The ID that pairs a result with its call stays in the content too, but nowhere else.
         paired = {"role": "tool", "tool_call_id": mail, "content": [{**block, "by": mail}]}
         self.assertEqual(redact_message(paired)["content"][0]["tool_use_id"], mail)
@@ -248,10 +253,29 @@ class Redaction(unittest.TestCase):
         ):
             with self.subTest(block=block):
                 self.assertEqual(redact_content([block]), [block])
-        for block in ({"type": "file", "data": mail}, {"type": "image", "url": mail}, {"type": "file", "file": {"file_data": f"data:,{mail}"}}):
+        wrapped = "\n".join([data[:64], data[64:]]) + "\n"
+        encoded = {"type": "file", "source_type": "base64", "mime_type": "text/plain", "data": data}
+        for block in ({"type": "image", "base64": wrapped}, encoded):
+            self.assertEqual(redact_content([block]), [block])
+        # Text in the place of bytes is checked, even without any punctuation.
+        note = f"Customer Bob Lee phone 0912345678 please call back tomorrow {'and again ' * 5}"
+        for block in (
+            {"type": "file", "data": mail}, {"type": "image", "url": mail}, {"type": "file", "file": {"file_data": f"data:,{mail}"}},
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": note}},
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "0912345678-" * 8}},
+            {"type": "file", "mime_type": "text/plain", "data": "0912345678-" * 8},
+            {"type": "file", "data": note}, {"type": "file", "data": note.replace(" ", "\n")},
+            {"type": "file", "url": f"data:text/plain;base64,{note}"},
+        ):
             with self.subTest(block=block):
-                self.assertIn(label, str(redact_content([block])))
-                self.assertNotIn(mail, str(redact_content([block])))
+                changed = str(redact_content([block]))
+                self.assertIn("[REDACTED_", changed)
+                self.assertNotIn(mail, changed)
+                self.assertNotIn("0912345678", changed)
+        started = time.perf_counter()
+        for value in ("a" * 64 + " " * 200000 + "!", ("a" * 64 + "\n") * 5000 + "!", "a" * 400000 + "!"):
+            redact_content([{"type": "image", "data": value}])
+        self.assertLess(time.perf_counter() - started, 5)
 
     def test_own_patterns_and_unsafe_settings(self):
         self.assertEqual(redact("EMP-123 bob@example.com", [], {"employee": r"EMP-\d+"}), "[REDACTED_EMPLOYEE] bob@example.com")
