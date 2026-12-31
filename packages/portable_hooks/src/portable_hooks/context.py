@@ -4,6 +4,8 @@ import json
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
+from .redaction import CALLS, MEDIA, SIGNED
+
 CLEARED = "[cleared]"
 
 
@@ -43,14 +45,19 @@ def results_to_clear(
 def estimate_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
     """Estimate from text and tool arguments: four ASCII characters, or one other character, count as a token.
 
-    Real tokenizers differ, and images, the system prompt, and tool definitions are not included.
+    Structured blocks count with their JSON. Real tokenizers differ, and images, reasoning, the system prompt, and tool definitions are not included.
     """
     parts = []
     for message in messages:
         content = message.get("content")
         blocks = content if isinstance(content, list) else [content]
-        parts += [block["text"] if isinstance(block, dict) and "text" in block else block for block in blocks
-                  if isinstance(block, str) or isinstance(block, dict) and isinstance(block.get("text"), str)]
+        for block in blocks:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") not in MEDIA | SIGNED | CALLS:  # Calls are counted below.
+                parts.append(json.dumps(block, ensure_ascii=False, default=str))
         parts += [json.dumps(call["args"], ensure_ascii=False) for call in message.get("tool_calls") or ()]
     text = "".join(parts)
     ascii_length = sum(character.isascii() for character in text)

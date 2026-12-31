@@ -35,11 +35,11 @@ KINDS: dict[str, tuple[re.Pattern[str], Callable[[str], bool] | None]] = {
 }
 DEFAULT_KINDS = tuple(KINDS)
 
-_SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
-_MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
+SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
+MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
 _MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
 _FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
-_CALLS = {"tool_use", "server_tool_use", "tool_call", "server_tool_call", "function_call"}  # Their name is a tool.
+CALLS = {"tool_use", "server_tool_use", "tool_call", "server_tool_call", "function_call"}  # Their name is a tool.
 _JSON_VALUE = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*')  # A string or a number in valid JSON.
 _PROTOCOL_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)_*$")
 
@@ -144,9 +144,9 @@ def redact_message(
 def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
     if not isinstance(block, dict):
         return redact(block, kinds, patterns)
-    if block.get("type") in _SIGNED:
+    if block.get("type") in SIGNED:
         return block
-    media, call = block.get("type") in _MEDIA, block.get("type") in _CALLS
+    media, call = block.get("type") in MEDIA, block.get("type") in CALLS
     result = {}
     for key, item in block.items():
         if key in _FIXED or call and key == "name" or media and key in _MEDIA_DATA and isinstance(item, str):

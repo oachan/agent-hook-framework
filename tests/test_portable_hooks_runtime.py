@@ -1,8 +1,12 @@
 """The same portable logic on ``agent.profile()`` (real Temporal and PostgreSQL) and on LangChain's ``create_agent``."""
 
+import asyncio
 import json
 import os
 import unittest
+from functools import partial
+from types import SimpleNamespace
+from typing import Annotated
 from uuid import uuid4
 
 if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
@@ -11,9 +15,10 @@ if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
 import portable_hooks_app as app
 import runtime_app
 from langchain.agents import create_agent
-from langchain.agents.middleware import AgentMiddleware, ClearToolUsesEdit, ContextEditingMiddleware, PIIMiddleware
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict, messages_to_dict
-from langchain_core.tools import StructuredTool
+from langchain.agents.middleware import AgentMiddleware, ClearToolUsesEdit, ContextEditingMiddleware, ModelRequest, PIIMiddleware
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, messages_from_dict, messages_to_dict
+from langchain_core.tools import InjectedToolCallId, StructuredTool
+from langgraph.types import Command
 from portable_hooks import NotSupported, needs
 from portable_hooks.adapters import agent_profile as ours
 from portable_hooks.adapters import langchain as native
@@ -107,6 +112,15 @@ class PortableHooks(PortabilityRuntimeCase):
         (requests, _), _ = await self.on_profile(self.new_script(), [ours.PromptHook(sections)])
         self.assertEqual(requests[0][0][1], f"{SYSTEM}\n\nFor this model.")
 
+        middleware = native.PromptMiddleware(iter(sections))
+        for model, expected in ((SimpleNamespace(model_id="default"), f"{SYSTEM}\n\nFor this model."), (SimpleNamespace(), None)):
+            request = ModelRequest(model=model, messages=[], system_message=SystemMessage(SYSTEM))
+            if expected:
+                self.assertEqual(middleware.edit(request).system_message.content, expected)
+            else:
+                with self.assertRaises(NotSupported):
+                    middleware.edit(request)
+
     async def test_limited_arguments_that_are_missing_or_of_the_wrong_type_never_run(self):
         # A tool with a loose signature, so that only the rule can stop the call.
         for arguments in ({"amount": 500}, {}, {"amount": "50"}):
@@ -119,8 +133,9 @@ class PortableHooks(PortabilityRuntimeCase):
                     runtime_app.ScriptModel(), tools=[StructuredTool.from_function(app.transfer)],
                     middleware=[native.ToolRulesMiddleware(rules)],
                 )
-                await assistant.ainvoke({"messages": [HumanMessage(task)]})
-                self.assertEqual(on_profile, self.take(task))
+                for run in (assistant.ainvoke, partial(asyncio.to_thread, assistant.invoke)):
+                    await run({"messages": [HumanMessage(task)]})
+                    self.assertEqual(on_profile, self.take(task))
                 self.assertEqual(on_profile[1], [])
                 self.assertIn("amount must be", result.messages[2]["data"]["content"])
 
@@ -152,6 +167,29 @@ class PortableHooks(PortabilityRuntimeCase):
         self.assertEqual(found["without"], {"model": set(secrets), "task": {"task"}, "result": {"result", "number"}})
         # The record keeps the task as given.
         self.assertEqual(found["with"], {"model": set(), "task": {"task"}, "result": set()})
+
+    async def test_langchain_keeps_redacted_results_in_its_state(self):
+        def as_command(name: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+            """Find how to reach a customer."""
+            return Command(update={"messages": [ToolMessage(f"{name}@example.com", tool_call_id=tool_call_id)]})
+
+        for tool in (
+            StructuredTool.from_function(app.find_contact), StructuredTool.from_function(as_command, name="find_contact"),
+        ):
+            assistant = create_agent(runtime_app.ScriptModel(), tools=[tool], middleware=[native.RedactMiddleware()])
+            for run in (assistant.ainvoke, partial(asyncio.to_thread, assistant.invoke)):
+                task = self.new_script(("find_contact", {"name": "bob"}))
+                state = await run({"messages": [HumanMessage(task)]})
+                self.take(task)
+                [result] = [message for message in state["messages"] if message.type == "tool"]
+                self.assertIn("[REDACTED_EMAIL]", result.text)
+                self.assertNotIn("bob@example.com", result.text)
+
+    def test_langchain_settings_may_be_iterators(self):
+        rules = native.ToolRulesMiddleware(iter(RULES))
+        self.assertIsNotNone(rules._refusal({"name": "pay", "args": {"amount": 500}, "id": "c"}))
+        message = native.RedactMiddleware(iter(["email"]))._result(ToolMessage("bob@example.com", tool_call_id="c"))
+        self.assertEqual(message.content, "[REDACTED_EMAIL]")
 
     async def test_a_nested_value_of_the_wrong_type_cannot_be_configured(self):
         for build in (ours.ToolRulesHook, native.ToolRulesMiddleware):

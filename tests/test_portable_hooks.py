@@ -238,6 +238,13 @@ class Clearing(unittest.TestCase):
         messages[2]["tool_call_id"] = "other"
         self.assertEqual(results_to_clear(messages, trigger_tokens=0, keep=1), [4])
 
+    def test_structured_results_count_but_images_do_not(self):
+        def size(block):
+            return context.estimate_tokens([{"role": "tool", "content": [block]}])
+
+        self.assertGreater(size({"type": "json", "json": {"k": "z" * 4000}}), 1000)
+        self.assertEqual(size({"type": "image", "base64": "z" * 4000}), 0)
+
     def test_a_name_in_place_of_a_list_is_rejected(self):
         with self.assertRaises(ValueError):
             context.check_settings(1, 1, "log")
@@ -259,6 +266,7 @@ class ToolRules(unittest.TestCase):
         tool_rules.check_settings(rules)
         good = {"amount": 100, "currency": "TWD"}
         self.assertIsNone(check_tool_call("pay", good, rules))
+        self.assertIsNone(check_tool_call("pay", {**good, "amount": 1}, rules))
         self.assertIsNone(check_tool_call("lookup", {}, rules))
         for change, reason in (
             ({"amount": 100.5}, "at most 100"), ({"amount": 0}, "at least 1"), ({"amount": "500"}, "must be a number"),
@@ -377,6 +385,22 @@ class PlatformPermissions(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(NotSupported, name):
                 require(name, required, self.READS)
         require("audit", {needs.READ_CALL, needs.READ_RESULT}, self.READS)
+
+    def test_a_platform_that_shows_only_the_newest_message_cannot_protect_older_ones(self):
+        messages, _ = self.run_hooks(needs.ALL - {needs.READ_HISTORY})
+        self.assertNotIn("amy@example.com", str(messages[-1:]))
+        self.assertNotEqual([message["content"] for message in messages], ["[REDACTED_EMAIL]", "[REDACTED_TW_MOBILE]"])
+
+    def test_what_each_capability_needs(self):
+        self.assertEqual(self.CAPABILITIES, {
+            "redaction": {
+                "before_model.history:read", "before_model.messages:modify", "after_tool.result:read", "after_tool.result:modify",
+            },
+            "clearing": {"before_model.history:read", "before_model.messages:modify"},
+            "rules": {"before_tool.call:read", "before_tool.call:refuse"},
+            "prompt": {"before_model.system_prompt:modify", "before_model.tools:read", "before_model.model:read"},
+        })
+        self.assertIn(needs.READ_HISTORY, prompt_needs([{"text": "a", "after_tool_results": 1}]))
 
     def test_each_missing_or_unconfirmed_permission_stops_what_needs_it(self):
         # What is not confirmed is left out of the list, so it counts as missing.

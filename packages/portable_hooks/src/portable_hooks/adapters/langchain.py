@@ -4,12 +4,15 @@ LangChain lets middleware read, change, and refuse everything that the capabilit
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import SystemMessage, ToolMessage
+from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
+from langgraph.types import Command
 
 from .. import context, prompt, redaction, tool_rules
+from ..needs import NotSupported
 
 _ROLES = {"ai": "assistant", "human": "user"}
 
@@ -30,6 +33,7 @@ class _RequestMiddleware(AgentMiddleware):
 class RedactMiddleware(_RequestMiddleware):
     def __init__(self, kinds: Sequence[str] = redaction.DEFAULT_KINDS, patterns: Mapping[str, str] | None = None) -> None:
         super().__init__()
+        kinds = kinds if isinstance(kinds, str) else tuple(kinds)  # An iterator would be empty after the check.
         redaction.check_settings(kinds, patterns or {})
         self._settings = (kinds, patterns)
 
@@ -43,7 +47,9 @@ class RedactMiddleware(_RequestMiddleware):
         return self._result(await handler(request))
 
     def _result(self, result):
-        # A Command may carry messages too; those are redacted before they reach the model.
+        if isinstance(result, Command) and isinstance(result.update, dict) and isinstance(result.update.get("messages"), list):
+            messages = [self._message(item) if isinstance(item, BaseMessage) else item for item in result.update["messages"]]
+            return replace(result, update={**result.update, "messages": messages})
         return self._message(result) if isinstance(result, ToolMessage) else result
 
     def _message(self, message):
@@ -56,8 +62,9 @@ class RedactMiddleware(_RequestMiddleware):
 class ClearResultsMiddleware(_RequestMiddleware):
     def __init__(self, trigger_tokens: int = 100_000, keep: int = 3, exclude: Sequence[str] = ()) -> None:
         super().__init__()
+        exclude = exclude if isinstance(exclude, str) else tuple(exclude)
         context.check_settings(trigger_tokens, keep, exclude)
-        self._settings = {"trigger_tokens": trigger_tokens, "keep": keep, "exclude": tuple(exclude)}
+        self._settings = {"trigger_tokens": trigger_tokens, "keep": keep, "exclude": exclude}
 
     def edit(self, request):
         plain = [
@@ -79,6 +86,7 @@ class ToolRulesMiddleware(AgentMiddleware):
 
     def __init__(self, rules: Sequence[Mapping[str, Any]]) -> None:
         super().__init__()
+        rules = tuple(rules)
         tool_rules.check_settings(rules)
         self._rules = rules
 
@@ -97,14 +105,19 @@ class ToolRulesMiddleware(AgentMiddleware):
 class PromptMiddleware(_RequestMiddleware):
     def __init__(self, sections: Sequence[Mapping[str, Any]]) -> None:
         super().__init__()
+        sections = tuple(sections)
         prompt.check_settings(sections)
         self._sections = sections
 
     def edit(self, request):
         system = request.system_message
+        names = (getattr(request.model, name, None) for name in ("model_name", "model", "model_id"))
+        model = next((name for name in names if isinstance(name, str) and name), None)
+        if model is None and any("model" in section for section in self._sections):
+            raise NotSupported("Dynamic prompt cannot use model conditions; this model does not give its name")
         content = prompt.compose_prompt(
             system.content if system else "", self._sections,
-            model=getattr(request.model, "model_name", None) or getattr(request.model, "model", None),
+            model=model,
             tools=[tool.get("function", tool).get("name") if isinstance(tool, dict) else tool.name for tool in request.tools],
             tool_results=sum(isinstance(message, ToolMessage) for message in request.messages),
         )
