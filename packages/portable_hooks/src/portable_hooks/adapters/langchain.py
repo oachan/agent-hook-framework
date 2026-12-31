@@ -159,7 +159,7 @@ class RedactMiddleware(_RequestMiddleware):
         value = list(value) if isinstance(value, tuple) else value
         try:
             json.dumps(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             value = ToolMessage(value, tool_call_id="").model_dump()["content"]
         return redaction.redact_content(value, *self._settings)
 

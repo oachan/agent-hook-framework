@@ -96,6 +96,7 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 - `artifact`、`response_metadata`、`additional_kwargs`，以及自行加在訊息上的欄位。
 - `Command` 更新的其他狀態欄位，以及直接放在 `Send` 清單裡的字典。
 - 正文裡的識別欄位，例如區塊的 `id` 與 `tool_call_id`。
+- 正文區塊裡不是 JSON 資料的 Python 物件，例如 bytes、`Decimal` 與 `Enum`。整份正文是物件時，會先轉成文字再遮蔽。
 
 工具需要回傳個資時，請放在正文，或只放查詢用的代號，讓程式另外取得資料。
 
