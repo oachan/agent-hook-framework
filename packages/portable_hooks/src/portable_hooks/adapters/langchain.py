@@ -4,18 +4,26 @@ LangChain lets middleware read, change, and refuse everything that the capabilit
 """
 
 import copy
+import inspect
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
+from langchain_core.tools import StructuredTool, ToolException
 from langgraph.errors import ParentCommand
 from langgraph.types import Command, Overwrite, Send
 
-from .. import context, prompt, redaction, tool_rules
+from .. import context, needs, prompt, redaction, tool_rules
 from ..needs import NotSupported
+
+if TYPE_CHECKING:
+    from agent_hook_framework.skills import Skills
+
+OFFERED = needs.ALL
 
 # Fields that make a dictionary with a ``type`` a message, and not other data.
 _MESSAGE_FIELDS = {"content", "data", "kwargs", "tool_calls", "function_call", "call_id", "tool_call_id"}
@@ -236,9 +244,52 @@ class PromptMiddleware(_RequestMiddleware):
         content = prompt.compose_prompt(
             system.content if system else "", self._sections,
             model=model,
-            tools=[tool.get("function", tool).get("name") if isinstance(tool, dict) else tool.name for tool in request.tools],
+            tools=[_tool_name(tool) for tool in request.tools],
             tool_results=sum(isinstance(message, ToolMessage) for message in request.messages),
         )
         if not content:
             return request
         return request.override(system_message=system.model_copy(update={"content": content}) if system else SystemMessage(content))
+
+
+class SkillsMiddleware(_RequestMiddleware):
+    """Give an agent on-demand skills: the catalog in the prompt, and the tool that reads them.
+
+    The rules are those of ``agent_hook_framework.skills``, which needs neither Temporal nor PostgreSQL.
+    """
+
+    def __init__(self, source: "Skills | str | Path", *, only: Sequence[str] | None = None) -> None:
+        super().__init__()
+        needs.require("On-demand skills", needs.SKILLS, OFFERED)
+        # Imported here, so that the other middleware works without this package.
+        from agent_hook_framework.agent import ToolError
+        from agent_hook_framework.skills import READ_SKILL, SKILL_FILE, skills
+
+        capability = skills(source, only=only)
+        [self._catalog], [reader] = capability["hooks"], capability["tools"]
+
+        def read_skill(name: str, file: str = SKILL_FILE) -> str:
+            try:
+                return reader.read(name, file)
+            except ToolError as exc:
+                raise ToolException(str(exc)) from exc
+
+        self.tools = [StructuredTool.from_function(
+            read_skill, name=READ_SKILL, description=inspect.getdoc(type(reader).__call__), handle_tool_error=True,
+        )]
+
+    def edit(self, request):
+        [ours] = self.tools
+        named = [tool for tool in request.tools if _tool_name(tool) == ours.name]
+        if any(tool is not ours for tool in named):
+            raise ValueError(f"Another tool is also called {ours.name!r}")
+        text = self._catalog.text([_tool_name(tool) for tool in request.tools])
+        if not text:
+            return request
+        system = request.system_message
+        content = prompt.compose_prompt(system.content if system else "", [{"text": text}])
+        return request.override(system_message=system.model_copy(update={"content": content}) if system else SystemMessage(content))
+
+
+def _tool_name(tool: Any) -> str | None:
+    return tool.get("function", tool).get("name") if isinstance(tool, dict) else tool.name

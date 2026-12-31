@@ -421,7 +421,7 @@ class PlatformPermissions(unittest.TestCase):
     READS = frozenset(need for need in needs.ALL if need.endswith(":read"))
     CAPABILITIES = {
         "redaction": needs.REDACTION, "clearing": needs.CLEARING, "rules": needs.TOOL_RULES,
-        "prompt": prompt_needs([{"text": "a", "tool": "pay", "model": "m"}]),
+        "prompt": prompt_needs([{"text": "a", "tool": "pay", "model": "m"}]), "skills": needs.SKILLS,
     }
 
     def run_hooks(self, allowed):
@@ -470,6 +470,7 @@ class PlatformPermissions(unittest.TestCase):
             "clearing": {"before_model.history:read", "before_model.messages:modify"},
             "rules": {"before_tool.call:read", "before_tool.call:refuse"},
             "prompt": {"before_model.system_prompt:modify", "before_model.tools:read", "before_model.model:read"},
+            "skills": {"before_model.system_prompt:modify", "before_model.tools:read", "agent.tools:register"},
         })
         self.assertIn(needs.READ_HISTORY, prompt_needs([{"text": "a", "after_tool_results": 1}]))
 
