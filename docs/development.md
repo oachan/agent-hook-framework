@@ -57,7 +57,7 @@ PYTHONPATH=tests uv run --no-sync python -m unittest -v test_core
 | 對話壓縮與待辦清單 | `test_conversation`、`test_conversation_runtime` |
 | Memory、子 Agent、摘要與模型 middleware，見[實驗結果](capability-experiments.md) | `test_experiments_runtime` |
 | MCP 工具，見[範圍與對照](mcp.md) | `test_mcp`、`test_mcp_runtime` |
-| 不綁平台的 Hook 能力，見[說明](portable-hooks.md) | `test_portable_hooks`、`test_portable_hooks_runtime` |
+| 不綁平台的 Hook 能力，見[說明](portable-hooks.md) | `test_portable_hooks`、`test_portable_hooks_runtime`、`test_portable_skills_runtime` |
 | 實驗 Worker | `test_temporal_integration` |
 
 名稱以 `_runtime` 結尾的模組需要先啟動服務並載入 `dev.env`。

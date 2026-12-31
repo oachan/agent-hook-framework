@@ -126,6 +126,10 @@ class ReadSkill:
 
         When the instructions refer to a supporting file, call again with its relative path as `file`.
         """
+        return self.read(name, file)
+
+    def read(self, name: str, file: str = SKILL_FILE) -> str:
+        """Return the text, or raise ``ToolError`` with a reason that the model may see."""
         if name not in self.instructions:
             # Unknown and forbidden names look the same, so the reply does not reveal other skills.
             allowed = ", ".join(self.instructions) or "none"
@@ -155,14 +159,19 @@ class SkillCatalogHook:
         object.__setattr__(self, "skills", dict(self.skills))
 
     async def before_model(self, context: ModelRequestContext) -> ModelRequestContext | None:
+        text = self.text(_tool_name(schema) for schema in context.tools)
+        return replace(context, system_message=_append_text(context.system_message, text)) if text else None
+
+    def text(self, tools: Iterable[str | None]) -> str:
+        """Return the catalog for a request that offers these tools. It is empty when there are no skills."""
         if not self.skills:
-            return None
+            return ""
         lines = ["Available skills:"]
         lines += [f"- {name}: {' '.join(description.split())}" for name, description in self.skills.items()]
         # Without the tool, asking for it would only provoke calls that cannot succeed.
-        if self.tool_name in {_tool_name(schema) for schema in context.tools}:
+        if self.tool_name in tools:
             lines.append(f"When a task matches a skill, call `{self.tool_name}` with its name before you start.")
-        return replace(context, system_message=_append_text(context.system_message, "\n".join(lines)))
+        return "\n".join(lines)
 
 
 @agent.hook("results.filter")

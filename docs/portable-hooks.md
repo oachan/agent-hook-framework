@@ -4,7 +4,7 @@
 
 目前有 `agent.profile()` 與 LangChain 的接合層，用來對照行為。正式平台的接合層要等平台介面確認後才寫，因此以下結果都不代表已在正式平台驗證。
 
-## 四項能力
+## 五項能力
 
 | 能力 | 做什麼 | `agent.profile()` | LangChain | 平台必須允許 |
 | --- | --- | --- | --- | --- |
@@ -12,6 +12,7 @@
 | 清除舊工具結果 | 對話太長時，把較舊的工具結果換成 `[cleared]` | `ClearResultsHook` | `ClearResultsMiddleware` | 讀取完整對話並修改訊息 |
 | 工具呼叫檢查 | 限制參數的上下限或可用值，或封鎖工具 | `ToolRulesHook` | `ToolRulesMiddleware` | 讀取工具呼叫並在執行前拒絕 |
 | 動態提示詞 | 依模型、可用工具或工具結果數量加入提示詞 | `PromptHook` | `PromptMiddleware` | 修改 system prompt，以及讀取條件用到的內容 |
+| 技能按需讀取 | 提示詞只放技能名稱與簡述，模型需要時才用 `read_skill` 讀全文 | `skills()` | `SkillsMiddleware` | 修改 system prompt，以及註冊自訂 Tool |
 
 ```python
 from agent_hook_framework import agent
@@ -57,9 +58,45 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 # 請寄到 [REDACTED_EMAIL]
 ```
 
+## 技能按需讀取
+
+兩個框架使用同一個技能目錄與允許清單，掛載一次就同時得到目錄與 `read_skill`：
+
+```python
+from agent_hook_framework import agent
+from portable_hooks.adapters.agent_profile import skills
+
+assistant = agent.profile(**skills("skills", only=["order_summary"]))
+```
+
+```python
+from langchain.agents import create_agent
+from portable_hooks.adapters.langchain import SkillsMiddleware
+
+assistant = create_agent(model, middleware=[SkillsMiddleware("skills", only=["order_summary"])])
+```
+
+`agent.profile()` 還要加自己的 Hook 或 Tool 時，用 [`combine()`](capability-packaging.md#使用)。原本的 `agent_hook_framework.skills.skills()` 用法不變，差別是這裡會先檢查平台權限。
+
+| 共用的部分 | 由框架提供 |
+| --- | --- |
+| 載入 `SKILL.md` 與附檔、允許清單 | 註冊 Tool，並把說明與參數格式交給模型 |
+| 目錄文字、讀取結果、拒絕的原因 | 把目錄放進每次請求的 system prompt |
+| 需要哪些權限 | 檢查參數格式，並把拒絕轉成錯誤狀態的工具結果 |
+
+共用的部分在 [`agent_hook_framework.skills`](../src/agent_hook_framework/skills.py)，沒有複製到 `portable_hooks`。因此這項能力需要安裝本專案的基本套件，但不需要 Temporal、PostgreSQL 或它們的設定。讀取 `SKILL.md` 需要 PyYAML。在 LangChain 使用時安裝 `portable-hooks[langchain-skills]`，兩個套件都要先自行建置，做法見[乾淨環境的例子](capability-packaging.md)。
+
+兩端的請求內容、可用工具、讀取次數與結果相同，已知差異如下：
+
+- 模型多給了不存在的參數時，`agent.profile()` 會拒絕，LangChain 會忽略多出的參數並照常讀取。
+- 參數缺漏或型別錯誤時，兩端都會回報錯誤，但文字不同。
+- 已有同名的 `read_skill` 時，`agent.profile()` 在建立時拒絕，LangChain 要到第一次呼叫模型前才會報錯。
+
+提示詞與 Tool 缺一不可。平台不能修改提示詞或不能註冊 Tool 時，建立階段就會拋出 `NotSupported`，兩者都不會加入。
+
 ## 缺少權限時拒絕啟用
 
-只能觀察的平台會忽略 Hook 的回傳值，遮蔽與拒絕因此失效，卻不會報錯。所以每項能力都列出需要的[權限](../packages/portable_hooks/src/portable_hooks/needs.py)，`agent.profile()` 的接合層在建立 Hook 時檢查，缺少任何一項就拋出 `NotSupported`。LangChain 開放全部權限，不需要檢查。
+只能觀察的平台會忽略 Hook 的回傳值，遮蔽與拒絕因此失效，卻不會報錯。所以每項能力都列出需要的[權限](../packages/portable_hooks/src/portable_hooks/needs.py)，`agent.profile()` 的接合層在建立時檢查，缺少任何一項就拋出 `NotSupported`。LangChain 開放全部權限，只有技能按需讀取會檢查，用來驗證缺少條件時的行為。
 
 權限清單目前由人工確認。清單填錯時不會報錯，個資可能未遮蔽就送到模型，被拒絕的工具也可能照常執行。
 
@@ -112,14 +149,14 @@ PYTHONPATH=tests python3 -m unittest -v test_portable_hooks
 docker compose up -d
 uv sync --locked --extra runtime --extra deepagents --extra temporal --extra mcp
 set -a; . ./dev.env; set +a
-PYTHONPATH=tests uv run --no-sync python -m unittest -v test_portable_hooks_runtime
+PYTHONPATH=tests uv run --no-sync python -m unittest -v test_portable_hooks_runtime test_portable_skills_runtime
 ```
 
-模型是腳本替身，資料都是合成的。
+模型是腳本替身，資料都是合成的。技能按需讀取只在 Python 3.12 測過，3.11 尚未驗證。
 
 ## 新增平台
 
 1. 依[上面的方式](#缺少權限時拒絕啟用)確認平台的權限清單。
 2. 在 `adapters/` 新增一個模組，把平台格式轉成核心函式的參數，再把結果轉回去。規則留在核心。
-3. 建立 Hook 時用 `needs.require()` 檢查權限。
+3. 建立能力時用 `needs.require()` 檢查權限。
 4. 用同一組任務，對照模型收到的內容與工具執行次數。

@@ -5,10 +5,14 @@
 The Worker's ``--app`` module must import this module, which registers the hooks.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from agent_hook_framework import agent
+from agent_hook_framework import skills as framework_skills
+from agent_hook_framework.capabilities import Capability
 
 from .. import context, needs, prompt, redaction, tool_rules
 
@@ -104,3 +108,9 @@ class PromptHook:
         if not content:
             return None
         return replace(request, system_message={**system, "data": {**system["data"], "content": content}})
+
+
+def skills(source: framework_skills.Skills | str | Path, *, only: Sequence[str] | None = None) -> Capability:
+    """Give an agent on-demand skills: ``agent.profile(**skills("skills", only=["order_summary"]))``."""
+    needs.require("On-demand skills", needs.SKILLS, OFFERED)
+    return framework_skills.skills(source, only=only)
