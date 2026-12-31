@@ -4,6 +4,7 @@ import base64
 import json
 import math
 import re
+import unicodedata
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from functools import partial
@@ -55,17 +56,19 @@ _TYPES = SIGNED | MEDIA | CALLS | RESULTS | {
 _URL = re.compile(r"(?:https?|gs|s3)://\S+")
 _FILE_ID = re.compile(r"file[-_](?=[\w-]*[A-Za-z])[\w-]{16,}")
 _BASE64 = re.compile(r"(?:data:[^,\s]*;base64,)?((?:[A-Za-z0-9+/_-]{60,}\r?\n)*[A-Za-z0-9+/_-]*={0,2})\s*")
-# How the files start that a model can read: PNG, JPEG, GIF, TIFF, PDF, ZIP (Office), MP3, Ogg, FLAC, and WebM.
+# How the files start that a model can read: PNG, JPEG, GIF, TIFF, PDF, ZIP and older Office, MP3, Ogg, FLAC, and WebM.
 _FILE_START = (
-    b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"II*\0", b"MM\0*", b"%PDF", b"PK\3\4", b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2",
+    b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"II*\0", b"MM\0*", b"%PDF", b"PK\3\4", b"\xd0\xcf\x11\xe0", b"ID3",
     b"OggS", b"fLaC", b"\x1aE\xdf\xa3",
 )
+_AUDIO_START = (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xf1", b"\xff\xf9")  # MP3 and AAC. Too short to tell from a path.
 _MODEL = {"assistant", "ai", "AIMessageChunk"}
 # In a reply: what the provider needs back as it was, and what the model wrote as data for a tool.
 _PROVIDER_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)$|(?:Id|Signature)$|^encrypted_")
-_ARGUMENTS = {"input", "args", "arguments"}
+_ARGUMENTS = {"input", "args", "arguments", "parameters", "action"}
 # In valid JSON: a string, with the colon after a key, a bracket, or a number.
 _JSON_TOKEN = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:)?|[{}]|-?\d[\d.eE+-]*')
+_JSON_ESCAPE = re.compile(r"\\(?:u[0-9a-fA-F]{4}|.)")
 _LABEL = re.compile(r".*\[REDACTED_[A-Z0-9_]+\].*?(?=#\d+$|$)", re.DOTALL)
 _PROTOCOL_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)_*$")
 
@@ -202,7 +205,7 @@ def _block(
     media, result = kind in MEDIA, {}
     for key, item in block.items():
         text = item if isinstance(item, str) else ""
-        if key == "type" and text in _TYPES or key in _PAIRING and text in ids or media and _is_file(key, text):
+        if key == "type" and text in _TYPES or key in _PAIRING and text in ids or media and _is_file(kind, key, text):
             result[key] = item
         elif key == "content" and kind in RESULTS:
             result[key] = redact_content(item, kinds, patterns)
@@ -213,26 +216,35 @@ def _block(
     return _rename(result, kinds, patterns)
 
 
-def _is_file(key: str, text: str) -> bool:
+def _is_file(kind: str, key: str, text: str) -> bool:
     """Whether a field of a media block holds a file or its address, and not text that only looks like one."""
     if key == "file_id":
         return bool(_FILE_ID.fullmatch(text))
     if key not in _MEDIA_DATA:
         return False
-    if key in ("url", "image_url") and _URL.fullmatch(text):
-        return True
+    if key in ("url", "image_url") and not text.startswith("data:"):
+        return bool(_URL.fullmatch(text))
     encoded = _BASE64.fullmatch(text)
     if not encoded or len(encoded[1]) < 24:
         return False
     encoded = re.sub(r"[\r\n=]", "", encoded[1]).translate({ord("-"): "+", ord("_"): "/"})
-    start = base64.b64decode(encoded[:64])
+    encoded += "=" * (-len(encoded) % 4)
+    try:
+        start = base64.b64decode(encoded[:64])
+    except ValueError:
+        return False
+    if "audio" in kind and start.startswith(_AUDIO_START):
+        return True
     if start.startswith(_FILE_START) or start[4:8] == b"ftyp" or start[:4] == b"RIFF" or start[:2] == b"BM" and start[6:10] == bytes(4):
         return True
     try:  # A text file. Text that was not encoded gives bytes that no text has.
-        decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+        decoded = base64.b64decode(encoded).decode()
     except ValueError:
         return False
-    return re.sub(r"[\r\n\t\ufeff]", "", decoded).isprintable()
+    decoded = re.sub(r"[\r\n\t]", "", decoded)
+    return decoded.isprintable() or all(
+        character.isprintable() or unicodedata.category(character) in ("Zs", "Cf") for character in decoded
+    )
 
 
 def _model_block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
@@ -360,6 +372,18 @@ def _redact_run(
         elif text.lstrip()[0] == '"' and (changed := redact(text, kinds, patterns)) != text:
             alone.append((start, start + len(text), changed))
         edges.append(start + len(text))
+    if not merge:
+        # A match that ends with its record does not go on in the next one, as in "bob@example.com" and "paid".
+        rules = {**{kind: KINDS[kind][0] for kind in kinds}, **{name: re.compile(rule) for name, rule in (patterns or {}).items()}}
+        ends = {
+            end for start, end, name in alone
+            if name in rules and end < len(whole) and (match := rules[name].match(whole[start:end + 100])) and match.end() > end - start
+        }
+        cuts = [0, *(index for index, edge in enumerate(edges) if edge in ends and index), len(run)]
+        if ends and len(cuts) > 2:
+            return [
+                item for first, last in zip(cuts, cuts[1:]) for item in _redact_run(run[first:last], redact_one, kinds, patterns, merge)
+            ]
     replacements = _changes(whole, kinds, patterns, alone)
     starts = [start for start, _, _ in replacements]
     if not merge:
@@ -482,7 +506,12 @@ def _json_changes(
         for token in _JSON_TOKEN.finditer(text):
             matches = inside[bisect_right(ends, token.start()):bisect_left(starts, token.end())]
             if matches and token[1]:
-                hidden += [(start, end, _label(name)) for start, end, name in matches]
+                # A text block may end inside an escape. What is left of the escape stays, so that the JSON is valid.
+                escapes = [escape.span() for escape in _JSON_ESCAPE.finditer(text, *token.span(1))]
+                for start, end, name in matches:
+                    start = next((last for first, last in escapes if first < start < last), start)
+                    end = next((last for first, last in escapes if first < end < last), end)
+                    hidden += [(start, end, _label(name))] if start < end else []
             elif matches:
                 hidden.append((*token.span(), f'"{_label(matches[0][2])}"'))
         written = _replace(text, hidden, 0, len(text))

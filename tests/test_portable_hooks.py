@@ -1,5 +1,6 @@
 """The portable logic on its own. This module imports nothing but the package and the standard library."""
 
+import base64
 import json
 import subprocess
 import sys
@@ -275,7 +276,10 @@ class Redaction(unittest.TestCase):
                 self.assertEqual(redact_content([block]), [block])
         wrapped = "\n".join([data[:64], data[64:]]) + "\n"
         encoded = {"type": "file", "source_type": "base64", "mime_type": "text/plain", "data": data}
-        for block in ({"type": "image", "base64": wrapped}, encoded):
+        small = {"type": "image", "base64": base64.b64encode(b"\x89PNG\r\n\x1a\n0912345678").decode(), "mime_type": "image/png"}
+        text = {"type": "file", "base64": base64.b64encode("全形\u3000空白，以及 👨\u200d👩".encode()).decode()}
+        sound = {"type": "audio", "data": "//sA/0912345678/" + "A" * 48}
+        for block in ({"type": "image", "base64": wrapped}, encoded, small, text, sound):
             self.assertEqual(redact_content([block]), [block])
         # Text in the place of bytes is checked, even without any punctuation.
         note = f"Customer Bob Lee phone 0912345678 please call back tomorrow {'and again ' * 5}"
@@ -287,7 +291,9 @@ class Redaction(unittest.TestCase):
             {"type": "file", "data": note}, {"type": "file", "data": note.replace(" ", "\n")},
             {"type": "file", "data": "file-0912345678"}, {"type": "file", "file_id": "file-0912345678"},
             {"type": "file", "data": "0912345678-" * 6}, {"type": "file", "data": "0912345678-" * 8},
-            {"type": "file", "data": "https://x.test/0912345678"},
+            {"type": "file", "data": "https://x.test/0912345678"}, {"type": "file", "url": "//server/0912345678/documents/report"},
+            {"type": "file", "data": "//server/0912345678/documents/report"}, {"type": "audio", "url": "//server/0912345678/a/b"},
+            {"type": "image", "data": "reports_0912345678_quarterly_x"},
             {"type": "file", "url": f"data:text/plain;base64,{note}"},
         ):
             with self.subTest(block=block):
@@ -364,6 +370,8 @@ class Redaction(unittest.TestCase):
         for blocks in (["result: ", inner], [inner, " end"], ["a ", inner, " end"]):
             found = redaction.redact_content(blocks)
             self.assertEqual(json.loads(found[blocks.index(inner)]), [{"type": "text", "text": text} for text in (label, "")])
+        separate = [{"type": "text", "text": text} for text in ("bob@example.com", "paid 300", "amy@example.com", "paid 0912", "345678")]
+        self.assertEqual([item["text"] for item in redact(separate)], [label, f"paid {label}", "", "paid [REDACTED_TW_MOBILE]", ""])
         # Records keep their other fields.
         rows = [{"type": "text", "text": text, "row": row} for row, text in enumerate(("a probe@", "example.com b"))]
         hidden = [{**rows[0], "text": f"a {label}"}, {**rows[1], "text": " b"}]
@@ -415,6 +423,11 @@ class Redaction(unittest.TestCase):
         ):
             joined = "".join(block if isinstance(block, str) else block["text"] for block in redaction.redact_content(blocks))
             self.assertEqual(json.loads(joined[joined.index("{"):]), expected)
+        written = 'log {"m":"\\u738bbob@example.com","\\nbob@example.com":1}'
+        for cut in range(len(written) + 1):  # Also inside an escape.
+            blocks = redaction.redact_content([written[:cut], written[cut:]])
+            joined = "".join(block if isinstance(block, str) else block["text"] for block in blocks)
+            self.assertEqual(json.loads(joined[4:]), {"m": "\u738b" + label, "\n" + label: 1}, cut)
         self.assertEqual(redact('prefix {"a":1,"a":2}'), 'prefix {"a":1,"a":2}')
         # JSON in text stays valid, and keeps every entry, wherever the text is split.
         for written in (json.dumps(data), json.dumps(data, indent=1), json.dumps([data, data]), '{"n":4111111111111111.5,"keep":1}'):

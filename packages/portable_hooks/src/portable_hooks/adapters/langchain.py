@@ -81,8 +81,11 @@ class _Redactor:
     def __init__(self, settings, conversation=()) -> None:
         self._settings = settings
         self._conversation = conversation
-        self._replies = [message for message in conversation if isinstance(message, AIMessage)]
-        calls = [call.get("id") for message in self._replies for call in (*message.tool_calls, *message.invalid_tool_calls)]
+        replies = [message for message in conversation if isinstance(message, AIMessage)]
+        self._replies = {}
+        for message in replies:
+            self._replies.setdefault(message.id, []).append(message)
+        calls = [call.get("id") for message in replies for call in (*message.tool_calls, *message.invalid_tool_calls)]
         self._call_ids = {call_id for call_id in calls if isinstance(call_id, str)}
 
     def conversation(self):
@@ -181,7 +184,7 @@ class _Redactor:
 
     def _message(self, message, from_model=None):
         if from_model is None:
-            from_model = message in self._replies
+            from_model = message in self._replies.get(message.id, ())
         shown = message.model_dump(exclude={"artifact"})  # It stays as it is: only the content is covered.
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
