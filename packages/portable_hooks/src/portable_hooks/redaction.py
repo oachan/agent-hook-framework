@@ -56,10 +56,11 @@ _TYPES = SIGNED | MEDIA | CALLS | RESULTS | {
 _URL = re.compile(r"(?:https?|gs|s3)://\S+")
 _FILE_ID = re.compile(r"file[-_](?=[\w-]*[A-Za-z])[\w-]{16,}")
 _BASE64 = re.compile(r"(?:data:[^,\s]*;base64,)?((?:[A-Za-z0-9+/_-]{60,}\r?\n)*[A-Za-z0-9+/_-]*={0,2})\s*")
-# The files that a model can read: PNG, JPEG, GIF, PDF, Office, WebP and WAV, MP4 and HEIC, Ogg, FLAC, MP3, and WebM.
+# The files that a model can read: PNG, JPEG, GIF, TIFF, PDF, new and old Office, WebP and WAV, MP4 and HEIC, Ogg, FLAC, MP3, and WebM.
 # Each shows more than its first bytes, which text may have too.
 _FILE = re.compile(
     rb"\x89PNG\r\n\x1a\n.{4}IHDR|\xff\xd8\xff.*\xff\xd9|GIF8[79]a.*;\Z|%PDF-.*%%EOF|PK\x03\x04.*PK\x05\x06|RIFF.{4}WAVE|RIFF.{4}WEBP"
+    rb"|II\*\0\x08\0\0\0|MM\0\*\0\0\0\x08|\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
     rb"|\0\0.{2}ftyp|OggS\0\x02|fLaC\0\0\0\x22|ID3[\x02-\x04]\0\0[\0-\x7f]{4}|\x1aE\xdf\xa3.{0,60}(?:webm|matroska)",
     re.DOTALL,
 )
@@ -116,7 +117,8 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
             return value  # Longer than any supported format, and Python limits how long a number it writes out.
         text = str(int(value))
         changed = redact(text, kinds, patterns)
-        return value if changed == text else changed
+        if changed != text:
+            return changed
     if isinstance(value, float) and patterns and math.isfinite(value):  # Only own patterns may be about decimals.
         text = getattr(value, "text", str(value))
         changed = redact(text, (), patterns)
@@ -472,9 +474,15 @@ def _by_token(
     single, crossing = [], []
     tokens = [token.span(1) if token[1] else token.span() for token in _JSON_TOKEN.finditer(text) if token[0] not in "{}"]
     starts, changed = [start for start, _ in tokens], [start for start, _, _ in changes]
+    inside: dict[int, set[str]] = {}  # The matches that each change covers.
+    for start, end, _ in matches:
+        change = bisect_right(changed, start) - 1
+        if change >= 0 and end <= changes[change][1]:
+            inside.setdefault(change, set()).add(text[start:end])
+    left = {change: _found_in(changes[change][2], shown) for change, shown in inside.items()}
     for start, end, name in matches:
         change = bisect_right(changed, start) - 1
-        if change >= 0 and end <= changes[change][1] and text[start:end] not in changes[change][2]:
+        if change >= 0 and end <= changes[change][1] and text[start:end] not in left[change]:
             continue
         token = bisect_right(starts, start) - 1
         if token < 0 or tokens[token][1] < end:
@@ -632,13 +640,28 @@ def _replacements(
     kept, hidden, wider = [], set(), []
     for start, end, text in values:
         touching = joined[bisect_right(ends, start):bisect_left(starts, end)]
-        if all(start <= first and last <= end and whole[first:last] not in text for first, last, _ in touching):
+        covered = all(start <= first and last <= end for first, last, _ in touching)
+        if covered and not _found_in(text, {whole[first:last] for first, last, _ in touching}):
             hidden.update(touching)
             kept.append((start, end, text))
         else:
             wider.append((start, end, touching[0][2]))
     labels = _join([span for span in joined if span not in hidden] + wider)
     return sorted(kept + [(start, end, _label(name)) for start, end, name in labels])
+
+
+def _found_in(text: str, matches: set[str]) -> set[str]:
+    """Return the matches that the text still shows. Reads the text once for many matches of one length."""
+    lengths: dict[int, list[str]] = {}
+    for match in matches:
+        lengths.setdefault(len(match), []).append(match)
+    found = set()
+    for length, group in lengths.items():
+        if len(group) < 20:
+            found.update(match for match in group if match in text)
+        else:
+            found.update({text[start:start + length] for start in range(len(text) - length + 1)}.intersection(group))
+    return found
 
 
 def _merge(blocks: list[Any], text: str) -> dict[str, Any]:

@@ -290,6 +290,10 @@ class Redaction(unittest.TestCase):
                     started = time.perf_counter()
                     run()
                     self.assertLess(time.perf_counter() - started, 1)
+        logged = "".join(f"EMP-{number} " for number in range(20000))
+        started = time.perf_counter()
+        self.assertNotIn("EMP-", redact(f'log {{"m":"{logged}"}}', patterns={"emp": r"EMP-\d+"}))
+        self.assertLess(time.perf_counter() - started, 3)
         for wrap in (lambda inner: json.dumps({"a": inner}), lambda inner: "a " + json.dumps([text("a@b.co"), text(inner)])):
             value = mail
             for _ in range(12):  # Each level about doubles the length, by its escapes.
@@ -495,6 +499,7 @@ class Redaction(unittest.TestCase):
         # Own patterns leave JSON valid too, unless a match goes beyond one string or number.
         for pattern, written, expected in (
             (r"\d+", '{"x":1.234}', {"x": "[REDACTED_OWN].[REDACTED_OWN]"}), (r"\d+", '{"x":"\\u0041"}', {"x": "A"}),
+            (r"\d+\.\d+", '{"x":1.0}', {"x": "[REDACTED_OWN]"}),
             (r"\d+", '{"x":"\\u00417"}', {"x": "A[REDACTED_OWN]"}), (r"\d+", '{"x":"{\\"y\\":\\"\\\\u0041\\"}"}', {"x": '{"y":"\\u0041"}'}),
             ('"secret"', '{"x":"secret"}', {"x": "[REDACTED_OWN]"}), (r'(?<="x":)\w+', '{"x":12,"y":12}', {"x": "[REDACTED_OWN]", "y": 12}),
             (r'(?<="x":")\w+', '{"x":"ab","y":"ab"}', {"x": "[REDACTED_OWN]", "y": "ab"}), ("null", '{"x":null}', {"x": "[REDACTED_OWN]"}),
