@@ -11,6 +11,7 @@
 | [`examples/`](../src/agent_hook_framework/examples) 其他檔案 | 第一階段的實驗 Workflow、Worker 與 Hook |
 | [`examples/order_mcp/`](../src/agent_hook_framework/examples/order_mcp) | MCP 範例與可重用的測試 Server |
 | [`examples/order_skills/`](../examples/order_skills) | 可安裝的技能套件範例 |
+| [`examples/portable_guides/`](../examples/portable_guides) | 把 Pydantic AI 與 LangGraph 的成果打包的範例 |
 | [`packages/portable_hooks/`](../packages/portable_hooks) | 不綁平台的 Hook 能力，可單獨安裝 |
 | [`main.py`](../main.py) | 本機 Deep Agents 示範，不需要 Docker |
 | [`tests/`](../tests) | 測試 |
@@ -58,6 +59,7 @@ PYTHONPATH=tests uv run --no-sync python -m unittest -v test_core
 | Memory、子 Agent、摘要與模型 middleware，見[實驗結果](capability-experiments.md) | `test_experiments_runtime` |
 | MCP 工具，見[範圍與對照](mcp.md) | `test_mcp`、`test_mcp_runtime` |
 | 不綁平台的 Hook 能力，見[說明](portable-hooks.md) | `test_portable_hooks`、`test_portable_hooks_runtime` |
+| Pydantic AI 與 LangGraph 的打包，見[對照與額外套件](framework-portability.md#重跑) | `test_guides_pydantic_runtime`、`test_guides_graph_runtime` |
 | 實驗 Worker | `test_temporal_integration` |
 
 名稱以 `_runtime` 結尾的模組需要先啟動服務並載入 `dev.env`。
