@@ -170,7 +170,7 @@ class Redaction(unittest.TestCase):
         self.assertLess(time.perf_counter() - started, 3)
 
     def test_provider_fields_survive(self):
-        signed = {"type": "text", "text": "hi", "extras": {"signature": "A123456789"}}
+        signed = {"type": "text", "text": "hi", "extras": {"signature": "A123456789/" + "x9Z=" * 8}}
         self.assertEqual(redact_content([signed]), [signed])
         merged = redact_content([
             {"type": "text", "text": "bob@exam", "citations": [1]}, {"type": "text", "text": "ple.com", "citations": None},
@@ -233,6 +233,49 @@ class Redaction(unittest.TestCase):
         self.assertEqual(redact(r"CORP\xavier@example.com"), r"CORP\[REDACTED_EMAIL]")
         # This may be a line break, so its letter stays.
         self.assertEqual(redact(r"CORP\nancy@example.com"), r"CORP\n[REDACTED_EMAIL]")
+
+    def test_plain_data_in_content_is_not_taken_for_a_provider_block(self):
+        mail, label = "probe@example.com", "[REDACTED_EMAIL]"
+        record = {"signature": {mail: mail}, "mail": mail, "id": mail, "call_id": [mail], "cache_control": {"by": mail}}
+        hidden = {"signature": {label: label}, "mail": label, "id": label, "call_id": [label], "cache_control": {"by": label}}
+        for block, expected in (
+            ({"type": "json", "content": [record]}, {"type": "json", "content": [hidden]}),
+            ({"type": "customer", **record}, {"type": "customer", **hidden}),
+            (record, hidden),
+            ({"type": {mail: mail}}, {"type": {label: label}}),
+            ({"type": "tool_result", "tool_use_id": mail, "content": [record]},
+             {"type": "tool_result", "tool_use_id": mail, "content": [hidden]}),
+            ({"type": "text", "text": "a", "signature": mail}, {"type": "text", "text": "a", "signature": label}),
+            ({"type": "text", "text": "a", "extras": {"signature": {mail: 1}}},
+             {"type": "text", "text": "a", "extras": {"signature": {label: 1}}}),
+            ({"type": "file", "data": "eA==", "by": record}, {"type": "file", "data": "eA==", "by": hidden}),
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(redaction.redact_content([block]), [expected])
+        # A provider's own signature stays, even when a part of it looks like a phone number.
+        signature = "Ab3/0912345678+" + "x9Z=" * 8
+        fields = {"signature": signature}
+        for block in ({"type": "text", "text": "a", **fields}, {"type": "tool_use", "extras": fields}):
+            self.assertEqual(redaction.redact_content([block]), [block])
+
+    def test_merging_blocks_loses_no_entry(self):
+        first, second, label = "probe@example.com", "other@example.com", "[REDACTED_EMAIL]"
+
+        def text(value, **fields):
+            return {"type": "text", "text": value, **fields}
+
+        [merged] = redaction.redact_content([
+            text("bob@exa", **{first: 1, "extras": {first: 1}}), text("mple.com", **{second: 2, "extras": {second: 2}}),
+        ])
+        self.assertEqual(merged, text(label, **{label: 1, f"{label}#2": 2, "extras": {label: 1, f"{label}#2": 2}}))
+        data = {first: 1, second: 2, "list": [{first: second, "n": {second: 3, first: 4}}], "a": "{"}
+        for around in (["prefix "], ["prefix ", " suffix"], [json.dumps(data)]):
+            blocks = redaction.redact_content([text(around[0]), text(json.dumps(data)), *map(text, around[1:])])
+            self.assertEqual(json.loads(blocks[1]["text"]), redact(data))
+            self.assertEqual(redact(data)["list"][0]["n"], {label: 3, f"{label}#2": 4})
+        # Equal keys in one object are all kept too.
+        repeated = '{"probe@example.com": 1, "probe@example.com": 2}'
+        self.assertEqual(redaction.redact_content(["a ", repeated])[1], redact(repeated))
 
     def test_keys_of_content_blocks_are_covered_too(self):
         mail = "bob@example.com"
@@ -304,6 +347,7 @@ class Clearing(unittest.TestCase):
             {"type": "text", "text": long}, {"type": "output_text", "text": long}, {"text": long}, long,
             {"type": "json", "json": {"k": long}}, {"type": "json", "text": "x", "json": {"k": long}}, {"k": long},
             {"text": "x", "data": {"k": long}}, {"type": "json", "json": [{"type": "file", "name": long}]},
+            {"type": "json", "text": "x", "content": [{"type": "file", "name": long}]},
             {"type": "document", "source": {"type": "text", "data": long}}, {"type": "text-plain", "text": long},
             {"type": "document", "title": long, "source": {"type": "url", "url": long}},
             {"type": "tool_result", "tool_use_id": "c", "content": [{"type": "text", "text": long}, image]},

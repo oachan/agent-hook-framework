@@ -205,6 +205,9 @@ class PortableHooks(PortabilityRuntimeCase):
             "object with a space that does not break": lambda call_id: {"mail": "\xa0" + secret, "at": datetime(2026, 1, 1)},
             "bytes": lambda call_id: ("信箱" + secret).encode(),
             "domain and name": lambda call_id: "CORP\\" + secret,
+            "data with a signature": lambda call_id: ToolMessage(
+                [{"type": "json", "content": [{"signature": {secret: secret}, "mail": secret}]}], tool_call_id=call_id,
+            ),
             "message": message,
             "list of messages": lambda call_id: [message(call_id)],
             "command": lambda call_id: Command(update={"messages": [message(call_id)], "note": secret}),
@@ -248,7 +251,7 @@ class PortableHooks(PortabilityRuntimeCase):
                     self.assertNotIn(secret, str([item.model_dump() for item in saved]))
                     [result] = [item for item in saved if item.type == "tool"]
                     self.assertEqual(result.tool_call_id, "c0")
-                    self.assertIn("[REDACTED_EMAIL]", result.content)
+                    self.assertIn("[REDACTED_EMAIL]", str(result.content))
                     if "note" in state:
                         self.assertEqual(state["note"], secret)
 

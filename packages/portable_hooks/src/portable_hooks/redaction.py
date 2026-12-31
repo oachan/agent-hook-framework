@@ -43,7 +43,16 @@ _MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
 FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
 _FIELDS = FIXED | MEDIA | _MEDIA_DATA | {"text", "content", "extras", "name", "input", "output"}  # Never renamed.
 CALLS = {"tool_use", "server_tool_use", "tool_call", "server_tool_call", "function_call"}  # Their name is a tool.
-_JSON_VALUE = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*')  # A string or a number in valid JSON.
+# Any other block is plain data, where a field such as ``signature`` or ``id`` has no meaning to a provider.
+_PROTOCOL = re.compile(
+    r"text|text-plain|(?:in|out)put_\w+|refusal|document|search_result|non_standard|computer_screenshot"
+    r"|\w*call(?:_output)?|\w*tool_result",
+)
+_HOLDS_BLOCKS = re.compile(r"document|search_result|\w*call_output|\w*tool_result")
+_OPAQUE = re.compile(r"[A-Za-z0-9+/=_.:-]{32,}")  # A provider's signature, unlike a name or an address.
+# In valid JSON: a string, with the colon after a key, a bracket, or a number.
+_JSON_TOKEN = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:)?|[{}]|-?\d[\d.eE+-]*')
+_LABEL = re.compile(r".*\[REDACTED_[A-Z0-9_]+\].*?(?=#\d+$|$)", re.DOTALL)
 _PROTOCOL_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)_*$")
 
 
@@ -153,30 +162,45 @@ def redact_message(
     return changed
 
 
+def holds_blocks(kind: Any) -> bool:
+    """Whether the ``content`` list of a block of this type holds more blocks. In other data it is only a field."""
+    return isinstance(kind, str) and _HOLDS_BLOCKS.fullmatch(kind) is not None
+
+
+def _fixed(key: Any, item: Any) -> bool:
+    """Whether a provider rejects a changed value: an identifier that pairs messages, or a signature."""
+    if key == "signature":
+        return isinstance(item, str) and _OPAQUE.fullmatch(item) is not None
+    return key in FIXED and not isinstance(item, (dict, list, tuple, set, frozenset))
+
+
 def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
-    if not isinstance(block, dict):
+    kind = block.get("type") if isinstance(block, dict) else None
+    if not isinstance(kind, str):
         return redact(block, kinds, patterns)
-    if block.get("type") in SIGNED:
+    if kind in SIGNED:
         return block
-    media, call = block.get("type") in MEDIA, block.get("type") in CALLS
+    media, call = kind in MEDIA, kind in CALLS
+    if not (media or call or _PROTOCOL.fullmatch(kind)):
+        return redact(block, kinds, patterns)
     result = {}
     for key, item in block.items():
-        if key in FIXED or call and key == "name" or media and key in _MEDIA_DATA and isinstance(item, str):
+        if _fixed(key, item) or call and key == "name" or media and key in _MEDIA_DATA and isinstance(item, str):
             result[key] = item
-        elif key == "content":  # Blocks inside a tool result.
+        elif key == "content" and holds_blocks(kind):
             result[key] = redact_content(item, kinds, patterns)
         elif key == "extras" and isinstance(item, dict):  # Where LangChain keeps a provider's own fields.
             names = _names(item, kinds, patterns)
             result[key] = {
-                name if name in FIXED else names[name]: value if name in FIXED else redact(value, kinds, patterns)
+                name if name in FIXED else names[name]: value if _fixed(name, value) else redact(value, kinds, patterns)
                 for name, value in item.items()
             }
-        elif media and isinstance(item, dict):
-            result[key] = _block({**item, "type": block["type"]}, kinds, patterns)
+        elif media and key in MEDIA | {"source"} and isinstance(item, dict):
+            result[key] = _block({**item, "type": kind}, kinds, patterns)
             if "type" not in item:
                 del result[key]["type"]
             else:
-                result[key]["type"] = item["type"]
+                result[key]["type"] = redact(item["type"], kinds, patterns)
         else:
             result[key] = redact(item, kinds, patterns)
     names = _names(result, kinds, patterns)
@@ -245,10 +269,7 @@ def _redact_run(
     for text in texts:
         start = edges[-1]
         if _is_json(text):
-            for value in _JSON_VALUE.finditer(text):
-                data = json.loads(value[0], parse_float=_Float)
-                if (changed := redact(data, kinds, patterns)) != data:
-                    values.append((start + value.start(), start + value.end(), _write_json(changed)))
+            values += [(start + first, start + last, new) for first, last, new in _json_changes(text, kinds, patterns)]
         else:
             spans += [(start + first, start + last, name) for first, last, name in _spans(text, kinds, patterns)]
         edges.append(start + len(text))
@@ -267,6 +288,27 @@ def _redact_run(
             result.append({**blocks[last], "text": text} if isinstance(blocks[last], dict) else text)
         first = last + 1
     return result
+
+
+def _json_changes(text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> list[tuple[int, int, str]]:
+    """Find the strings and numbers to replace in valid JSON. Keys stay distinct in their object, as in ``redact``."""
+    changes = []
+    objects: list[list[re.Match[str]]] = []  # The keys of each object that is open.
+    for token in _JSON_TOKEN.finditer(text):
+        if token[0] == "{":
+            objects.append([])
+        elif token[0] == "}":
+            keys = objects.pop()
+            distinct = _keep_repeated([(json.loads(key[1]), None) for key in keys])
+            names = _names(distinct, kinds, patterns)
+            changes += [(*key.span(1), _write_json(names[name])) for key, name in zip(keys, distinct) if names[name] != name]
+        elif token[2]:
+            objects[-1].append(token)
+        else:
+            data = json.loads(token[0], parse_float=_Float)
+            if (changed := redact(data, kinds, patterns)) != data:
+                changes.append((*token.span(), _write_json(changed)))
+    return changes
 
 
 def _replacements(
@@ -290,12 +332,27 @@ def _replacements(
 def _merge(blocks: list[Any], text: str) -> dict[str, Any]:
     merged: dict[str, Any] = {"type": "text"}
     for block in blocks:
-        for key, item in block.items() if isinstance(block, dict) else ():
-            if item is None and key in merged:
-                continue
-            both_lists = isinstance(item, list) and isinstance(merged.get(key), list)  # Such as citations.
-            merged[key] = merged[key] + item if both_lists else item
+        _add_fields(merged, block if isinstance(block, dict) else {})
     return {**merged, "text": text}
+
+
+def _add_fields(merged: dict[str, Any], block: Mapping[str, Any]) -> None:
+    for key, item in block.items():
+        old = merged.get(key)
+        if item is None and key in merged:
+            continue
+        if isinstance(item, list) and isinstance(old, list):  # Such as citations.
+            merged[key] = old + item
+        elif key == "extras" and isinstance(item, dict) and isinstance(old, dict):
+            merged[key] = dict(old)
+            _add_fields(merged[key], item)
+        else:
+            if key in merged and isinstance(key, str) and _LABEL.match(key):  # Two keys that differed before redaction.
+                base, number = _LABEL.match(key)[0], 2
+                while f"{base}#{number}" in merged or f"{base}#{number}" in block:
+                    number += 1
+                key = f"{base}#{number}"
+            merged[key] = item
 
 
 class _Float(float):
