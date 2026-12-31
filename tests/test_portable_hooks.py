@@ -263,6 +263,19 @@ class Redaction(unittest.TestCase):
             {**reply[0], "input": {"id": hidden}}, {**reply[1], "text": hidden}, reply[2],
         ])
 
+    def test_unusual_blocks_do_not_stop_the_agent(self):
+        for value in (["pdf"], {"a": 1}, None, 5, True):
+            for block in (
+                {"type": "document", "source": {"type": value}}, {"type": value, "source": value, "content": value},
+                *({"type": kind, kind: {"type": value, "url": value}, "data": value, "file_id": value, "tool_use_id": value}
+                  for kind in ("image", "file", "audio", "tool_result", "tool_use")),
+            ):
+                for from_model in (False, True):
+                    self.assertEqual(redact_content([block], from_model=from_model), [block])
+        started = time.perf_counter()
+        self.assertNotIn("@", redact("a@b.co1" * 10000))
+        self.assertLess(time.perf_counter() - started, 5)
+
     def test_media_in_a_tool_result(self):
         mail, label, data = "bob@example.com", "[REDACTED_EMAIL]", "iVBORw0KGgo/0912345678+" + "AbC9" * 20
         for block in (
@@ -420,12 +433,14 @@ class Redaction(unittest.TestCase):
             (['prefix {"4111111111111111', '2":1,"4111111111111111', '3":2}'],
              {"[REDACTED_CREDIT_CARD]2": 1, "[REDACTED_CREDIT_CARD]3": 2}),
             (['{"m":"tel', '0912345678"}'], {"m": "tel[REDACTED_TW_MOBILE]"}),
+            (['"', "\\u4e", '2dbob@example.com"'], "\u4e2d[REDACTED_EMAIL]"),
+            (['"tel', '0912345678"'], "tel[REDACTED_TW_MOBILE]"),
             (['{"id":1', '0912345678}'], {"id": "[REDACTED_TW_MOBILE]"}),
             (['prefix {"a":1,"a":2,"b":"probe@example.com"}'], {"a": 1, "a#2": 2, "b": label}),
             (["[" * 180 + "!" + '{"mail":"probe\\u0040example.com","n":4111111111111111}'], {"mail": label, "n": "[REDACTED_CREDIT_CARD]"}),
         ):
             joined = "".join(block if isinstance(block, str) else block["text"] for block in redaction.redact_content(blocks))
-            self.assertEqual(json.loads(joined[joined.index("{"):]), expected)
+            self.assertEqual(json.loads(joined if joined[0] == '"' else joined[joined.index("{"):]), expected)
         written = 'log {"m":"\\u738bbob@example.com","\\nbob@example.com":1}'
         for cut in range(len(written) + 1):  # Also inside an escape.
             blocks = redaction.redact_content([written[:cut], written[cut:]])

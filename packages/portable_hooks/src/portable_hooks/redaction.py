@@ -277,9 +277,13 @@ def _media(
         return redact(item, kinds, patterns)
     result = redact_one({**item, "type": kind}, kinds, patterns)
     if "type" in item:
-        return {**result, "type": item["type"] if item["type"] in _TYPES else redact(item["type"], kinds, patterns)}
+        return {**result, "type": item["type"] if _known(item["type"]) else redact(item["type"], kinds, patterns)}
     del result["type"]
     return result
+
+
+def _known(kind: Any) -> bool:
+    return isinstance(kind, str) and kind in _TYPES
 
 
 def _rename(result: dict[Any, Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> dict[Any, Any]:
@@ -447,7 +451,9 @@ def _changes(
 
 
 def _json_parts(text: str) -> list[tuple[int, int]]:
-    """Find the objects and lists in text that are valid JSON."""
+    """Find the objects and lists in text that are valid JSON, or the whole text when it is a JSON string."""
+    if text.lstrip()[:1] == '"' and _is_json(text):
+        return [(0, len(text))]  # One string, which may hold JSON too.
     parts, position, failures = [], 0, 0
     known: dict[int, int | None] = {}  # Where the value ends that starts at a bracket, or None when it is not valid.
     while opening := _OPENING.search(text, position):
@@ -690,7 +696,11 @@ def _spans(text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None) 
                 if not valid(match[0]):
                     continue
             spans.append((match.start(), match.end(), kind))
+    ends = set()
     for _, end, _ in spans:  # Right after a match, the next one needs no other boundary. New ones are checked in turn.
+        if end in ends:
+            continue
+        ends.add(end)
         rest = text[end:end + 400]
         for kind in kinds if rest[:1].isalnum() else ():
             expression, valid = KINDS[kind]
