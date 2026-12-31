@@ -1,7 +1,7 @@
 """What a capability needs from a platform. A missing need stops it from being enabled, instead of failing silently.
 
-A need is ``<hook point>.<what>:<read|modify|refuse>``. Permissions are listed one by one, because a platform may
-show something without letting a hook change it.
+A need is ``<hook point>.<what>:<read|modify|refuse>``, or ``agent.tools:register`` for bringing a tool of our own.
+Permissions are listed one by one, because a platform may show something without letting a hook change it.
 """
 
 from collections.abc import Iterable
@@ -16,15 +16,18 @@ MODIFY_CALL = "before_tool.arguments:modify"
 REFUSE_CALL = "before_tool.call:refuse"  # The tool does not run, and the model is told why.
 READ_RESULT = "after_tool.result:read"
 MODIFY_RESULT = "after_tool.result:modify"
+REGISTER_TOOL = "agent.tools:register"
 
 ALL = frozenset({
     READ_MODEL, READ_TOOLS, READ_HISTORY, MODIFY_MESSAGES, MODIFY_PROMPT,
-    READ_CALL, MODIFY_CALL, REFUSE_CALL, READ_RESULT, MODIFY_RESULT,
+    READ_CALL, MODIFY_CALL, REFUSE_CALL, READ_RESULT, MODIFY_RESULT, REGISTER_TOOL,
 })
 
 REDACTION = frozenset({READ_HISTORY, MODIFY_MESSAGES, READ_RESULT, MODIFY_RESULT})
 CLEARING = frozenset({READ_HISTORY, MODIFY_MESSAGES})
 TOOL_RULES = frozenset({READ_CALL, REFUSE_CALL})
+# A catalog without the tool, or the reverse, is only half of it. The catalog mentions the tool only when it is offered.
+SKILLS = frozenset({MODIFY_PROMPT, READ_TOOLS, REGISTER_TOOL})
 
 
 class NotSupported(Exception):
