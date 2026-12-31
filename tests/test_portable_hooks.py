@@ -10,6 +10,7 @@ from copy import deepcopy
 from functools import partial
 from pathlib import Path
 
+PNG = base64.b64encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0").decode()
 SOURCE = Path(__file__).parents[1] / "packages" / "portable_hooks" / "src"
 sys.path.insert(0, str(SOURCE))
 from portable_hooks import (  # noqa: E402
@@ -263,6 +264,40 @@ class Redaction(unittest.TestCase):
             {**reply[0], "input": {"id": hidden}}, {**reply[1], "text": hidden}, reply[2],
         ])
 
+    def test_nesting_costs_no_more_than_its_size(self):
+        def text(value, **fields):
+            return {"type": "text", "text": value, **fields}
+
+        mail, levels = "bob@example.com", 60
+        shapes = {
+            "records": lambda inner: [text("a@b.co", child=inner), text("x")],
+            "split records": lambda inner: [text("a@b", child=inner), text(".co x")],
+            "blocks": lambda inner: [{"type": "tool_result", "content": [text("a@b.co", extras=inner), text("x")]}],
+            "media": lambda inner: [{"type": "image", "image": {"type": "image", "image": inner}}, text("a@b.co"), text("x")],
+            "provider": lambda inner: [{"type": "non_standard", "value": inner}, text("a@b.co"), text("x")],
+        }
+        for name, wrap in shapes.items():
+            value = mail
+            for _ in range(levels):
+                value = wrap(value)
+            written = json.dumps(value)
+            for run in (
+                lambda: redact(value), lambda: redact_content(value), lambda: redact_content(value, from_model=True),
+                lambda: redact(written), lambda: redact_content(["a ", written]), lambda: redact(f"a {written}", (), {"own": "x"}),
+                lambda: redact_content([written[:50], written[50:]]),
+            ):
+                with self.subTest(shape=name):
+                    started = time.perf_counter()
+                    run()
+                    self.assertLess(time.perf_counter() - started, 1)
+        for wrap in (lambda inner: json.dumps({"a": inner}), lambda inner: "a " + json.dumps([text("a@b.co"), text(inner)])):
+            value = mail
+            for _ in range(12):  # Each level about doubles the length, by its escapes.
+                value = wrap(value)
+            started = time.perf_counter()
+            self.assertNotIn(mail, str(redact_content([value, "x"])))
+            self.assertLess(time.perf_counter() - started, 3)
+
     def test_unusual_blocks_do_not_stop_the_agent(self):
         for value in (["pdf"], {"a": 1}, None, 5, True):
             for block in (
@@ -277,7 +312,7 @@ class Redaction(unittest.TestCase):
         self.assertLess(time.perf_counter() - started, 5)
 
     def test_media_in_a_tool_result(self):
-        mail, label, data = "bob@example.com", "[REDACTED_EMAIL]", "iVBORw0KGgo/0912345678+" + "AbC9" * 20
+        mail, label, data = "bob@example.com", "[REDACTED_EMAIL]", PNG + "/0912345678+" + "AbC9" * 20
         for block in (
             {"type": "image", "base64": data, "mime_type": "image/png"}, {"type": "image", "url": f"https://x.test/a.png?by={mail}"},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
@@ -289,9 +324,9 @@ class Redaction(unittest.TestCase):
                 self.assertEqual(redact_content([block]), [block])
         wrapped = "\n".join([data[:64], data[64:]]) + "\n"
         encoded = {"type": "file", "source_type": "base64", "mime_type": "text/plain", "data": data}
-        small = {"type": "image", "base64": base64.b64encode(b"\x89PNG\r\n\x1a\n0912345678").decode(), "mime_type": "image/png"}
+        small = {"type": "image", "base64": PNG + "/0912345678/", "mime_type": "image/png"}
         text = {"type": "file", "base64": base64.b64encode("全形\u3000空白，以及 👨\u200d👩".encode()).decode()}
-        sound = {"type": "audio", "data": "//sA/0912345678/" + "A" * 48}
+        sound = {"type": "audio", "data": "SUQzBAAAAAAAAAAA/0912345678/"}
         for block in ({"type": "image", "base64": wrapped}, encoded, small, text, sound):
             self.assertEqual(redact_content([block]), [block])
         # Text in the place of bytes is checked, even without any punctuation.
@@ -306,6 +341,7 @@ class Redaction(unittest.TestCase):
             {"type": "file", "data": "0912345678-" * 6}, {"type": "file", "data": "0912345678-" * 8},
             {"type": "file", "data": "https://x.test/0912345678"}, {"type": "file", "url": "//server/0912345678/documents/report"},
             {"type": "file", "data": "//server/0912345678/documents/report"}, {"type": "audio", "url": "//server/0912345678/a/b"},
+            {"type": "file", "data": "R0lGODlh-0912345678-report"}, {"type": "file", "data": "/9j/0912345678/customers/list"},
             {"type": "image", "data": "reports_0912345678_quarterly_x"},
             {"type": "file", "url": f"data:text/plain;base64,{note}"},
         ):
@@ -456,6 +492,15 @@ class Redaction(unittest.TestCase):
                 self.assertEqual((joined[:9], joined[-7:]), ("prefix [ ", " suffix"))
                 self.assertEqual(json.loads(joined[9:-7]), expected, cut)
         self.assertEqual(redact('{"a": [ {"a": ' * 3), '{"a": [ {"a": ' * 3)
+        # Own patterns leave JSON valid too, unless a match goes beyond one string or number.
+        for pattern, written, expected in (
+            (r"\d+", '{"x":1.234}', {"x": "[REDACTED_OWN].[REDACTED_OWN]"}), (r"\d+", '{"x":"\\u0041"}', {"x": "A"}),
+            (r"\d+", '{"x":"\\u00417"}', {"x": "A[REDACTED_OWN]"}), (r"\d+", '{"x":"{\\"y\\":\\"\\\\u0041\\"}"}', {"x": '{"y":"\\u0041"}'}),
+            ('"secret"', '{"x":"secret"}', {"x": "[REDACTED_OWN]"}), (r'(?<="x":)\w+', '{"x":12,"y":12}', {"x": "[REDACTED_OWN]", "y": 12}),
+            (r'(?<="x":")\w+', '{"x":"ab","y":"ab"}', {"x": "[REDACTED_OWN]", "y": "ab"}), ("null", '{"x":null}', {"x": "[REDACTED_OWN]"}),
+        ):
+            with self.subTest(pattern=pattern, written=written):
+                self.assertEqual(json.loads(redact(f"prefix {written}", (), {"own": pattern})[7:]), expected)
         # Equal keys in one object are all kept too.
         repeated = '{"probe@example.com": 1, "probe@example.com": 2}'
         self.assertEqual(redaction.redact_content(["a ", repeated])[1], redact(repeated))
