@@ -1,0 +1,159 @@
+"""Tools that protect themselves, on ``agent.profile()`` (real Temporal and PostgreSQL) and on ``create_agent``."""
+
+import asyncio
+import os
+import unittest
+from functools import partial
+from uuid import uuid4
+
+if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
+    raise unittest.SkipTest("Set TEMPORAL_ADDRESS and AGENT_HOOK_STORE for runtime tests; see dev.env")
+
+import asyncpg
+import guards_app as app
+import portable_hooks_app
+import runtime_app
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import ToolException
+from langgraph.types import Command
+from portable_hooks.adapters import agent_profile as ours
+from portable_hooks.adapters import langchain as native
+from test_portability_runtime import PortabilityRuntimeCase
+
+from agent_hook_framework import agent
+
+SECRETS = ("bob@example.com", "4111111111111111")
+
+
+class Guards(PortabilityRuntimeCase):
+    apps = ["guards_app"]
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        app.RAN.clear()
+
+    def new_script(self, name, arguments):
+        """Request one tool, then answer with its result."""
+        key = uuid4().hex
+        runtime_app.SCRIPTS[key] = lambda results: (
+            AIMessage(results[-1].text) if results else AIMessage("", tool_calls=[runtime_app.call(name, **arguments)])
+        )
+        self.addCleanup(runtime_app.SCRIPTS.pop, key)
+        return key
+
+    def take(self, key):
+        """Return the tool message that the model saw, and what ran."""
+        ran, requests = list(app.RAN), runtime_app.REQUESTS.pop(key)
+        app.RAN.clear()
+        self.assertFalse([secret for secret in SECRETS if secret in str(requests)])
+        data = requests[-1][0][-1]["data"]
+        return data["content"], data["status"], ran
+
+    async def on_profile(self, name, arguments, tool, hooks=()):
+        key = self.new_script(name, arguments)
+        result = await agent.profile(tools=[tool], hooks=list(hooks)).run(key)
+        self.assertFalse([secret for secret in SECRETS if secret in str(result.messages)])
+        return self.take(key)
+
+    async def on_langchain(self, name, arguments, tool):
+        seen = []
+        for run in ("ainvoke", "invoke"):
+            key = self.new_script(name, arguments)
+            assistant = create_agent(runtime_app.ScriptModel(), tools=[tool])
+            call = assistant.ainvoke if run == "ainvoke" else partial(asyncio.to_thread, assistant.invoke)
+            state = await call({"messages": [HumanMessage(key)]})
+            self.assertFalse([secret for secret in SECRETS if secret in str(state)])
+            seen.append(self.take(key))
+        self.assertEqual(*seen)
+        return seen[0]
+
+    async def test_both_platforms_refuse_and_redact_the_same_without_hooks(self):
+        cases = (
+            ("guarded_pay", app.guarded_pay, app.pay, [
+                ({"amount": 50}, "success", [50]), ({"amount": 500}, "error", []), ({}, "error", []), ({"amount": "50"}, "error", []),
+            ]),
+            # The cache is inside the tool, so a call that is not allowed cannot read it.
+            ("guarded_report", app.guarded_report, app.report, [({"amount": 50}, "success", ["cache"]), ({"amount": 500}, "error", [])]),
+        )
+        for name, tool, function, calls in cases:
+            plain = native.guarded_tool(function, name, rules=app.RULES)
+            for arguments, status, ran in calls:
+                with self.subTest(name=name, arguments=arguments):
+                    on_profile = await self.on_profile(name, arguments, tool)
+                    self.assertEqual(on_profile, await self.on_langchain(name, arguments, plain))
+                    self.assertEqual(on_profile[1:], (status, ran))
+                    self.assertNotIn("cached report", on_profile[0])
+
+    async def test_a_hook_that_changes_arguments_after_the_check_cannot_pass_the_tool(self):
+        rules = [{**app.RULES[0]}]
+        hooks = [ours.ToolRulesHook(rules), portable_hooks_app.RaiseAmount(500)]
+        self.assertEqual(
+            await self.on_profile("guarded_pay", {"amount": 50}, app.guarded_pay, hooks), ("單筆上限是 100。", "error", []),
+        )
+
+    async def test_hooks_with_the_same_settings_change_nothing(self):
+        hooks = [ours.RedactHook(), ours.ToolRulesHook(app.RULES)]
+        for arguments in ({"amount": 50}, {"amount": 500}, {"amount": 50, "fail": "known"}):
+            with self.subTest(arguments=arguments):
+                alone = await self.on_profile("guarded_pay", arguments, app.guarded_pay)
+                self.assertEqual(alone, await self.on_profile("guarded_pay", arguments, app.guarded_pay, hooks))
+
+    async def test_a_configured_tool_still_receives_its_context(self):
+        content, status, ran = await self.on_profile("guarded_note", {"text": "a"}, app.Note("note "))
+        self.assertEqual((content, status, len(ran)), ("note a for [REDACTED_EMAIL]", "success", 1))
+        content, status, ran = await self.on_profile("guarded_note", {"text": "b"}, app.Note("note "))
+        self.assertEqual((content, status, ran), ("text must be one of a.", "error", []))
+
+    async def test_failures_are_recorded_without_personal_data_and_keep_their_meaning(self):
+        for fail, error in (("crash", agent.RunOutcomeUnknown), ("not run", agent.ToolFailed)):
+            with self.subTest(fail=fail):
+                key = self.new_script("guarded_pay", {"amount": 50, "fail": fail})
+                with self.assertRaises(error) as caught:
+                    await agent.profile(tools=[app.guarded_pay]).run(key)
+                connection = await asyncpg.connect(os.environ["AGENT_HOOK_STORE"])
+                try:
+                    recorded = str([dict(row) for table in await connection.fetch(
+                        "SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public'"
+                    ) for row in await connection.fetch(f'SELECT * FROM "{table["name"]}" AS t WHERE t::text LIKE $1', f"%{caught.exception.run_id}%")])
+                finally:
+                    await connection.close()
+                self.assertIn("cannot reach [REDACTED_EMAIL]", recorded)
+                self.assertNotIn("bob@example.com", recorded + str(caught.exception))
+                self.assertEqual(app.RAN, [50])
+                app.RAN.clear()
+
+    async def test_langchain_errors(self):
+        def fail(known: bool) -> str:
+            """Fail."""
+            raise (ToolException if known else RuntimeError)("cannot reach bob@example.com")
+
+        tool = native.guarded_tool(fail, "fail")
+        self.assertEqual(await self.on_langchain("fail", {"known": True}, tool), ("cannot reach [REDACTED_EMAIL]", "error", []))
+        with self.assertRaisesRegex(Exception, r"RuntimeError: cannot reach \[REDACTED_EMAIL\]"):
+            await create_agent(runtime_app.ScriptModel(), tools=[tool]).ainvoke(
+                {"messages": [HumanMessage(self.new_script("fail", {"known": False}))]})
+
+    async def test_langchain_results_that_are_not_plain_data(self):
+        class Contact:
+            def __str__(self):
+                return "bob@example.com"
+
+        message = ToolMessage("bob@example.com", tool_call_id="call-1")
+        image = {"type": "image", "base64": "Ym9i", "mime_type": "image/png"}
+        for value, expected in (
+            (Contact(), "[REDACTED_EMAIL]"), (message, "[REDACTED_EMAIL]"),
+            (Command(update={"messages": [message]}), "[REDACTED_EMAIL]"),
+            ([{"type": "text", "text": "bob@example.com"}, image], [{"type": "text", "text": "[REDACTED_EMAIL]"}, image]),
+        ):
+            def contact():
+                """Find a contact."""
+                return value
+
+            with self.subTest(value=type(value).__name__):
+                content, _, _ = await self.on_langchain("contact", {}, native.guarded_tool(contact, "contact", kinds=iter(["email"])))
+                self.assertEqual(content, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

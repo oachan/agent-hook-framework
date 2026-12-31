@@ -5,12 +5,14 @@
 The Worker's ``--app`` module must import this module, which registers the hooks.
 """
 
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agent_hook_framework import agent
+from agent_hook_framework.errors import ToolNotRun
 
-from .. import context, needs, prompt, redaction, tool_rules
+from .. import context, guards, needs, prompt, redaction, tool_rules
 
 # Each one has an effect in tests/test_portable_hooks_runtime.py, against the real runtime.
 OFFERED = needs.ALL
@@ -104,3 +106,25 @@ class PromptHook:
         if not content:
             return None
         return replace(request, system_message={**system, "data": {**system["data"], "content": content}})
+
+
+def guard(
+    name: str,
+    *,
+    rules: Sequence[Mapping[str, Any]] = (),
+    kinds: Sequence[str] = redaction.DEFAULT_KINDS,
+    patterns: Mapping[str, str] | None = None,
+) -> Callable[[Callable], Callable]:
+    """Check the rules and hide personal data inside a tool, so that no hook is needed. Put it below ``@agent.tool``.
+
+        @agent.tool("pay")
+        @guard("pay", rules=[{"tool": "pay", "argument": "amount", "max": 100}])
+        def pay(amount: int) -> str: ...
+
+    Only the rules for ``name`` apply. ``kinds=()`` without ``patterns`` leaves the results as they are.
+    """
+    return lambda function: guards.wrap(
+        function, name, rules=rules, kinds=kinds, patterns=patterns, refusal=agent.ToolError,
+        # The runtime decides by these types whether the model may correct the call, and whether the tool ran.
+        keep=(agent.ToolError, ToolNotRun),
+    )

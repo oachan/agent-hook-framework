@@ -1,0 +1,114 @@
+"""Check and redact inside a tool, for platforms whose hooks cannot refuse a call or change a result.
+
+This protects only the tools that are wrapped, not those that the platform brings itself.
+"""
+
+import functools
+import inspect
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from . import redaction, tool_rules
+
+
+class ToolCrashed(Exception):
+    """A tool failed with a message that held personal data. Names the original error, but does not carry it."""
+
+
+def wrap(
+    function: Callable[..., Any],
+    name: str,
+    *,
+    rules: Sequence[Mapping[str, Any]],
+    kinds: Sequence[str],
+    patterns: Mapping[str, str] | None,
+    refusal: type[Exception],
+    keep: tuple[type[Exception], ...] = (),
+    ignore: tuple[type[Exception], ...] = (),
+    clean: Callable[[Any], Any] | None = None,
+) -> Callable[..., Any]:
+    """Return the function with the rules checked before it runs, and personal data hidden in what leaves it.
+
+    ``refusal`` is raised for a call that breaks a rule. An error message with personal data is replaced: the types in
+    ``keep`` stay what they are, those in ``ignore`` are left alone, and any other becomes ``ToolCrashed``.
+    ``clean`` redacts a result that is not plain data.
+    """
+    if isinstance(function, type) or not inspect.isroutine(function):
+        raise TypeError("Guard the tool's function, or the __call__ method of its class")
+    if hasattr(function, "__agent_tool__"):
+        raise TypeError("Put the guard below the decorator that registers the tool, which would skip it otherwise")
+    if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+        raise TypeError("A tool that yields cannot be guarded, because its results leave one by one")
+    # Copied, so that a later change to the caller's lists has no effect.
+    rules, kinds = tuple(rules), kinds if isinstance(kinds, str) else tuple(kinds)
+    patterns = dict(patterns or {})
+    signature = inspect.signature(function)
+    if rules:
+        _check_rules(rules, name, signature)
+    hides = bool(kinds or patterns)
+    if hides:
+        redaction.check_settings(kinds, patterns)
+    elif not rules:
+        raise ValueError("Give rules, kinds, or patterns; otherwise nothing is protected")
+
+    def hide(value: Any) -> Any:
+        return redaction.redact(value, kinds, patterns) if hides else value
+
+    def check(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        if not rules:
+            return
+        call = signature.bind(*args, **kwargs)
+        # With the defaults, because those are what the tool would use.
+        call.apply_defaults()
+        values = dict(call.arguments)
+        for parameter in signature.parameters.values():
+            if parameter.kind is parameter.VAR_KEYWORD:
+                values |= values.pop(parameter.name)
+        if reason := tool_rules.check_tool_call(name, values, rules):
+            raise refusal(hide(reason))
+
+    def failure(error: Exception) -> Exception | None:
+        """Return the error to raise instead, or None to keep it with its type and traceback."""
+        text = str(error)
+        if not hides or isinstance(error, ignore) or hide(text) == text:
+            return None
+        kind = next((kind for kind in keep if isinstance(error, kind)), None)
+        return kind(hide(text)) if kind else ToolCrashed(hide(f"{type(error).__name__}: {text}"))
+
+    def result(value: Any) -> Any:
+        return value if not hides else (clean or hide)(value)
+
+    if inspect.iscoroutinefunction(function):
+        @functools.wraps(function)
+        async def guarded(*args, **kwargs):
+            check(args, kwargs)
+            try:
+                return result(await function(*args, **kwargs))
+            except Exception as exc:
+                if (error := failure(exc)) is None:
+                    raise
+            # Raised outside the except block, so that the original is not attached to it.
+            raise error
+    else:
+        @functools.wraps(function)
+        def guarded(*args, **kwargs):
+            check(args, kwargs)
+            try:
+                return result(function(*args, **kwargs))
+            except Exception as exc:
+                if (error := failure(exc)) is None:
+                    raise
+            raise error
+    return guarded
+
+
+def _check_rules(rules: Sequence[Mapping[str, Any]], name: str, signature: inspect.Signature) -> None:
+    """Reject rules that would protect nothing, or that could never let a call pass."""
+    tool_rules.check_settings(rules)
+    ours = [rule for rule in rules if rule["tool"] == name]
+    if not ours:
+        raise ValueError(f"No rule is for the tool {name!r}")
+    if any(item.kind is item.VAR_KEYWORD for item in signature.parameters.values()):
+        return
+    if unknown := sorted({rule["argument"] for rule in ours if "argument" in rule} - set(signature.parameters)):
+        raise ValueError(f"The tool {name!r} has no argument {', '.join(unknown)}")

@@ -59,10 +59,23 @@ PYTHONPATH=tests uv run --no-sync python -m unittest -v test_core
 | Memory、子 Agent、摘要與模型 middleware，見[實驗結果](capability-experiments.md) | `test_experiments_runtime` |
 | MCP 工具，見[範圍與對照](mcp.md) | `test_mcp`、`test_mcp_runtime` |
 | 不綁平台的 Hook 能力，見[說明](portable-hooks.md) | `test_portable_hooks`、`test_portable_hooks_runtime` |
+| Tool 內的檢查與遮蔽，見[說明](tool-guards.md) | `test_guards`、`test_guards_runtime` |
 | Pydantic AI 與 LangGraph 的打包，見[對照與額外套件](framework-portability.md#重跑) | `test_guides_pydantic_runtime`、`test_guides_graph_runtime` |
 | 實驗 Worker | `test_temporal_integration` |
 
 名稱以 `_runtime` 結尾的模組需要先啟動服務並載入 `dev.env`。
+
+## 開發新能力的檢查清單
+
+以[平台 Hook 最低需求與封裝指引](platform-hooks.md)為準。正式平台的行為仍未確認，設計時不要假設 Hook 的回傳值一定會生效。
+
+1. **選做法**：對照[能力相容性矩陣](platform-hooks.md#能力相容性矩陣)。自訂 Tool 能完成的，不依賴 Hook 改寫或阻擋。
+2. **分三層**：業務規則寫成只收純資料的函式，接合層只轉換格式，能力工廠用同一份設定產生 Hook 與 Tool。
+3. **列出權限**：用 [`needs.py`](../packages/portable_hooks/src/portable_hooks/needs.py) 的名稱列出必要條件，缺少時拒絕啟用。無法確認的權限不列入。
+4. **驗權位置**：Hook 的順序是先改寫、再檢查、最後才回傳快取。順序無法保證時，把檢查[放進 Tool](tool-guards.md) 或後端。
+5. **不只看 `after_tool`**：參數不符、未掛載的工具與一般例外都不會觸發它，見[執行與保存順序](platform-hooks.md#本專案的執行與保存順序)。
+6. **驗證效果**：用合成資料比對模型實際收到的請求、工具執行次數與保存內容。Hook 有回傳值不代表已生效。
+7. **說明限制**：寫出條件不足時還能保留什麼，並區分已實測、推論與未確認，再更新矩陣。
 
 ## 移植 Deep Agents middleware 時的參考
 

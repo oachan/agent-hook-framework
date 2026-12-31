@@ -3,15 +3,19 @@
 LangChain lets middleware read, change, and refuse everything that the capabilities need.
 """
 
-from collections.abc import Mapping, Sequence
+import inspect
+import json
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
+from langchain_core.tools import StructuredTool, ToolException
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 
-from .. import context, prompt, redaction, tool_rules
+from .. import context, guards, prompt, redaction, tool_rules
 from ..needs import NotSupported
 
 _ROLES = {"ai": "assistant", "human": "user"}
@@ -124,3 +128,38 @@ class PromptMiddleware(_RequestMiddleware):
         if not content:
             return request
         return request.override(system_message=system.model_copy(update={"content": content}) if system else SystemMessage(content))
+
+
+def guarded_tool(
+    function: Callable[..., Any],
+    name: str,
+    *,
+    rules: Sequence[Mapping[str, Any]] = (),
+    kinds: Sequence[str] = redaction.DEFAULT_KINDS,
+    patterns: Mapping[str, str] | None = None,
+) -> StructuredTool:
+    """Build a tool that checks the rules and hides personal data itself, so that no middleware is needed.
+
+    The settings are those of ``guard`` for ``agent.profile()``. ``ToolException`` reaches the model as an error.
+    """
+    kinds = kinds if isinstance(kinds, str) else tuple(kinds)
+    messages = RedactMiddleware(kinds, patterns) if kinds or patterns else None
+
+    def clean(value):
+        if isinstance(value, list) and any(isinstance(item, (BaseMessage, Command)) for item in value):
+            return [clean(item) for item in value]
+        if isinstance(value, (BaseMessage, Command)):
+            return messages._result(value)
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError, RecursionError):
+            value = str(value)  # As LangChain would write it later, where it could not be checked any more.
+        return redaction.redact_content(value, *messages._settings)
+
+    guarded = guards.wrap(
+        function, name, rules=rules, kinds=kinds, patterns=patterns, clean=clean,
+        # LangGraph raises GraphBubbleUp to pause or to hand over, not because the tool failed.
+        refusal=ToolException, keep=(ToolException,), ignore=(GraphBubbleUp,),
+    )
+    form = {"coroutine": guarded} if inspect.iscoroutinefunction(guarded) else {"func": guarded}
+    return StructuredTool.from_function(**form, name=name, handle_tool_error=True)
