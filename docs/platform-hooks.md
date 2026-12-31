@@ -146,4 +146,4 @@ asyncio.run(check())
 | 人工核准與 LangGraph 恢復 | 可信核准來源、持久 checkpoint、圖的暫停與恢復入口。接續原任務另需外層 Loop 支援 | 保留圖的 runtime，可在任務外恢復圖，將結果交給新任務。無法核准就拒絕操作 | [#6](https://github.com/oachan/agent-hook-framework/issues/6) 已實測暫停轉為工具錯誤，恢復圖不會接續原任務，暫停前的寫入可能重複 |
 | 子 Agent | 委派 Tool 與子 Agent 的執行環境 | 只有 Hook 或缺執行環境都無法啟動子 Agent。能委派時，父層只能攔截委派與回傳，子層要另掛檢查 | 已實測 [#8](https://github.com/oachan/agent-hook-framework/issues/8)、[子 Agent 實驗](portability-inventory.md#subagent) |
 
-[#22](https://github.com/oachan/agent-hook-framework/issues/22) 仍在修正中。遮蔽當輪訊息不代表保存的狀態也已遮蔽。例如 [LangChain 接合層](../packages/portable_hooks/src/portable_hooks/adapters/langchain.py) 處理 `Command` 時，若 `update["messages"]` 清單中的工具訊息是字典，原文仍會保留。
+遮蔽當輪訊息不代表保存的狀態也已遮蔽。[LangChain 接合層](../packages/portable_hooks/src/portable_hooks/adapters/langchain.py) 會在存入狀態前遮蔽工具結果的正文（`content`），包括 `Command` 的 `messages` 中以字典表示的工具訊息。使用者訊息與模型回覆仍以原文保存，`artifact`、附加欄位與 `Command` 更新的其他狀態欄位也不在保證範圍，詳見[行為與限制](portable-hooks.md#行為與限制)。

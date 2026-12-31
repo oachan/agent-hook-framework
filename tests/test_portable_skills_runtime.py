@@ -209,6 +209,20 @@ class PortableSkills(PortabilityRuntimeCase):
                     build(self.folder, only=[name])
         await self.on_both(READ_ALPHA, only=[])
 
+    async def test_redaction_also_covers_what_a_skill_returns(self):
+        (self.folder / "beta" / "SKILL.md").write_text(f"---\nname: beta\ndescription: d\n---\n{BETA} bob@example.com")
+        task = self.new_task(READ_BETA)
+        result = await agent.profile(**combine(ours.skills(self.folder), hooks=[ours.RedactHook()])).run(task)
+        (_, on_profile), *_ = self.take(task)
+        saved = [[item["data"]["content"] for item in result.messages if item["type"] == "tool"]]
+        for middleware in ([native.SkillsMiddleware(self.folder), native.RedactMiddleware()],
+                           [native.RedactMiddleware(), native.SkillsMiddleware(self.folder)]):
+            state = await create_agent(runtime_app.ScriptModel(), middleware=middleware).ainvoke({"messages": [HumanMessage(task)]})
+            (_, on_langchain), *_ = self.take(task)
+            self.assertEqual(on_langchain, on_profile)
+            saved.append([message.text for message in state["messages"] if message.type == "tool"])
+        self.assertEqual(saved, [[f"{BETA} [REDACTED_EMAIL]"]] * 3)
+
     async def test_a_catalog_already_in_the_prompt_is_repeated_only_by_the_profile(self):
         [request], *_ = await self.on_both()
         catalog = request[0][1].removeprefix(f"{SYSTEM}\n\n")

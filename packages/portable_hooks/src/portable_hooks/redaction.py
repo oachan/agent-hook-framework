@@ -20,12 +20,14 @@ def _taiwan_id(text: str) -> bool:
 
 
 # Letters and digits around a match are excluded explicitly: \b treats a Chinese character as part of the word.
-# The end of an escape such as \n or \u8a71 is a boundary too, for JSON inside other text.
-_ESCAPED = r"(?<=\\[nrtbf])|(?<=\\u[0-9a-fA-F]{4})"
+# The end of an escape such as \n, \xa0, or \u8a71 is a boundary too, for JSON and Python objects written as text.
+_ESCAPED = r"(?<=\\[nrtbf])|(?<=\\x[0-9a-fA-F]{2})|(?<=\\u[0-9a-fA-F]{4})|(?<=\\U[0-9a-fA-F]{8})"
+# Any other backslash is only a character, as in DOMAIN\user or DOMAIN\u1234@example.com.
+_BACKSLASH = r"(?<=\\)(?!(?:[nrtbf]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})(?!@))"
 _START, _END = rf"(?:(?<![A-Za-z0-9])|{_ESCAPED})", r"(?![A-Za-z0-9])"
 KINDS: dict[str, tuple[re.Pattern[str], Callable[[str], bool] | None]] = {
     "email": (
-        re.compile(rf"(?:(?<![A-Za-z0-9._%+\\-])|{_ESCAPED})[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{{2,}}"), None,
+        re.compile(rf"(?:(?<![A-Za-z0-9._%+\\-])|{_ESCAPED}|{_BACKSLASH})[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{{2,}}"), None,
     ),
     "credit_card": (
         re.compile(_START + r"(?:[2-6]\d{3}(?:[ -]?\d{4}){3}|3[47]\d{2}[ -]?\d{6}[ -]?\d{5})" + _END), _luhn,
@@ -38,7 +40,8 @@ DEFAULT_KINDS = tuple(KINDS)
 SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
 MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
 _MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
-_FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
+FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
+_FIELDS = FIXED | MEDIA | _MEDIA_DATA | {"text", "content", "extras", "name", "input", "output"}  # Never renamed.
 CALLS = {"tool_use", "server_tool_use", "tool_call", "server_tool_call", "function_call"}  # Their name is a tool.
 _JSON_VALUE = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*')  # A string or a number in valid JSON.
 _PROTOCOL_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)_*$")
@@ -92,19 +95,28 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
         if any(isinstance(item, dict) and _text(item) is not None for item in value):
             return _redact_blocks(value, redact, kinds, patterns)
         return [redact(item, kinds, patterns) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return [redact(item, kinds, patterns) for item in value]
     if isinstance(value, dict):
-        result: dict[Any, Any] = {}
-        counts: dict[Any, int] = {}
-        for key, item in value.items():
-            name = redact(key, kinds, patterns) if isinstance(key, (str, int, float)) else key
-            if name != key:
-                base = name
-                while name in result or name in value:
-                    counts[base] = counts.get(base, 1) + 1
-                    name = f"{base}#{counts[base]}"
-            result[name] = redact(item, kinds, patterns)
-        return result
+        names = _names(value, kinds, patterns)
+        return {names[key]: redact(item, kinds, patterns) for key, item in value.items()}
     return value
+
+
+def _names(value: Mapping[Any, Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> dict[Any, Any]:
+    """Return the redacted name of every key. Names stay distinct."""
+    names: dict[Any, Any] = {}
+    taken, counts = set(value), {}
+    for key in value:
+        name = redact(key, kinds, patterns) if isinstance(key, (str, int, float)) else key
+        if name != key:
+            base = name
+            while name in taken:
+                counts[base] = counts.get(base, 1) + 1
+                name = f"{base}#{counts[base]}"
+            taken.add(name)
+        names[key] = name
+    return names
 
 
 def redact_content(content: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None) -> Any:
@@ -131,7 +143,7 @@ def redact_message(
         changed["name"] = None
     if message.get("additional_kwargs"):
         changed["additional_kwargs"] = {
-            key: _raw_call(item, kinds, patterns) if key in ("tool_calls", "function_call")
+            key: redact_raw_calls(item, kinds, patterns) if key in ("tool_calls", "function_call")
             else item if _PROTOCOL_KEY.search(key) else redact(item, kinds, patterns)
             for key, item in message["additional_kwargs"].items()
         }
@@ -149,12 +161,16 @@ def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None)
     media, call = block.get("type") in MEDIA, block.get("type") in CALLS
     result = {}
     for key, item in block.items():
-        if key in _FIXED or call and key == "name" or media and key in _MEDIA_DATA and isinstance(item, str):
+        if key in FIXED or call and key == "name" or media and key in _MEDIA_DATA and isinstance(item, str):
             result[key] = item
         elif key == "content":  # Blocks inside a tool result.
             result[key] = redact_content(item, kinds, patterns)
         elif key == "extras" and isinstance(item, dict):  # Where LangChain keeps a provider's own fields.
-            result[key] = {name: value if name in _FIXED else redact(value, kinds, patterns) for name, value in item.items()}
+            names = _names(item, kinds, patterns)
+            result[key] = {
+                name if name in FIXED else names[name]: value if name in FIXED else redact(value, kinds, patterns)
+                for name, value in item.items()
+            }
         elif media and isinstance(item, dict):
             result[key] = _block({**item, "type": block["type"]}, kinds, patterns)
             if "type" not in item:
@@ -163,18 +179,19 @@ def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None)
                 result[key]["type"] = item["type"]
         else:
             result[key] = redact(item, kinds, patterns)
-    return result
+    names = _names(result, kinds, patterns)
+    return {key if key in _FIELDS else names[key]: item for key, item in result.items()}
 
 
-def _raw_call(call: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
+def redact_raw_calls(call: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
     """Redact the arguments of tool calls in the provider's own form: a list, one call, or its ``function`` part."""
     if isinstance(call, list):
-        return [_raw_call(item, kinds, patterns) for item in call]
+        return [redact_raw_calls(item, kinds, patterns) for item in call]
     if not isinstance(call, dict):
         return redact(call, kinds, patterns)
     return {
-        key: item if key in _FIXED or key in ("name", "index")
-        else _raw_call(item, kinds, patterns) if key == "function" else redact(item, kinds, patterns)
+        key: item if key in FIXED or key in ("name", "index")
+        else redact_raw_calls(item, kinds, patterns) if key == "function" else redact(item, kinds, patterns)
         for key, item in call.items()
     }
 

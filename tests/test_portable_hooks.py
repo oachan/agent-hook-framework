@@ -217,6 +217,34 @@ class Redaction(unittest.TestCase):
             with self.subTest(kinds=kinds, patterns=patterns), self.assertRaises(ValueError):
                 redaction.check_settings(kinds, patterns)
 
+    def test_data_after_an_escape_or_a_backslash_is_found(self):
+        samples = {"probe@example.com": "EMAIL", "4111111111111111": "CREDIT_CARD", "A123456789": "TW_ID", "0912345678": "TW_MOBILE"}
+        for sample, kind in samples.items():
+            for before in ("\n", "\t", "\x1f", "\xa0", "\u200b", "信箱", "\U0001f600", "\\"):
+                written = [
+                    str({"value": before + sample}), str([(before + sample).encode()]), ascii(before + sample),
+                    "text " + json.dumps(before + sample), "text " + json.dumps(str({"value": before + sample})),
+                ]
+                for text in written:
+                    with self.subTest(text=text):
+                        self.assertEqual(redact(text), text.replace(sample, f"[REDACTED_{kind}]"))
+        self.assertEqual(redact(r"CORP\probe@example.com"), r"CORP\[REDACTED_EMAIL]")
+        self.assertEqual(redact(r"CORP\u1234@example.com"), r"CORP\[REDACTED_EMAIL]")
+        self.assertEqual(redact(r"CORP\xavier@example.com"), r"CORP\[REDACTED_EMAIL]")
+        # This may be a line break, so its letter stays.
+        self.assertEqual(redact(r"CORP\nancy@example.com"), r"CORP\n[REDACTED_EMAIL]")
+
+    def test_keys_of_content_blocks_are_covered_too(self):
+        mail = "bob@example.com"
+        block = {"type": "text", "text": mail, mail: "ok", "amy@example.com": mail, "extras": {mail: mail, "id": mail}}
+        self.assertEqual(redaction.redact_content([block]), [{
+            "type": "text", "text": "[REDACTED_EMAIL]", "[REDACTED_EMAIL]": "ok", "[REDACTED_EMAIL]#2": "[REDACTED_EMAIL]",
+            "extras": {"[REDACTED_EMAIL]": "[REDACTED_EMAIL]", "id": mail},
+        }])
+        # A custom pattern does not rename the fields that a provider needs.
+        plain = [{"type": "text", "text": "a"}]
+        self.assertEqual(redaction.redact_content(plain, (), {"word": "text"}), plain)
+
 
 class Clearing(unittest.TestCase):
     def test_only_old_results_of_long_conversations_are_chosen(self):
@@ -238,12 +266,55 @@ class Clearing(unittest.TestCase):
         messages[2]["tool_call_id"] = "other"
         self.assertEqual(results_to_clear(messages, trigger_tokens=0, keep=1), [4])
 
-    def test_structured_results_count_but_images_do_not(self):
-        def size(block):
-            return context.estimate_tokens([{"role": "tool", "content": [block]}])
+    def test_results_without_one_certain_call_are_kept(self):
+        def chosen(calls, results, **settings):
+            messages = [{"role": "assistant", "content": "", "tool_calls": [{"id": i, "name": n, "args": {}} for i, n in calls]}]
+            messages += [{"role": "tool", "content": "x", "tool_call_id": i} for i in results]
+            return results_to_clear(messages, trigger_tokens=0, keep=0, **settings)
 
-        self.assertGreater(size({"type": "json", "json": {"k": "z" * 4000}}), 1000)
-        self.assertEqual(size({"type": "image", "base64": "z" * 4000}), 0)
+        self.assertEqual(chosen([("a", "find"), ("b", "find")], ["a", "b"]), [1, 2])
+        for missing in (None, "", " ", 0, []):
+            with self.subTest(id=missing):
+                self.assertEqual(chosen([(missing, "find"), ("b", "find")], [missing, "b"]), [2])
+        self.assertEqual(chosen([("a", "find"), ("b", "find")], ["a", "a", "b"]), [3])
+        self.assertEqual(chosen([("a", "find"), ("a", "log"), ("b", "find")], ["a", "b"], exclude=["log"]), [2])
+        self.assertEqual(chosen([("a", None), ("b", "find")], ["a", "b"]), [2])
+        # The newest result makes the older one uncertain, even though only the older one could be cleared.
+        messages = conversation(1)
+        messages.append(dict(messages[-1]))
+        self.assertEqual(results_to_clear(messages, trigger_tokens=0, keep=1), [])
+
+    def test_the_type_of_a_block_decides_what_counts(self):
+        def size(content):
+            return context.estimate_tokens([{"role": "tool", "content": content}])
+
+        long, image = "z" * 4000, {"type": "image", "base64": "z" * 4000}
+        for kind in ("image", "image_url", "input_image", "audio", "file", "input_file", "media", "reasoning", "thinking", "tool_use"):
+            with self.subTest(kind=kind):
+                self.assertEqual(size([{"type": kind, "text": long, "data": long}]), 0)
+        for block in (
+            {"type": "document", "source": {"type": "base64", "data": long}},
+            {"type": "document", "source": {"type": "content", "content": [image]}},
+            {"type": "document", "source": {"type": []}},
+            {"type": "non_standard", "value": image}, {"type": "text-plain", "base64": long},
+        ):
+            self.assertEqual(size([block]), 0)
+        self.assertLess(size([{"type": "tool_result", "tool_use_id": "c", "content": [image]}]), 100)
+        for block in (
+            {"type": "text", "text": long}, {"type": "output_text", "text": long}, {"text": long}, long,
+            {"type": "json", "json": {"k": long}}, {"type": "json", "text": "x", "json": {"k": long}}, {"k": long},
+            {"text": "x", "data": {"k": long}}, {"type": "json", "json": [{"type": "file", "name": long}]},
+            {"type": "document", "source": {"type": "text", "data": long}}, {"type": "text-plain", "text": long},
+            {"type": "document", "title": long, "source": {"type": "url", "url": long}},
+            {"type": "tool_result", "tool_use_id": "c", "content": [{"type": "text", "text": long}, image]},
+            {"type": "server_tool_use", "id": "c", "name": "search", "input": {"q": long}},
+        ):
+            with self.subTest(block=str(block)[:60]):
+                self.assertTrue(1000 <= size([block]) <= 1050, size([block]))
+        self.assertGreater(size({"k": long}), 1000)
+        self.assertEqual(size([{"type": "text", "text": "z" * 40, "cache_control": {"type": "ephemeral"}}]), 10)
+        self.assertGreater(size([{("a", 1): long}]), 1000)  # JSON does not allow this key.
+        self.assertEqual(size(None), 0)
 
     def test_a_name_in_place_of_a_list_is_rejected(self):
         with self.assertRaises(ValueError):
