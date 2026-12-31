@@ -12,7 +12,7 @@
 | 清除舊工具結果 | 對話太長時，把較舊的工具結果換成 `[cleared]` | `ClearResultsHook` | `ClearResultsMiddleware` | 讀取完整對話並修改訊息 |
 | 工具呼叫檢查 | 限制參數的上下限或可用值，或封鎖工具 | `ToolRulesHook` | `ToolRulesMiddleware` | 讀取工具呼叫並在執行前拒絕 |
 | 動態提示詞 | 依模型、可用工具或工具結果數量加入提示詞 | `PromptHook` | `PromptMiddleware` | 修改 system prompt，以及讀取條件用到的內容 |
-| 技能按需讀取 | 提示詞只放技能名稱與簡述，模型需要時才用 `read_skill` 讀全文 | `skills()` | `SkillsMiddleware` | 修改 system prompt，以及註冊自訂 Tool |
+| 技能按需讀取 | 提示詞列出技能名稱與簡述，模型需要時才用 `read_skill` 讀取正文或附檔 | `skills()` | `SkillsMiddleware` | 修改 system prompt、讀取可用工具清單及註冊自訂 Tool |
 
 ```python
 from agent_hook_framework import agent
@@ -60,7 +60,11 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 
 ## 技能按需讀取
 
-兩個框架使用同一個技能目錄與允許清單，掛載一次就同時得到目錄與 `read_skill`：
+兩個框架可以共用同一個本機技能目錄與 `only` 允許清單。每個 Agent 只需掛載一次，就會同時取得技能目錄與 `read_skill` 工具。
+
+每個技能放在 `skills/<名稱>/SKILL.md`，檔頭包含 `name` 與 `description`。目錄格式及附檔用法見[技能使用說明](usage.md#按需載入)。
+
+### 在 agent.profile() 使用
 
 ```python
 from agent_hook_framework import agent
@@ -69,34 +73,71 @@ from portable_hooks.adapters.agent_profile import skills
 assistant = agent.profile(**skills("skills", only=["order_summary"]))
 ```
 
+使用前先依上方說明安裝接合層，並在 Worker 的指令加上 `--app agent_hook_framework.skills`，載入技能的 Hook 與 Tool。只使用其他四項能力時不必加，`read_skill` 這個名稱也不會被占用。還要加入其他 Hook 或 Tool 時，使用 [`combine()`](capability-packaging.md#使用)。
+
+原有的 `agent_hook_framework.skills.skills()` 用法不變。從 `portable_hooks.adapters.agent_profile` 匯入的版本會另外檢查平台權限。
+
+### 在 LangChain 使用
+
+在專案根目錄，以已啟用的 Python 3.12 虛擬環境安裝：
+
+```sh
+uv pip install . './packages/portable_hooks[langchain-skills]'
+```
+
+如果要使用 wheel，請以同一版原始碼建置並一起安裝兩個套件：
+
+```sh
+uv build --wheel -o dist .
+uv build --wheel -o dist packages/portable_hooks
+uv pip install --find-links dist 'portable-hooks[langchain-skills]' dist/agent_hook_framework-*.whl
+```
+
+準備好支援工具呼叫的 `model` 後，加入 `SkillsMiddleware`：
+
 ```python
 from langchain.agents import create_agent
 from portable_hooks.adapters.langchain import SkillsMiddleware
 
-assistant = create_agent(model, middleware=[SkillsMiddleware("skills", only=["order_summary"])])
+assistant = create_agent(
+    model,
+    middleware=[SkillsMiddleware("skills", only=["order_summary"])],
+)
 ```
 
-`agent.profile()` 還要加自己的 Hook 或 Tool 時，用 [`combine()`](capability-packaging.md#使用)。原本的 `agent_hook_framework.skills.skills()` 用法不變，差別是這裡會先檢查平台權限。
+這項能力使用 `agent-hook-framework` 基本套件的技能規則，從目錄讀取時需要 PyYAML。`langchain-skills` 已列入這些相依套件。單獨在 LangChain 使用時，不需要啟動 Temporal 或 PostgreSQL。
+
+### 目錄與讀取範圍
+
+- 省略 `only` 時開放整個目錄。指定 `only=["order_summary"]` 時，目錄與讀取工具都只開放這個技能。
+- `only=[]` 時不加入技能目錄，`read_skill` 仍會註冊，但所有技能名稱都會被拒絕。要同時移除目錄與工具，請不要掛載這項能力。
+- 初始請求只包含技能名稱、簡述與讀取指示。模型呼叫 `read_skill(name="order_summary")` 後，才會在工具結果中取得正文。讀取附檔時，另傳相對路徑，例如 `file="reference/codes.md"`。
+- 未開放及不存在的技能都會回傳錯誤，並列出這個 Agent 可用的技能。
+- 不跟隨符號連結，避免一個技能帶入另一個技能或目錄外的內容。附檔是連結時會略過並記錄警告，技能目錄或 `SKILL.md` 是連結時會在建立時報錯。硬連結無法分辨，會視為一般檔案。
+- 建立能力時就會載入本機技能內容。按需讀取指的是正文送到模型的時機。請使用可信任的技能目錄，不要在正文或附檔放入機密。`agent.profile()` 會將技能內容隨任務存進 PostgreSQL。
+
+### 共用規則與框架差異
 
 | 共用的部分 | 由框架提供 |
 | --- | --- |
-| 載入 `SKILL.md` 與附檔、允許清單 | 註冊 Tool，並把說明與參數格式交給模型 |
-| 目錄文字、讀取結果、拒絕的原因 | 把目錄放進每次請求的 system prompt |
-| 需要哪些權限 | 檢查參數格式，並把拒絕轉成錯誤狀態的工具結果 |
+| 載入 `SKILL.md` 與附檔、套用允許清單 | 註冊 Tool，並把說明與參數格式交給模型 |
+| 產生目錄文字、讀取正文與附檔、提供拒絕原因 | 把目錄放進每次模型請求的 system prompt |
+| 宣告必要權限 | 檢查工具參數，並把拒絕轉成錯誤狀態的工具結果 |
 
-共用的部分在 [`agent_hook_framework.skills`](../src/agent_hook_framework/skills.py)，沒有複製到 `portable_hooks`。因此這項能力需要安裝本專案的基本套件，但不需要 Temporal、PostgreSQL 或它們的設定。讀取 `SKILL.md` 需要 PyYAML。在 LangChain 使用時安裝 `portable-hooks[langchain-skills]`，兩個套件都要先自行建置，做法見[乾淨環境的例子](capability-packaging.md)。
+共用的讀取規則放在 [`agent_hook_framework.skills`](../src/agent_hook_framework/skills.py)。
 
-兩端的請求內容、可用工具、讀取次數與結果相同，已知差異如下：
+使用相同合成技能與腳本模型測試時，兩端在一般讀取、拒絕及移除能力的情境下，模型收到的技能內容一致。已知差異如下：
 
-- 模型多給了不存在的參數時，`agent.profile()` 會拒絕，LangChain 會忽略多出的參數並照常讀取。
-- 參數缺漏或型別錯誤時，兩端都會回報錯誤，但文字不同。
-- 已有同名的 `read_skill` 時，`agent.profile()` 在建立時拒絕，LangChain 要到第一次呼叫模型前才會報錯。
+- 模型多給未定義的參數時，`agent.profile()` 會拒絕，LangChain 會忽略多出的參數並照常讀取。
+- 缺少必要參數或參數型別錯誤時，兩端都會回報錯誤，錯誤文字不同。
+- 請避免自行註冊同名的 `read_skill`。`agent.profile()` 可能在註冊工具或建立 profile 時拒絕，LangChain 在本次測試中於第一次呼叫模型前拒絕。
+- 如果原有 system prompt 已包含完全相同的技能目錄段落，`agent.profile()` 仍會附加目錄，LangChain 會略過重複段落。
 
-提示詞與 Tool 缺一不可。平台不能修改提示詞或不能註冊 Tool 時，建立階段就會拋出 `NotSupported`，兩者都不會加入。
+平台必須允許修改 system prompt、讀取可用工具清單及註冊自訂 Tool。接合層會在建立能力時檢查人工確認的權限清單，缺少任何必要權限就拋出 `NotSupported`。權限清單需要由平台提供者確認，本版本不會自動探測。
 
 ## 缺少權限時拒絕啟用
 
-只能觀察的平台會忽略 Hook 的回傳值，遮蔽與拒絕因此失效，卻不會報錯。所以每項能力都列出需要的[權限](../packages/portable_hooks/src/portable_hooks/needs.py)，`agent.profile()` 的接合層在建立時檢查，缺少任何一項就拋出 `NotSupported`。LangChain 開放全部權限，只有技能按需讀取會檢查，用來驗證缺少條件時的行為。
+只能觀察的平台可能忽略 Hook 的回傳值，讓遮蔽或拒絕失效，執行時也可能沒有錯誤。因此每項能力都列出需要的[平台權限](../packages/portable_hooks/src/portable_hooks/needs.py)。`agent.profile()` 接合層會在建立能力時檢查權限。LangChain 接合層目前只對技能按需讀取執行這項檢查。缺少必要權限時，接合層會拋出 `NotSupported`。
 
 權限清單目前由人工確認。清單填錯時不會報錯，個資可能未遮蔽就送到模型，被拒絕的工具也可能照常執行。
 

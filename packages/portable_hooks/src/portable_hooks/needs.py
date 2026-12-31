@@ -26,7 +26,8 @@ ALL = frozenset({
 REDACTION = frozenset({READ_HISTORY, MODIFY_MESSAGES, READ_RESULT, MODIFY_RESULT})
 CLEARING = frozenset({READ_HISTORY, MODIFY_MESSAGES})
 TOOL_RULES = frozenset({READ_CALL, REFUSE_CALL})
-SKILLS = frozenset({MODIFY_PROMPT, REGISTER_TOOL})  # A catalog without the tool, or the reverse, is only half of it.
+# A catalog without the tool, or the reverse, is only half of it. The catalog mentions the tool only when it is offered.
+SKILLS = frozenset({MODIFY_PROMPT, READ_TOOLS, REGISTER_TOOL})
 
 
 class NotSupported(Exception):

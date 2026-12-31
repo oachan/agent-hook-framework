@@ -2,10 +2,13 @@
 
 import asyncio
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
@@ -25,6 +28,7 @@ from test_portable_hooks_runtime import visible
 
 from agent_hook_framework import agent
 from agent_hook_framework.capabilities import combine
+from agent_hook_framework.skills import ReadSkill
 
 SYSTEM = "Answer briefly."
 ALPHA, BETA, FILE = "BODY-ALPHA-71", "BODY-BETA-82", "FILE-ALPHA-93"
@@ -32,10 +36,18 @@ READ_ALPHA, READ_BETA, READ_MISSING = ({"name": name} for name in ("alpha", "bet
 
 
 class PortableSkills(PortabilityRuntimeCase):
-    apps = ["portable_hooks_app"]
+    apps = ["portable_hooks_app", "agent_hook_framework.skills"]
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        self.reads = []  # Every time the tool really runs, on either side.
+        original = ReadSkill.read
+
+        def read(tool, *args):
+            self.reads.append(args)
+            return original(tool, *args)
+
+        self.enterContext(patch.object(ReadSkill, "read", read))
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
@@ -55,9 +67,8 @@ class PortableSkills(PortabilityRuntimeCase):
         self.addCleanup(runtime_app.SCRIPTS.pop, key)
         return f"{key}: hello"
 
-    @staticmethod
-    def take(task):
-        """The messages of each request, and the tools offered with it as (name, description, arguments)."""
+    def take(self, task):
+        """The messages of each request, the tools offered with it as (name, description, arguments), and the reads."""
         requests = runtime_app.REQUESTS.pop(task.split(":")[0])
         offered = []
         for _, options in requests:
@@ -68,16 +79,18 @@ class PortableSkills(PortabilityRuntimeCase):
                 tuple(sorted((key, value["type"], value.get("default")) for key, value in item["parameters"]["properties"].items())),
                 tuple(item["parameters"].get("required", ())),
             ) for item in functions))
-        return [visible(messages) for messages, _ in requests], offered
+        reads = list(self.reads)
+        self.reads.clear()
+        return [visible(messages) for messages, _ in requests], offered, reads
 
-    async def on_profile(self, task, only=None, *, mounted=True):
+    async def on_profile(self, task, only=None, *, mounted=True, system=SYSTEM):
         capabilities = [ours.skills(self.folder, only=only)] if mounted else []
-        await agent.profile(system_prompt=SYSTEM, **combine(*capabilities, tools=[app.find_contact])).run(task)
+        await agent.profile(system_prompt=system, **combine(*capabilities, tools=[app.find_contact])).run(task)
         return self.take(task)
 
-    async def on_langchain(self, task, only=None, *, mounted=True, sync=False):
+    async def on_langchain(self, task, only=None, *, mounted=True, system=SYSTEM, sync=False):
         assistant = create_agent(
-            runtime_app.ScriptModel(), tools=[StructuredTool.from_function(app.find_contact)], system_prompt=SYSTEM,
+            runtime_app.ScriptModel(), tools=[StructuredTool.from_function(app.find_contact)], system_prompt=system,
             middleware=[native.SkillsMiddleware(self.folder, only=only)] if mounted else [],
         )
         await (partial(asyncio.to_thread, assistant.invoke) if sync else assistant.ainvoke)({"messages": [HumanMessage(task)]})
@@ -86,13 +99,14 @@ class PortableSkills(PortabilityRuntimeCase):
     async def on_both(self, *reads, **options):
         """Run the same task everywhere, require the same result, and return it."""
         task = self.new_task(*reads)
-        requests, tools = await self.on_profile(task, **options)
+        result = await self.on_profile(task, **options)
         for sync in (False, True):
-            self.assertEqual((requests, tools), await self.on_langchain(task, sync=sync, **options))
-        return requests, tools
+            self.assertEqual(result, await self.on_langchain(task, sync=sync, **options))
+        return result
 
     async def test_the_first_request_holds_only_names_and_descriptions(self):
-        [request], [tools] = await self.on_both()
+        [request], [tools], reads = await self.on_both()
+        self.assertEqual(reads, [])
         self.assertEqual(request[0][1], (
             f"{SYSTEM}\n\nAvailable skills:\n- alpha: About alpha\n- beta: About beta\n"
             "When a task matches a skill, call `read_skill` with its name before you start."
@@ -102,7 +116,10 @@ class PortableSkills(PortabilityRuntimeCase):
             self.assertNotIn(text, str((request, tools)))
 
     async def test_reading_one_skill_shows_only_that_skill(self):
-        (first, second, third), _ = await self.on_both(READ_ALPHA, {"name": "alpha", "file": "reference/codes.md"})
+        (_, second), _, reads = await self.on_both(READ_ALPHA)
+        self.assertEqual((reads, ALPHA in str(second)), ([("alpha", "SKILL.md")], True))
+        (first, second, third), _, reads = await self.on_both(READ_ALPHA, {"name": "alpha", "file": "reference/codes.md"})
+        self.assertEqual(reads, [("alpha", "SKILL.md"), ("alpha", "reference/codes.md")])
         self.assertNotIn(ALPHA, str(first))
         self.assertIn(ALPHA, second[-1][1])
         self.assertNotIn(FILE, str(second))
@@ -114,7 +131,7 @@ class PortableSkills(PortabilityRuntimeCase):
     async def test_a_skill_that_is_not_allowed_looks_like_one_that_does_not_exist(self):
         refusals = []
         for read in (READ_BETA, READ_MISSING):
-            (first, second), tools = await self.on_both(read, only=["alpha"])
+            (first, second), tools, _ = await self.on_both(read, only=["alpha"])
             self.assertNotIn("beta", str((first, tools)))
             self.assertNotIn(BETA, str(second))
             self.assertEqual(second[-1][4], "error")
@@ -125,7 +142,7 @@ class PortableSkills(PortabilityRuntimeCase):
     async def test_agents_with_different_skills_run_side_by_side(self):
         for run in (self.on_profile, self.on_langchain):
             tasks = [(self.new_task(READ_BETA), name) for _ in range(3) for name in ("alpha", "beta")]
-            for (_, name), (requests, _) in zip(tasks, await asyncio.gather(*(run(task, [name]) for task, name in tasks))):
+            for (_, name), (requests, *_) in zip(tasks, await asyncio.gather(*(run(task, [name]) for task, name in tasks))):
                 other = "alpha" if name == "beta" else "beta"
                 self.assertIn(f"About {name}", str(requests))
                 self.assertNotIn(f"About {other}", str(requests))
@@ -136,8 +153,8 @@ class PortableSkills(PortabilityRuntimeCase):
         for arguments, on_langchain in (({}, "error"), ({"name": 3}, "error"), ({"name": "alpha", "extra": 1}, "success")):
             for run, status in ((self.on_profile, "error"), (self.on_langchain, on_langchain)):
                 with self.subTest(arguments=arguments, run=run.__name__):
-                    (_, second), _ = await run(self.new_task(arguments))
-                    self.assertEqual((second[-1][4], ALPHA in str(second)), (status, status == "success"))
+                    (_, second), _, reads = await run(self.new_task(arguments))
+                    self.assertEqual((second[-1][4], ALPHA in str(second), len(reads)), (status, *[status == "success"] * 2))
 
     async def test_without_the_capability_nothing_of_it_is_left(self):
         task = f"{uuid4().hex}: hello"
@@ -146,14 +163,14 @@ class PortableSkills(PortabilityRuntimeCase):
             AIMessage("done") if results else AIMessage("", tool_calls=[runtime_app.call("find_contact", name="bob")])
         )
         on_profile = await self.on_profile(task, mounted=False)
-        (first, second), tools = on_profile
+        (first, second), tools, _ = on_profile
         self.assertEqual(on_profile, await self.on_langchain(task, mounted=False))
         self.assertEqual((first[0][1], [[tool[0] for tool in item] for item in tools]), (SYSTEM, [["find_contact"]] * 2))
         self.assertIn("bob@example.com", second[-1][1])
 
     async def test_paths_outside_the_skill_are_refused(self):
         for file in ("../beta/SKILL.md", "/etc/hostname", "reference/missing.md"):
-            (_, second), _ = await self.on_both({"name": "alpha", "file": file})
+            (_, second), _, _ = await self.on_both({"name": "alpha", "file": file})
             self.assertEqual(second[-1][4], "error")
             self.assertNotIn(BETA, str(second))
 
@@ -161,13 +178,49 @@ class PortableSkills(PortabilityRuntimeCase):
         builds = {ours: lambda: ours.skills(self.folder), native: lambda: native.SkillsMiddleware(self.folder)}
         for module, build in builds.items():
             self.addCleanup(setattr, module, "OFFERED", module.OFFERED)
-            for missing in (needs.MODIFY_PROMPT, needs.REGISTER_TOOL):
+            for missing in (needs.MODIFY_PROMPT, needs.READ_TOOLS, needs.REGISTER_TOOL):
                 with self.subTest(module=module.__name__, missing=missing):
                     module.OFFERED = needs.ALL - {missing}
                     with self.assertRaisesRegex(NotSupported, missing):
                         build()
-            module.OFFERED = needs.SKILLS  # Nothing else is needed.
-            build()
+            module.OFFERED = needs.SKILLS  # Nothing else is needed to complete a task.
+        (_, second), _, reads = await self.on_both(READ_ALPHA)
+        self.assertEqual((ALPHA in str(second), len(reads)), (True, 1))
+
+    async def test_links_do_not_bring_in_another_skill(self):
+        (self.folder / "alpha" / "notes.md").symlink_to("../beta/SKILL.md")
+        with self.assertLogs("agent_hook_framework.skills", "WARNING"):
+            (_, second, third), _, _ = await self.on_both(READ_ALPHA, {"name": "alpha", "file": "notes.md"}, only=["alpha"])
+        self.assertNotIn("notes.md", str(second))
+        self.assertEqual(third[-1][4], "error")
+        self.assertNotIn(BETA, str(third))
+
+    async def test_a_catalog_already_in_the_prompt_is_repeated_only_by_the_profile(self):
+        [request], *_ = await self.on_both()
+        catalog = request[0][1].removeprefix(f"{SYSTEM}\n\n")
+        for run, count in ((self.on_profile, 2), (self.on_langchain, 1)):
+            [request], *_ = await run(self.new_task(), system=catalog)
+            self.assertEqual(request[0][1].count("Available skills:"), count)
+
+    def test_programs_without_skills_may_have_their_own_read_skill(self):
+        program = """
+from agent_hook_framework import agent
+
+@agent.tool("read_skill")
+def mine(name: str) -> str:
+    'An existing tool.'
+    return name
+
+from portable_hooks.adapters.agent_profile import RedactHook, skills
+agent.profile(tools=["read_skill"], hooks=[RedactHook()])
+try:
+    skills("unused")
+except agent.ProfileError as exc:
+    print(exc)
+"""
+        paths = os.pathsep.join(path for path in sys.path if path)
+        done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": paths})
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "Tool 'read_skill' is already registered"), done.stderr)
 
     async def test_settings_are_checked_the_same_way(self):
         for build in (ours.skills, native.SkillsMiddleware):
@@ -176,7 +229,7 @@ class PortableSkills(PortabilityRuntimeCase):
                     build(self.folder, only=only)
 
     async def test_no_allowed_skills_leaves_the_prompt_alone(self):
-        (first, second), _ = await self.on_both(READ_ALPHA, only=[])
+        (first, second), _, _ = await self.on_both(READ_ALPHA, only=[])
         self.assertEqual(first[0][1], SYSTEM)
         self.assertNotIn(ALPHA, str(second))
 

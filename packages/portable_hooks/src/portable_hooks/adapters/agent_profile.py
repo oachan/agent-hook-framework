@@ -2,19 +2,22 @@
 
     assistant = agent.profile(hooks=[RedactHook(), ToolRulesHook([{"tool": "delete_order"}])])
 
-The Worker's ``--app`` module must import this module, which registers the hooks.
+The Worker's ``--app`` module must import this module, which registers the hooks. For ``skills()``, it must import
+``agent_hook_framework.skills`` too.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_hook_framework import agent
-from agent_hook_framework import skills as framework_skills
 from agent_hook_framework.capabilities import Capability
 
 from .. import context, needs, prompt, redaction, tool_rules
+
+if TYPE_CHECKING:
+    from agent_hook_framework.skills import Skills
 
 # Each one has an effect in tests/test_portable_hooks_runtime.py, against the real runtime.
 OFFERED = needs.ALL
@@ -110,7 +113,10 @@ class PromptHook:
         return replace(request, system_message={**system, "data": {**system["data"], "content": content}})
 
 
-def skills(source: framework_skills.Skills | str | Path, *, only: Sequence[str] | None = None) -> Capability:
+def skills(source: "Skills | str | Path", *, only: Sequence[str] | None = None) -> Capability:
     """Give an agent on-demand skills: ``agent.profile(**skills("skills", only=["order_summary"]))``."""
     needs.require("On-demand skills", needs.SKILLS, OFFERED)
+    # Imported here, because it takes the tool name read_skill, which agents without skills may use for their own.
+    from agent_hook_framework import skills as framework_skills
+
     return framework_skills.skills(source, only=only)

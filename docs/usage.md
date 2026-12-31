@@ -187,7 +187,7 @@ assistant = agent.profile(**skills("skills", only=["order_summary"]))
 - 技能也可直接寫在程式裡：`skills(Skills([Skill("order_summary", "何時使用", "完整指引")]))`。從目錄讀取需要 PyYAML，已隨 `runtime` 與 `deepagents` extra 安裝。
 - 技能全文與附檔會隨每次任務存進 PostgreSQL，不要放機密。
 
-可執行的範例與各種組合的比較見[技能實驗](skills-experiment.md)。
+可執行的範例與各種組合的比較見[技能實驗](skills-experiment.md)。如果也使用 LangChain，可以沿用同一個技能目錄與 `only` 允許清單，做法見[跨框架的技能按需讀取](portable-hooks.md#技能按需讀取)。
 
 ## 壓縮長對話
 

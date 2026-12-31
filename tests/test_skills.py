@@ -273,6 +273,37 @@ class SkillDefinitionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(skill.files, {"reference/codes.md": "codes"})
         self.assertEqual([Path(record.args[0]).name for record in logs.records], ["big.txt", "data.bin", "logo.png"])
 
+    def test_links_are_never_followed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root, outside = base / "skills", base / "outside"
+            for path, name in ((root / "alpha", "alpha"), (root / "beta", "beta"), (outside / "gamma", "gamma")):
+                (path / "reference").mkdir(parents=True)
+                (path / "SKILL.md").write_text(f"---\nname: {name}\ndescription: d\n---\nBODY-{name}\n")
+                (path / "reference" / "real.md").write_text("kept")
+            (base / "secret.txt").write_text("SECRET")
+            (root / "alpha" / ".hidden").write_text("SECRET")
+            for link, target in {
+                "other.md": "../beta/SKILL.md", "reference/up.md": "../../beta/reference/real.md", "folder": "../beta",
+                "secret.md": str(base / "secret.txt"), "shown.md": ".hidden", "broken.md": "nowhere", "loop.md": "loop.md",
+            }.items():
+                (root / "alpha" / link).symlink_to(target)
+            (base / "linked").symlink_to(root)
+            for source in (root, base / "linked"):  # The caller chooses the root, so it may be a link.
+                with self.assertLogs("agent_hook_framework.skills", "WARNING") as logs:
+                    [alpha] = Skills.from_directory(source).select("alpha")
+                self.assertEqual(dict(alpha.files), {"reference/real.md": "kept"})
+                self.assertEqual(len(logs.output), 7)
+
+            (root / "gamma").symlink_to(outside / "gamma")
+            with self.assertRaisesRegex(ValueError, "gamma.*link"):
+                Skills.from_directory(root)
+            (root / "gamma").unlink()
+            (root / "gamma").mkdir()
+            (root / "gamma" / "SKILL.md").symlink_to(outside / "gamma" / "SKILL.md")
+            with self.assertRaisesRegex(ValueError, "gamma.*link"):
+                Skills.from_directory(root)
+
     def test_skill_directories_load_and_report_the_bad_file(self):
         with tempfile.TemporaryDirectory() as root:
             file = Path(root, "briefing", "SKILL.md")

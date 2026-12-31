@@ -68,6 +68,9 @@ class Skills:
 
         Other text files in a skill's directory become its supporting files. Hidden files are ignored. Files that
         are not UTF-8 text or are over ``MAX_FILE_BYTES`` are left out with a warning.
+
+        Links inside ``path`` are never followed, because one skill could then carry the text of another past the
+        allow list. A linked supporting file is left out with a warning; a linked skill is an error.
         """
         root = Path(path)
         files = sorted(root.glob("*/SKILL.md"))
@@ -232,6 +235,8 @@ def _tool_name(schema: dict[str, Any]) -> str | None:
 def _parse(file: Path) -> Skill:
     import yaml
 
+    if file.parent.is_symlink() or file.is_symlink():
+        raise ValueError(f"{file}: a skill must not be a link; copy it into the directory")
     match = re.match(r"---\s*\n(.*?)\n---\s*(?:\n|$)(.*)", file.read_text(encoding="utf-8"), re.DOTALL)
     if match is None:
         raise ValueError(f"{file} must start with a --- block holding name and description")
@@ -254,7 +259,12 @@ def _supporting_files(root: Path) -> dict[str, str]:
     for item in sorted(root.rglob("*")):
         path = item.relative_to(root)
         hidden = any(part.startswith(".") or part == "__pycache__" for part in path.parts)
-        if hidden or path.as_posix() == SKILL_FILE or not item.is_file():
+        if hidden or path.as_posix() == SKILL_FILE:
+            continue
+        if item.is_symlink():
+            logger.warning("Left out %s: links are not followed", item)
+            continue
+        if not item.is_file():
             continue
         if item.stat().st_size > MAX_FILE_BYTES:
             logger.warning("Left out %s: larger than %d bytes", item, MAX_FILE_BYTES)
