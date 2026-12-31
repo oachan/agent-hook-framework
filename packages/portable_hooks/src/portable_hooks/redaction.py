@@ -35,7 +35,7 @@ KINDS: dict[str, tuple[re.Pattern[str], Callable[[str], bool] | None]] = {
 }
 DEFAULT_KINDS = tuple(KINDS)
 
-SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
+_SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
 _MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
 _MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
 _FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
@@ -144,7 +144,7 @@ def redact_message(
 def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
     if not isinstance(block, dict):
         return redact(block, kinds, patterns)
-    if block.get("type") in SIGNED:
+    if block.get("type") in _SIGNED:
         return block
     media, call = block.get("type") in _MEDIA, block.get("type") in _CALLS
     result = {}

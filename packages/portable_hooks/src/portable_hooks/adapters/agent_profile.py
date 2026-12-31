@@ -12,7 +12,7 @@ from agent_hook_framework import agent
 
 from .. import context, needs, prompt, redaction, tool_rules
 
-# Confirmed with the probe against the real runtime; see tests/test_portable_hooks_runtime.py.
+# Each one has an effect in tests/test_portable_hooks_runtime.py, against the real runtime.
 OFFERED = needs.ALL
 
 _ROLES = {"ai": "assistant", "human": "user"}

@@ -3,7 +3,6 @@
 import json
 import os
 import unittest
-from copy import deepcopy
 from uuid import uuid4
 
 if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
@@ -15,7 +14,7 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, ClearToolUsesEdit, ContextEditingMiddleware, PIIMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict, messages_to_dict
 from langchain_core.tools import StructuredTool
-from portable_hooks import NotSupported, needs, probe
+from portable_hooks import NotSupported, needs
 from portable_hooks.adapters import agent_profile as ours
 from portable_hooks.adapters import langchain as native
 from test_portability_runtime import PortabilityRuntimeCase
@@ -102,6 +101,11 @@ class PortableHooks(PortabilityRuntimeCase):
                 if name in ("prompt", "all"):
                     self.assertEqual(requests[0][0][1], f"{SYSTEM}\n\nConfirm before paying.")
                     self.assertEqual(last[0][1], f"{SYSTEM}\n\nConfirm before paying.\n\nSum up now.")
+
+    async def test_a_prompt_can_depend_on_the_registered_model(self):
+        sections = [{"text": "For this model.", "model": "default"}, {"text": "Never shown.", "model": "other"}]
+        (requests, _), _ = await self.on_profile(self.new_script(), [ours.PromptHook(sections)])
+        self.assertEqual(requests[0][0][1], f"{SYSTEM}\n\nFor this model.")
 
     async def test_limited_arguments_that_are_missing_or_of_the_wrong_type_never_run(self):
         # A tool with a loose signature, so that only the rule can stop the call.
@@ -230,31 +234,6 @@ class PortableHooks(PortabilityRuntimeCase):
         portable, _ = await self.on_langchain(task, [native.RedactMiddleware(["email"])])
         self.assertNotIn("bob@example.com", str(portable))
         self.assertNotEqual(builtin, portable)
-
-    async def test_the_probe_confirms_what_the_adapter_declares(self):
-        key = uuid4().hex
-
-        def reply(results):
-            if len(results) == probe.CALLS or results and probe.REFUSAL in results[-1].text:
-                return AIMessage("done")
-            call = runtime_app.call("probe", f"c{len(results)}", text=probe.word(probe.ARGUMENT))
-            return AIMessage(probe.word(probe.REPLY), tool_calls=[call])
-
-        runtime_app.SCRIPTS[key] = reply
-        self.addCleanup(runtime_app.SCRIPTS.pop, key)
-        for refuse in (False, True):
-            app.PROBED.clear()
-            app.REFUSED.clear()
-            await agent.profile(
-                system_prompt=probe.SYSTEM_PROMPT, tools=[app.probe_tool], hooks=[app.ProbeHook(refuse)],
-            ).run(f"{key}: {probe.TASK}")
-            system, *received = app.neutral(runtime_app.REQUESTS.pop(key)[-1][0])
-            if refuse:
-                seen.refused_calls, seen.refusal_runs, seen.refusal_received = app.REFUSED, len(app.PROBED), received
-            else:
-                seen = deepcopy(app.SEEN)
-                seen.tool_received, seen.system_received, seen.model_received = list(app.PROBED), system["content"], received
-        self.assertEqual(probe.judge(seen).offered, ours.OFFERED)
 
     async def test_a_platform_that_only_observes_stops_the_capabilities_that_cannot_work(self):
         self.addCleanup(setattr, ours, "OFFERED", ours.OFFERED)

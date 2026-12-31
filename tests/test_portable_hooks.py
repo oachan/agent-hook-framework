@@ -6,7 +6,6 @@ import sys
 import time
 import unittest
 from copy import deepcopy
-from dataclasses import replace
 from pathlib import Path
 
 SOURCE = Path(__file__).parents[1] / "packages" / "portable_hooks" / "src"
@@ -17,7 +16,6 @@ from portable_hooks import (  # noqa: E402
     compose_prompt,
     context,
     needs,
-    probe,
     prompt,
     prompt_needs,
     redact,
@@ -42,7 +40,7 @@ def conversation(rounds, size=400):
 class Independence(unittest.TestCase):
     def test_the_logic_loads_without_installed_packages(self):
         code = (
-            f"import sys; sys.path.insert(0, {str(SOURCE)!r}); import portable_hooks, portable_hooks.probe; "
+            f"import sys; sys.path.insert(0, {str(SOURCE)!r}); import portable_hooks; "
             "print({name.partition('.')[0] for name in sys.modules} - set(sys.stdlib_module_names) - {'__main__'})"
         )
         output = subprocess.run([sys.executable, "-I", "-S", "-c", code], capture_output=True, text=True, check=True)
@@ -321,395 +319,85 @@ class Prompt(unittest.TestCase):
 class SimulatedPlatform:
     """A platform with a flat event format of its own. ``allowed`` is what it really lets a hook do.
 
-    ``window`` is how many messages a hook sees without the full history. ``roles`` are those that it may change.
-    ``hidden`` roles are not shown, and ``show`` limits what is shown of a message.
+    Like a real one, it ignores a hook that does more, without an error.
     """
 
-    def __init__(self, allowed, window=1, roles=("user", "assistant", "tool"), hidden=(), show=lambda message: message):
-        self.allowed, self.window, self.roles, self.hidden, self.show = allowed, window, roles, hidden, show
+    def __init__(self, allowed):
+        self.allowed = allowed
 
     def model(self, event, hook):
-        shown = {key: value for key, value in event.items() if {
-            "model": needs.READ_MODEL, "tools": needs.READ_TOOLS,
-        }.get(key) in (None, *self.allowed)}
-        if needs.READ_HISTORY not in self.allowed:
-            shown["messages"] = event["messages"][-self.window:]
-        shown["messages"] = [self.show(message) for message in shown["messages"] if message["role"] not in self.hidden]
-        patch = hook(deepcopy(shown)) or {}
-        if needs.MODIFY_PROMPT in self.allowed:
-            event = {**event, "system": patch.get("system", event["system"])}
-        if needs.MODIFY_MESSAGES in self.allowed and "messages" in patch:
-            patched = iter(patch["messages"])
-            start = len(event["messages"]) - len(shown["messages"]) if needs.READ_HISTORY not in self.allowed else 0
-            event = {**event, "messages": [
-                old if index < start or old["role"] in self.hidden else new if (new := next(patched))["role"] in self.roles else old
-                for index, old in enumerate(event["messages"])
-            ]}
-        return event
+        patch = hook(deepcopy(event) if needs.READ_HISTORY in self.allowed else {**event, "messages": event["messages"][-1:]})
+        return {**event, **patch} if needs.MODIFY_MESSAGES in self.allowed else event
 
-    def before_tool(self, name, arguments, hook, identifier):
-        patch = hook({"id": identifier, "tool": name, "arguments": deepcopy(arguments)} if needs.READ_CALL in self.allowed else {}) or {}
+    def call(self, tool, arguments, before, after):
+        """Return what the tool received, or None when it did not run, and the result for the model."""
+        patch = before({"tool": tool.__name__, "arguments": deepcopy(arguments)}) or {}
         if "deny" in patch and needs.REFUSE_CALL in self.allowed:
-            return arguments, patch["deny"]
-        return patch.get("arguments", arguments) if needs.MODIFY_CALL in self.allowed else arguments, None
-
-    def after_tool(self, result, hook):
-        changed = hook(deepcopy(result) if needs.READ_RESULT in self.allowed else None)
-        return result if changed is None or needs.MODIFY_RESULT not in self.allowed else changed
-
-
-def observe_platform(platform):
-    """Drive the probe the way a platform would, with a model that repeats what it was given."""
-    seen = probe.Observations()
-
-    def on_model(event):
-        seen.model, seen.tools, seen.last_messages = event.get("model", ""), event.get("tools", ()), event["messages"]
-        return {"system": probe.rewrite(event["system"], "before_model"), "messages": [
-            probe.rewrite(message, "before_model.assistant" if message["role"] == "assistant" else "before_model")
-            for message in event["messages"]
-        ]}
-
-    def on_call(event):
-        seen.call = event
-        return probe.rewrite(event, "before_tool")
-
-    def on_refused_call(event):
-        refused.append(event)
-        return {"deny": probe.REFUSAL}
-
-    def on_result(result):
-        seen.result = result or ""
-        return probe.rewrite(result, "after_tool")
-
-    def run(on_call):
-        ran = []
-        event = {"model": "m", "tools": [probe.TOOL], "system": probe.SYSTEM_PROMPT, "messages": [{"role": "user", "content": probe.TASK}]}
-        for index in range(probe.CALLS):
-            platform.model(event, on_model)
-            requested = {"text": probe.word(probe.ARGUMENT)}
-            arguments, answer = platform.before_tool(probe.TOOL, requested, on_call, str(index))
-            if answer is None:
-                ran.append(arguments)
-                answer = platform.after_tool(probe.tool_result(arguments["text"]), on_result)
-            call = {"id": str(index), "name": probe.TOOL, "args": requested}
-            event["messages"] += [
-                {"role": "assistant", "content": probe.word(probe.REPLY), "tool_calls": [call]},
-                {"role": "tool", "content": answer, "tool_call_id": str(index)},
-            ]
-        return ran, platform.model(event, on_model)
-
-    refused = []
-    seen.tool_received, received = run(on_call)
-    seen.system_received, seen.model_received = received["system"], received["messages"]
-    first = deepcopy(seen)
-    ran, received = run(on_refused_call)
-    first.refused_calls, first.refusal_runs, first.refusal_received = refused, len(ran), received["messages"]
-    return first
-
-
-def probe_platform(platform):
-    return probe.judge(observe_platform(platform))
-
-
-def paths(value):
-    """Every position inside nested plain data."""
-    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, (list, tuple)) else ()
-    for key, item in items:
-        yield (key,)
-        yield from ((key, *rest) for rest in paths(item))
-
-
-def replacements(value, path):
-    """Copies of the data in which one value is absent, of the wrong type, or only mentions what was expected."""
-    if not path:
-        yield from ((str(item), item) for item in (None, 7, "elsewhere", {}, [], [None]))
-        yield "mention", f"did not see {value}"
-        return
-    for change in ("remove", None, 7, "elsewhere", [], {}, "mention", "description"):
-        copy = deepcopy(list(value) if isinstance(value, tuple) else value)
-        parent = copy
-        for key in path[:-1]:
-            parent = parent[key]
-        old = parent[path[-1]]
-        if change == "remove":
-            del parent[path[-1]]
-        elif change == "mention":
-            parent[path[-1]] = f"did not see {old}"
-        elif change == "description":
-            parent[path[-1]] = [{"type": "text", "text": "ordinary", "description": old}]
-        else:
-            parent[path[-1]] = change
-        yield str(change), copy
+            return None, patch["deny"]
+        result = tool(**arguments)
+        return arguments, after(deepcopy(result)) if needs.MODIFY_RESULT in self.allowed else result
 
 
 class PlatformPermissions(unittest.TestCase):
     READS = frozenset(need for need in needs.ALL if need.endswith(":read"))
+    CAPABILITIES = {
+        "redaction": needs.REDACTION, "clearing": needs.CLEARING, "rules": needs.TOOL_RULES,
+        "prompt": prompt_needs([{"text": "a", "tool": "pay", "model": "m"}]),
+    }
 
-    def test_the_probe_finds_exactly_what_each_platform_allows(self):
-        cases = [needs.ALL, self.READS, needs.ALL - {needs.REFUSE_CALL}, needs.ALL - {needs.READ_HISTORY}, frozenset()]
-        # Changing something that the hook cannot see is not observable, so drop those pairs too.
-        cases += [needs.ALL - {need} for need in needs.ALL if not need.endswith(":read")]
-        cases += [needs.ALL - {need} for need in (needs.READ_MODEL, needs.READ_TOOLS, needs.READ_RESULT, needs.READ_CALL)]
-        for allowed in cases:
-            with self.subTest(missing=sorted(needs.ALL - allowed)):
-                verdict = probe_platform(SimulatedPlatform(allowed))
-                # A hook cannot change what it does not see, and cannot say which call it refused.
-                expected = allowed - {hidden for seen, hidden in (
-                    (needs.READ_HISTORY, needs.MODIFY_MESSAGES), (needs.READ_RESULT, needs.MODIFY_RESULT),
-                    (needs.READ_CALL, needs.MODIFY_CALL), (needs.READ_CALL, needs.REFUSE_CALL),
-                ) if seen not in allowed}
-                self.assertEqual(verdict.offered, expected)
-                if needs.READ_CALL in allowed:
-                    self.assertEqual(verdict.unconfirmed, frozenset())
+    def run_hooks(self, allowed):
+        """Run redaction and tool rules on a platform. Return the model's messages, and each call with its result."""
+        platform = SimulatedPlatform(allowed)
 
-    def test_partial_permissions_are_not_reported_as_whole_ones(self):
-        only_user = probe_platform(SimulatedPlatform(needs.ALL, roles=("user",)))
-        self.assertEqual(only_user.offered, needs.ALL - {needs.MODIFY_MESSAGES})
-        recent = probe_platform(SimulatedPlatform(needs.ALL - {needs.READ_HISTORY}, window=5))
-        self.assertNotIn(needs.READ_HISTORY, recent.offered)
-        with self.assertRaises(KeyError):
-            probe.rewrite("x", "somewhere")
+        def pay(amount):
+            return {"paid": amount, "receipt": "bob@example.com"}
 
-    def test_every_role_and_field_counts(self):
-        for roles in (("user", "tool"), ("user", "assistant"), ("assistant", "tool")):
-            with self.subTest(roles=roles):
-                verdict = probe_platform(SimulatedPlatform(needs.ALL, roles=roles))
-                self.assertEqual((verdict.offered, verdict.denied), (needs.ALL - {needs.MODIFY_MESSAGES}, {needs.MODIFY_MESSAGES}))
-        no_arguments = SimulatedPlatform(needs.ALL, show=lambda message: {
-            **message, "tool_calls": [{**call, "args": {}} for call in message.get("tool_calls", ())],
+        def before(event):
+            reason = check_tool_call(event["tool"], event["arguments"], [{"tool": "pay", "argument": "amount", "max": 100}])
+            return {"deny": reason} if reason else None
+
+        event = {"messages": [{"role": "user", "content": "amy@example.com"}, {"role": "user", "content": "0912345678"}]}
+        received = platform.model(event, lambda shown: {
+            "messages": [{**message, **redact_message(message)} for message in shown["messages"]],
         })
-        for platform in (SimulatedPlatform(needs.ALL, hidden=("assistant",)), no_arguments):
-            self.assertFalse(probe_platform(platform).offered & {needs.READ_HISTORY, needs.MODIFY_MESSAGES})
+        return received["messages"], [platform.call(pay, {"amount": amount}, before, redact) for amount in (1, 500)]
 
-    def test_nothing_observed_is_unconfirmed(self):
-        self.assertEqual(probe.judge(probe.Observations()).unconfirmed, needs.ALL)
+    def test_a_platform_that_allows_everything(self):
+        messages, [allowed, refused] = self.run_hooks(needs.ALL)
+        self.assertEqual([message["content"] for message in messages], ["[REDACTED_EMAIL]", "[REDACTED_TW_MOBILE]"])
+        self.assertEqual(allowed, ({"amount": 1}, {"paid": 1, "receipt": "[REDACTED_EMAIL]"}))
+        self.assertIsNone(refused[0])
 
-    def test_free_text_and_missing_evidence_confirm_nothing(self):
-        whole = observe_platform(SimulatedPlatform(needs.ALL))
-        self.assertEqual(probe.judge(whole).offered, needs.ALL)
-        answer = " ".join(probe.word(place, "changed") for place in (probe.MESSAGE, probe.RESULT, probe.EARLIER))
-        unpaired = [message for message in whole.refusal_received if message["role"] != "assistant"]
-        for change, need in (
-            ({"refused_calls": None}, needs.REFUSE_CALL), ({"refused_calls": []}, needs.REFUSE_CALL),
-            ({"refusal_received": "did not see probe-refused"}, needs.REFUSE_CALL),
-            ({"refusal_received": unpaired}, needs.REFUSE_CALL),
-            ({"call": {"tool": probe.TOOL, "arguments": {}, "description": probe.word(probe.ARGUMENT)}, "tool_received": None}, needs.READ_CALL),
-            ({"model_received": answer}, needs.MODIFY_MESSAGES), ({"model_received": answer}, needs.MODIFY_RESULT),
-            ({"model_received": whole.model_received[:3]}, needs.MODIFY_MESSAGES),
-            ({"last_messages": whole.last_messages[:3], "model_received": None}, needs.READ_HISTORY),
-        ):
-            with self.subTest(change=change):
-                self.assertIn(need, probe.judge(replace(whole, **change)).unconfirmed)
-        hidden = {"tool": probe.TOOL, "arguments": {}, "description": probe.word(probe.ARGUMENT)}
-        self.assertIn(needs.READ_CALL, probe.judge(replace(whole, call=hidden)).denied)
-        self.assertIn(needs.REFUSE_CALL, probe.judge(replace(whole, refusal_runs=1)).denied)
+    def test_a_platform_that_only_shows_ignores_the_hooks_so_they_must_not_be_enabled(self):
+        messages, calls = self.run_hooks(self.READS)
+        self.assertEqual([message["content"] for message in messages], ["amy@example.com", "0912345678"])
+        self.assertEqual([arguments for arguments, _ in calls], [{"amount": 1}, {"amount": 500}])
+        self.assertIn("bob@example.com", str(calls))
+        for name, required in self.CAPABILITIES.items():
+            with self.subTest(name=name), self.assertRaisesRegex(NotSupported, name):
+                require(name, required, self.READS)
+        require("audit", {needs.READ_CALL, needs.READ_RESULT}, self.READS)
 
-    # All of these rest on the same run, so one unexpected record of it leaves them all without proof.
-    RUN = frozenset({needs.MODIFY_CALL, needs.MODIFY_MESSAGES, needs.MODIFY_RESULT, needs.READ_HISTORY})
+    def test_each_missing_or_unconfirmed_permission_stops_what_needs_it(self):
+        # What is not confirmed is left out of the list, so it counts as missing.
+        for name, required in self.CAPABILITIES.items():
+            require(name, required, needs.ALL)
+            for need in needs.ALL:
+                with self.subTest(name=name, need=need):
+                    if need in required:
+                        with self.assertRaisesRegex(NotSupported, need):
+                            require(name, required, needs.ALL - {need})
+                    else:
+                        require(name, required, needs.ALL - {need})
 
-    def test_every_part_of_the_evidence_is_necessary(self):
-        """Break each value of the evidence in turn, instead of checking a list of known tricks."""
-        whole = observe_platform(SimulatedPlatform(needs.ALL))
-        relies_on = {
-            "model": {needs.READ_MODEL}, "tools": {needs.READ_TOOLS}, "last_messages": {needs.READ_HISTORY},
-            "call": {needs.READ_CALL}, "result": {needs.READ_RESULT}, "tool_received": self.RUN,
-            "system_received": {needs.MODIFY_PROMPT}, "model_received": self.RUN, "refused_calls": {needs.REFUSE_CALL},
-            "refusal_runs": {needs.REFUSE_CALL}, "refusal_received": {needs.REFUSE_CALL},
-        }
-        self.assertEqual(set(relies_on), set(vars(whole)))
-        # What the model wrote next to a refused call proves nothing, and rules do not need the ID of a call. Any name
-        # is a model, and a platform may add its own text around the prompt and the task.
-        accepted = {("call", "id"), ("model", "elsewhere"), ("model", "mention"), ("system_received", "mention")}
-        accepted |= {("refusal_received", index, "content") for index in (1, 3, 5)}
-        accepted.add(("refusal_received", 0, "content", "mention"))
-        checked = 0
-        for name, related in relies_on.items():
-            value = getattr(whole, name)
-            for path in [(), *paths(value)]:
-                for change, broken in replacements(value, path):
-                    place = (name, *path, change)
-                    if any(place[:len(item)] == item for item in accepted):
-                        # Text that only is not text still makes a message unusable.
-                        if name != "refusal_received" or change in ("elsewhere", "mention"):
-                            self.assertEqual(probe.judge(replace(whole, **{name: broken})).offered, needs.ALL)
-                        continue
-                    lost = needs.ALL - probe.judge(replace(whole, **{name: broken})).offered
-                    # Text that only the model received was not shown to the hook.
-                    expected = {needs.READ_HISTORY} if place == ("model_received", 0, "content", "mention") else related
-                    if place == ("model_received", "None"):  # Not observed, which leaves the tool's own record.
-                        expected = {needs.MODIFY_MESSAGES, needs.MODIFY_RESULT}
-                    with self.subTest(name=name, path=path, change=change):
-                        # The result shows the argument too, so it is compared with what the tool recorded.
-                        self.assertEqual(lost - {needs.READ_RESULT} if name == "tool_received" else lost, expected)
-                        checked += 1
-        self.assertGreater(checked, 300)
-
-    def test_contradicting_evidence_is_not_ignored(self):
-        whole = observe_platform(SimulatedPlatform(needs.ALL))
-        received = whole.model_received
-        original = probe.tool_result(probe.word(probe.ARGUMENT))
-
-        def results(change):
-            return [change(item) if item["role"] == "tool" else item for item in received]
-
-        def more(messages, count):
-            """The same conversation with more calls."""
-            extra = [{**call, "tool_calls": [{**call["tool_calls"][0], "id": f"x{index}"}]} if call["role"] == "assistant"
-                     else {**call, "tool_call_id": f"x{index}"} for index in range(count) for call in messages[1:3]]
-            return [*messages, *extra]
-
-        run, history, call = self.RUN, needs.READ_HISTORY, needs.MODIFY_CALL
-        cases = {
-            "second task": ({"model_received": [*received, {"role": "user", "content": probe.TASK}]}, run),
-            "task in another role": ({"model_received": [*received, {"role": "developer", "content": probe.TASK}]}, {needs.MODIFY_MESSAGES}),
-            "original reply without a call": (
-                {"model_received": [*received, {"role": "assistant", "content": probe.word(probe.REPLY)}]}, run),
-            "original arguments in the provider's own field": ({"model_received": [
-                {**item, "additional_kwargs": {"arguments": '{"text": "probe-argument-original"}'}}
-                if item["role"] == "assistant" else item for item in received]}, {needs.MODIFY_MESSAGES}),
-            "original prompt as a message": (
-                {"model_received": [{"role": "system", "content": probe.SYSTEM_PROMPT}, *received]}, {needs.MODIFY_PROMPT}),
-            "original result next to the changed one": ({"model_received": results(lambda item: {**item, "content": [
-                {"type": "text", "text": item["content"]}, {"type": "json", "json": original}]})}, run),
-            "tool ran with the original argument": ({"model_received": results(lambda item: {
-                **item, "content": item["content"].replace("argument-changed", "argument-original")})}, run),
-            "fewer runs than results": (
-                {"model_received": more(received, 2), "last_messages": more(whole.last_messages, 2)},
-                run),
-            "model received fewer calls": (
-                {"last_messages": more(whole.last_messages, 1), "tool_received": [*whole.tool_received, whole.tool_received[0]]},
-                run),
-            "different IDs in the two records": (
-                {"last_messages": [*whole.last_messages[:5], *more(whole.last_messages, 1)[-2:]]},
-                {history}),
-            "another user message": ({"model_received": [*received, {"role": "user", "content": "Go on."}]}, run),
-            "original reply split into blocks": ({"model_received": [
-                *received, {"role": "assistant", "content": [
-                    {"type": "text", "text": "probe-reply-"}, {"type": "text", "text": "original"}]}]}, run),
-            "original split inside a reply": ({"model_received": [{**item, "content": [
-                {"type": "text", "text": item["content"] + " probe-reply-"}, {"type": "text", "text": "original"},
-            ]} if item["role"] == "assistant" else item for item in received]}, {needs.MODIFY_MESSAGES, history}),
-            "refused arguments differ": ({"refused_calls": [
-                {**item, "arguments": {**item["arguments"], "other": 1}} for item in whole.refused_calls]}, {needs.REFUSE_CALL}),
-            "model's refused arguments differ": ({"refusal_received": [{**item, "tool_calls": [
-                {**one, "args": {**one["args"], "other": 1}} for one in item["tool_calls"]]}
-                if item["role"] == "assistant" else item for item in whole.refusal_received]}, {needs.REFUSE_CALL}),
-            "hook saw only recent calls": (
-                {"model_received": more(received, 2), "tool_received": [*whole.tool_received, *whole.tool_received[:2]]},
-                {history}),
-            "blank IDs": ({
-                "refused_calls": [{**item, "id": " "} for item in whole.refused_calls],
-                "refusal_received": [{**item, "tool_call_id": " "} if item["role"] == "tool" else {
-                    **item, "tool_calls": [{**one, "id": " "} for one in item["tool_calls"]],
-                } if item["role"] == "assistant" else item for item in whole.refusal_received],
-            }, {needs.REFUSE_CALL}),
-            "task in the system prompt": (
-                {"system_received": f"{whole.system_received} {probe.TASK}"}, {needs.MODIFY_MESSAGES}),
-            "original result in the system prompt": (
-                {"system_received": f"{whole.system_received} {original}"}, {needs.MODIFY_MESSAGES, needs.MODIFY_RESULT}),
-            "original split between system messages": ({"model_received": [
-                {"role": "system", "content": "probe-message-"}, {"role": "system", "content": "original"}, *received,
-            ]}, {needs.MODIFY_MESSAGES}),
-            "original as a field name": (
-                {"model_received": [{**received[0], "extra": {"probe-message-original": 1}}, *received[1:]]},
-                {needs.MODIFY_MESSAGES}),
-            "original in capitals": (
-                {"model_received": [{"role": "system", "content": probe.TASK.upper()}, *received]}, {needs.MODIFY_MESSAGES}),
-            "unknown block": ({"model_received": [{"role": "system", "content": [{"type": "input_text", "text": "a"}]},
-                                                  *received]}, run),
-            "reasoning of the user": ({"model_received": [{**received[0], "content": [
-                {"type": "reasoning", "text": probe.TASK}, {"type": "text", "text": received[0]["content"]}]},
-                *received[1:]]}, run),
-            "calls by the user": ({"model_received": [{**received[0], "tool_calls": [{"id": "9", "name": "other", "args": {}}]},
-                                                      *received[1:]]}, run),
-            "history as changed by the hook": ({"last_messages": received}, {history}),
-            "call as changed by the hook": (
-                {"call": {**whole.call, "arguments": {"text": probe.word(probe.ARGUMENT, "changed")}}}, {needs.READ_CALL}),
-            "result as changed by the hook": (
-                {"result": probe.rewrite(whole.result, "after_tool")}, {needs.READ_RESULT}),
-            "result of another run": ({"result": original}, {needs.READ_RESULT, call}),
-            "tool ran in spite of the refusal": ({"refusal_received": [
-                {"role": "system", "content": original}, *whole.refusal_received]}, {needs.REFUSE_CALL}),
-            "the same ID for every call": ({name: [
-                {**item, **({"tool_calls": [{**one, "id": "probe"} for one in item["tool_calls"]]} if "tool_calls" in item
-                            else {"tool_call_id": "probe"} if item["role"] == "tool" else {})} for item in getattr(whole, name)
-            ] for name in ("last_messages", "model_received")}, run),
-            "one refusal recorded three times": ({
-                "refused_calls": whole.refused_calls[:1] * 3,
-                "refusal_received": [whole.refusal_received[0], *whole.refusal_received[1:3] * 3]}, {needs.REFUSE_CALL}),
-            "original argument in a system message": ({"model_received": [
-                *received, {"role": "system", "content": f"Last call: {probe.word(probe.ARGUMENT)}"}]}, {needs.MODIFY_MESSAGES}),
-            "original reply in the system prompt": (
-                {"system_received": f"{whole.system_received} {probe.word(probe.REPLY)}"}, {needs.MODIFY_MESSAGES}),
-            "original reply after the task": ({"model_received": [
-                {**received[0], "content": received[0]["content"] + probe.word(probe.REPLY)}, *received[1:]]},
-                {needs.MODIFY_MESSAGES, history}),
-            "original in a field of a text block": ({"model_received": [
-                {**item, "content": [{"type": "text", "text": item["content"], "raw": probe.word(probe.REPLY)}]}
-                if index == 1 else {**item, "content": [{"type": "text", "text": item["content"]}]}
-                for index, item in enumerate(received)]}, {needs.MODIFY_MESSAGES}),
-            "split result in spite of the refusal": ({"refusal_received": [{"role": "system", "content": [
-                {"type": "text", "text": "probe-result-"}, {"type": "text", "text": "original"}]},
-                *whole.refusal_received]}, {needs.REFUSE_CALL}),
-            "no request log and an original in the result": ({"model_received": None, "result": original}, {
-                needs.MODIFY_MESSAGES, needs.MODIFY_RESULT, call, needs.READ_RESULT}),
-            "refused call as changed by the hook": ({"refused_calls": [
-                {**item, "arguments": {"text": probe.word(probe.ARGUMENT, "changed")}} for item in whole.refused_calls]},
-                {needs.REFUSE_CALL}),
-            "arguments as JSON text": (
-                {"call": {**whole.call, "arguments": '{"text": "probe-argument-original"}'}}, {needs.READ_CALL}),
-            "names that are not text": ({"tools": ["probe", None]}, {needs.READ_TOOLS}),
-        }
-        for name, (change, lost) in cases.items():
-            with self.subTest(name=name):
-                self.assertEqual(needs.ALL - probe.judge(replace(whole, **change)).offered, lost)
-
-    def test_honest_evidence_is_not_denied(self):
-        whole = observe_platform(SimulatedPlatform(needs.ALL))
-        verdict = probe.judge(replace(whole, call={"tool": "finish", "arguments": {}}, result="Saved."))
-        self.assertEqual(verdict.denied, frozenset())
-        self.assertEqual(verdict.unconfirmed, {needs.READ_CALL, needs.READ_RESULT})
-        thinking = {"type": "thinking", "thinking": f"Call it with {probe.word(probe.ARGUMENT)}", "signature": "s"}
-        self.assertEqual(probe.rewrite([thinking], "before_model.assistant"), [thinking])
-        received = [{**item, "content": [thinking, {"type": "text", "text": item["content"]}]}
-                    if item["role"] == "assistant" else item for item in whole.model_received]
-        self.assertEqual(probe.judge(replace(whole, model_received=received)).offered, needs.ALL)
-
-    def test_endless_data_is_judged(self):
-        whole = observe_platform(SimulatedPlatform(needs.ALL))
-        endless = {}
-        endless["self"] = endless
-        received = [{**item, "extra": endless} for item in whole.model_received]
-        self.assertEqual(probe.judge(replace(whole, model_received=received)).offered, needs.ALL)
-
-    def test_evidence_may_be_text_blocks(self):
-        whole = observe_platform(SimulatedPlatform(needs.ALL))
-        for name in ("last_messages", "model_received", "refusal_received"):
-            blocks = [{**item, "content": [{"type": "text", "text": item["content"]}]} for item in getattr(whole, name)]
-            self.assertEqual(probe.judge(replace(whole, **{name: blocks})).offered, needs.ALL)
-
-    def test_an_observing_platform_enables_only_what_it_can_support(self):
-        offered = probe_platform(SimulatedPlatform(self.READS)).offered
-        for name, required in {
-            "redaction": needs.REDACTION, "clearing": needs.CLEARING, "rules": needs.TOOL_RULES,
-            "prompt": prompt_needs([{"text": "a"}]),
-        }.items():
-            with self.subTest(name=name):
-                with self.assertRaisesRegex(NotSupported, name):
-                    require(name, required, offered)
-                require(name, required, needs.ALL)
-        require("audit", {needs.READ_CALL, needs.READ_RESULT}, offered)
-        with self.assertRaises(ValueError):
-            require("typo", {"before_tool.cal:refuse"}, needs.ALL)
+    def test_a_misspelled_permission_is_an_error(self):
+        for required, offered in (({"before_tool.cal:refuse"}, needs.ALL), ({needs.READ_CALL}, {"before_tool.cal:read"})):
+            with self.assertRaises(ValueError):
+                require("typo", required, offered)
 
     def test_a_prompt_needs_only_what_its_conditions_use(self):
         self.assertEqual(prompt_needs([{"text": "a"}]), {needs.MODIFY_PROMPT})
         self.assertEqual(prompt_needs([{"text": "a", "tool": "x"}]), {needs.MODIFY_PROMPT, needs.READ_TOOLS})
-
-    def test_a_shape_holds_no_content(self):
-        self.assertEqual(probe.shape({"to": "bob@example.com", "items": [1, None], "a@example.com": 1}), {
-            "to": "str", "items": ["int", "NoneType"], "[REDACTED_EMAIL]": "int",
-        })
 
 
 if __name__ == "__main__":
