@@ -4,6 +4,7 @@ Packaged runs use agent.profile() on real Temporal and PostgreSQL. All models ar
 """
 
 import asyncio
+import os
 import re
 import subprocess
 import sys
@@ -68,6 +69,13 @@ class NativeGraph(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["notes"], ["checked", "read", "checked"])
         self.assertEqual((state["error"], state["text"]), ("This agent may not read salary.", data.GUIDES["refund"][0]))
 
+    async def test_two_approvals_at_once_both_run(self):
+        graph = builder.compile(InMemorySaver())
+        await graph.ainvoke({"policy": "auditors", "section": 1, **AUDIT}, thread("t"))
+        take_events()
+        await asyncio.gather(*(graph.ainvoke(Command(resume=True), thread("t")) for _ in range(2)))
+        self.assertEqual(sorted(names(take_events())), sorted(["request", "approved", "read"] * 2))
+
 
 class PackagedGraph(GuidesCase):
     async def test_results_and_reads_match_the_native_graph(self):
@@ -78,6 +86,31 @@ class PackagedGraph(GuidesCase):
                 with self.subTest(call=call, kind=kind):
                     self.assertEqual(await self.packaged(guides("team_a"), [call]), [expected])
                     self.assertEqual(take_events(), events)
+
+    async def test_only_the_packaged_tools_check_the_type_and_range(self):
+        # section: (what the native graph does, what the packaged tools do)
+        first, second = ((False, text) for text in data.GUIDES["refund"])
+        cases = {1: (first, first), 0: (second, None), "2": (TypeError, second), "two": (TypeError, None)}
+        for section, (expected, packaged) in cases.items():
+            call = {"name": "refund", "section": section}
+            with self.subTest(section=section, kind="native"):
+                if expected is TypeError:
+                    with self.assertRaises(TypeError):
+                        await native("team_a", call)
+                    self.assertEqual(names(take_events()), ["enter"])
+                else:
+                    self.assertEqual((await native("team_a", call))[0], expected)
+                    self.assertEqual(names(take_events()), ["enter", "read"])
+            for kind, guides in PACKAGED.items():
+                with self.subTest(section=section, kind=kind):
+                    (seen,) = await self.packaged(guides("team_a"), [call])
+                    if packaged is None:
+                        self.assertTrue(seen[0])
+                        self.assertIn("invalid arguments", seen[1])
+                        self.assertEqual(take_events(), [])
+                    else:
+                        self.assertEqual(seen, packaged)
+                        self.assertEqual(names(take_events()), ["enter", "read"])
 
     async def test_two_profiles_keep_their_own_policy(self):
         answers = {
@@ -101,7 +134,7 @@ class PackagedGraph(GuidesCase):
                 self.assertEqual(await self.packaged(capability, [AUDIT, REFUND]), [APPROVAL, (False, data.GUIDES["refund"][0])])
                 self.assertEqual(names(take_events()), [*events, "enter", "read"])
 
-    async def test_the_application_can_finish_each_waiting_graph_once(self):
+    async def test_the_application_can_finish_each_waiting_graph_one_after_the_other(self):
         with patch.object(from_graph, "checkpointer", InMemorySaver()):
             seen = await self.packaged(from_graph.guides("auditors", resumable=True), [AUDIT, AUDIT])
             first, second = (re.search(r"ticket (\S+)\.", text)[1] for failed, text in seen if failed)
@@ -112,6 +145,12 @@ class PackagedGraph(GuidesCase):
                 await from_graph.resume(first, "team_a", True)
             with patch.dict(data.POLICIES, auditors=[]), self.assertRaises(PermissionError):  # Withdrawn meanwhile.
                 await from_graph.resume(first, "auditors", True)
+            with patch.dict(data.POLICIES), self.assertRaises(PermissionError):
+                del data.POLICIES["auditors"]
+                await from_graph.resume(first, "auditors", True)
+            for value in ("false", "true", "", 1, 0, None):
+                with self.subTest(approved=value), self.assertRaises(TypeError):
+                    await from_graph.resume(first, "auditors", value)
             self.assertEqual(take_events(), [])
 
             self.assertEqual(await from_graph.resume(first, "auditors", True), data.GUIDES["audit"][0])
@@ -120,6 +159,18 @@ class PackagedGraph(GuidesCase):
             with self.assertRaisesRegex(Exception, "declined"):
                 await from_graph.resume(second, "auditors", False)
             self.assertEqual(names(take_events()), ["request", "approved", "read", "request"])
+
+    async def test_one_process_finishes_a_ticket_once_even_when_approved_twice_at_the_same_time(self):
+        with patch.object(from_graph, "checkpointer", InMemorySaver()):
+            ((_, text),) = await self.packaged(from_graph.guides("auditors", resumable=True), [AUDIT])
+            ticket = re.search(r"ticket (\S+)\.", text)[1]
+            take_events()
+            done = await asyncio.gather(
+                *(from_graph.resume(ticket, "auditors", True) for _ in range(2)), return_exceptions=True,
+            )
+        self.assertEqual(done[0], data.GUIDES["audit"][0])
+        self.assertIsInstance(done[1], ValueError)
+        self.assertEqual(names(take_events()), ["request", "approved", "read"])
 
     async def test_a_ticket_survives_a_restart_only_in_durable_storage(self):
         try:
@@ -134,8 +185,9 @@ class PackagedGraph(GuidesCase):
             ticket = re.search(r"ticket (\S+)\.", text)[1]
             done = await asyncio.to_thread(
                 subprocess.run, [sys.executable, "-c", RESUME, path, ticket], capture_output=True, text=True, timeout=60,
+                env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)},
             )
-        self.assertEqual(done.stdout.strip(), data.GUIDES["audit"][0], done.stderr)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, data.GUIDES["audit"][0]), done.stderr)
         with patch.object(from_graph, "checkpointer", InMemorySaver()), self.assertRaises(PermissionError):
             await from_graph.resume(ticket, "auditors", True)
 

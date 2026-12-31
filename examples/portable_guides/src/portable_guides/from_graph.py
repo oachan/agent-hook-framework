@@ -20,6 +20,7 @@ from .native_graph import builder
 
 PAUSING_NODES = ["ask"]
 checkpointer: Any = None  # Set by the Worker's application. In-memory ones lose every ticket on a restart.
+_resuming: set[str] = set()
 
 
 @agent.tool("read_guide_with_graph")
@@ -60,15 +61,26 @@ def _answer(result: dict[str, Any], name: str) -> str:
 
 
 async def resume(ticket: str, policy_ref: str, approved: bool) -> str:
-    """Finish a waiting graph. Call it from the application after authenticating the person, never from a tool."""
-    graph, config = builder.compile(checkpointer), {"configurable": {"thread_id": ticket}}
-    state = await graph.aget_state(config)
-    # The check node does not run again on resume, so what it allowed may be out of date.
-    if state.values.get("policy") != policy_ref or state.values["name"] not in POLICIES[policy_ref]:
-        raise PermissionError("No such ticket for this policy")
-    if not state.next:
-        raise ValueError("The ticket is already finished")
-    return _answer(await graph.ainvoke(Command(resume=approved), config), state.values["name"])
+    """Finish a waiting graph. Call it from the application after authenticating the person, never from a tool.
+
+    A ticket is finished once within this process. Across processes the application has to make sure of that.
+    """
+    if type(approved) is not bool:  # The graph only asks whether the value is true, and the text "false" is.
+        raise TypeError("approved must be True or False")
+    if ticket in _resuming:
+        raise ValueError("The ticket is being finished")
+    _resuming.add(ticket)
+    try:
+        graph, config = builder.compile(checkpointer), {"configurable": {"thread_id": ticket}}
+        state = await graph.aget_state(config)
+        # The check node does not run again on resume, so what it allowed may be out of date.
+        if state.values.get("policy") != policy_ref or state.values["name"] not in POLICIES.get(policy_ref, ()):
+            raise PermissionError("No such ticket for this policy")
+        if not state.next:
+            raise ValueError("The ticket is already finished")
+        return _answer(await graph.ainvoke(Command(resume=approved), config), state.values["name"])
+    finally:
+        _resuming.discard(ticket)
 
 
 def guides(policy_ref: str, *, resumable: bool = False) -> Capability:

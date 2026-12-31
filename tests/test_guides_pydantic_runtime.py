@@ -29,8 +29,8 @@ REFUND, SALARY = {"name": "refund"}, {"name": "salary"}
 class Native:
     """The author's agent with a script model that records what it is given."""
 
-    def __init__(self, calls):
-        self.requests = []
+    def __init__(self, calls, repeat_last_result=False):
+        self.requests, self._repeat = [], repeat_last_result
         self.model = FunctionModel(self._reply)
         self._calls = calls
 
@@ -39,7 +39,7 @@ class Native:
         done = len(self.requests) - 1
         if done < len(self._calls):
             return ModelResponse(parts=[ToolCallPart("read_guide", self._calls[done], f"call-{done}")])
-        return ModelResponse(parts=[TextPart("done")])
+        return ModelResponse(parts=[TextPart(self.results()[-1][1] if self._repeat else "done")])
 
     async def run(self, policy):
         await guide_agent.run("start", deps=Deps(policy), model=self.model)
@@ -160,17 +160,31 @@ class PydanticGuides(GuidesCase):
             self.assertEqual([event[0] for event in take_events()], ["open", "enter", "read", "close"] * 3)
 
     async def test_the_whole_agent_keeps_its_behavior_at_the_price_of_inner_model_calls(self):
-        for calls, failed, requests in (([REFUND], False, 2), ([{"name": "nothing"}] * 3, True, 2)):
-            with self.subTest(failed=failed):
-                inner = Native(calls)
+        text, nothing = data.GUIDES["refund"][0], {"name": "nothing"}
+        # policy, calls, (failed, text) for the outer model, inner model calls, tool entries, guides read
+        cases = {
+            "allowed": ("team_a", [REFUND], (False, text), 2, 1, 1),
+            "corrected": ("team_a", [nothing, REFUND], (False, text), 3, 2, 1),
+            # The inner agent ends normally, so its refusal reaches the outer model as an ordinary answer.
+            "refused": ("team_a", [SALARY], (False, "This agent may not read salary."), 2, 1, 0),
+            "needs approval": ("auditors", [{"name": "audit"}], (False, "audit needs approval by a person. It was not read."), 2, 1, 0),
+            "gave up": ("team_a", [nothing] * 3, None, 2, 2, 0),
+        }
+        for case, (policy, calls, expected, requests, entries, reads) in cases.items():
+            with self.subTest(case=case):
+                inner = Native(calls, repeat_last_result=True)
                 app.REQUESTS.clear()
                 with patch.dict(from_pydantic.AGENT_MODELS, inner=inner.model):
-                    seen = await self.packaged(from_pydantic.guide_specialist("team_a", "inner"), [{"question": "?"}])
-                self.assertEqual([item[0] for item in seen], [failed])
+                    (seen,) = await self.packaged(from_pydantic.guide_specialist(policy, "inner"), [{"question": "?"}])
+                if expected is None:
+                    self.assertTrue(seen[0])
+                    self.assertIn("exceeded max retries", seen[1])
+                else:
+                    self.assertEqual(seen, expected)
                 self.assertEqual((len(app.REQUESTS), len(inner.requests)), (2, requests))
-                self.assertEqual([event[0] for event in take_events()].count("open"), 1)
-                if failed:
-                    self.assertIn("exceeded max retries", seen[0][1])
+                self.assertIn(f"Guides you may read: {', '.join(data.POLICIES[policy])}.", inner.requests[0][0].instructions)
+                events = [event[0] for event in take_events()]
+                self.assertEqual([events.count(name) for name in ("open", "enter", "read", "close")], [1, entries, reads, 1])
 
 
 if __name__ == "__main__":

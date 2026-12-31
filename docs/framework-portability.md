@@ -4,7 +4,7 @@
 
 結論：
 
-- **只需要規則與資料時，抽出核心函式**。它在兩個框架都適用，不必安裝來源框架，封裝後結果與原生相同。
+- **只需要規則與資料時，抽出核心函式**。它在兩個框架都適用，不必安裝來源框架。合法輸入與業務上的拒絕，結果與原生相同；參數檢查的差異見下方對照。
 - **Pydantic AI 的 Toolset 可以原封不動放進 Tool**，但重試次數上限不會保留，連線也改成每次呼叫開關一次。
 - **LangGraph 的圖可以放進 Tool，暫停則無法保留**。圖暫停時會正常返回，Tool 必須自己辨認，否則會被當成成功。
 
@@ -33,6 +33,10 @@ team_b = agent.profile(name="team_b", **guides("team_b"))
 
 `policy_ref` 指向作者或部署者設定的權限，不會出現在模型看到的參數裡。Worker 以 `--app portable_guides.from_core` 載入對應模組。
 
+保留整個 Pydantic AI Agent 時，改用 `guide_specialist(policy_ref, model_ref)`。Worker 應用必須先將內層模型登錄到 `portable_guides.from_pydantic.AGENT_MODELS[model_ref]`，並透過 `--app` 載入這份設定。外層 Profile 的模型與內層 Agent 的模型分別設定。接收者還要決定如何辨認內層的業務拒絕，因為內層模型正常回答時，外層 Tool 只會取得回答文字。
+
+需要在任務之外恢復 LangGraph 時，安裝 `portable-guides[langgraph-resume]`，由 Worker 與核准程序設定可存取同一份持久資料的 `portable_guides.from_graph.checkpointer`，並使用 `guides(policy_ref, resumable=True)`。應用負責驗證核准者身分、管理單號與權限的對應、清理 checkpoint，以及在結束時關閉儲存資源。預設的 `portable-guides[langgraph]` 不包含 SQLite 恢復依賴。
+
 ## 作者打包清單
 
 | 項目 | Pydantic AI | LangGraph |
@@ -52,18 +56,19 @@ Pydantic AI 在一般執行時會嘗試連線檢查新版本。不希望對外�
 
 | 行為 | 抽出核心 | 保留 Toolset | 保留整個 Agent |
 | --- | --- | --- | --- |
-| 正常、無權限、需要核准、不存在的指引 | 完整 | 完整 | 正常情況已實測，外層只看到最後答案。其餘為推論 |
-| 無權限時讀取正文 | 零次 | 零次 | 未驗證 |
+| 正常、無權限、需要核准、不存在的指引 | 完整 | 完整 | 部分，外層只看到最後答案。除了不存在的指引，都已實測 |
+| 無權限時讀取正文 | 零次 | 零次 | 零次 |
 | 參數錯誤後改正 | 部分，錯誤文字不同 | 部分，錯誤文字不同 | 推論完整 |
-| `ModelRetry` 後改正 | 完整 | 完整 | 推論完整 |
+| `ModelRetry` 後改正 | 完整 | 完整 | 完整 |
 | 重試用盡 | 無法保留 | 無法保留 | 完整，外層收到錯誤 |
 | 模型看到的參數說明與上下限 | 部分 | 部分 | 不適用，外層只有 `question` |
-| 動態 instructions | 完整，需要 Hook | 完整，需要 Hook | 推論完整 |
+| 動態 instructions | 完整，需要 Hook | 完整，需要 Hook | 完整，不需要 Hook |
 | 不同權限並行 | 完整 | 完整 | 未驗證 |
 | 連線開關 | 不適用 | 部分，每次呼叫一次 | 內層每次執行一次 |
 
 - **參數說明**：要在 Tool 上重寫一次型別標註。唯一的差異是 schema 少了 `additionalProperties: false`，但多餘的參數仍會被拒絕。
 - **重試用盡**：上限設為 1 時，原生在第二次失敗後結束，工具進入 2 次。封裝後會持續到 `max_turns`，設為 4 時工具進入 3 次，任務以 `TurnLimitExceeded` 結束。
+- **整個 Agent 的拒絕看起來像成功**：內層因無權限或需要核准而沒有讀取時，內層模型仍會正常回答，外層 Tool 因此顯示成功，內容是內層的回答。只有重試用盡這類讓內層中斷的錯誤，外層才會收到錯誤。需要可靠辨認拒絕時，不要用這個做法，或讓內層改回傳結構化結果。
 - **非預期的錯誤**：原生直接拋出，工具進入 1 次。範例的 Tool 標為 `idempotent=True`，所以 Temporal 會嘗試 3 次，每次都有開啟和關閉連線。
 - **`RunContext`**：Toolset 在 Pydantic AI 之外執行，拿不到真正的模型、對話紀錄與重試次數。讀取這些欄位的工具不適合這個做法。
 
@@ -73,11 +78,22 @@ Pydantic AI 在一般執行時會嘗試連線檢查新版本。不希望對外�
 
 | 行為 | 抽出核心 | 保留圖 |
 | --- | --- | --- |
-| 正常、無權限、不存在的指引 | 完整 | 完整 |
+| 合法參數：正常、無權限、不存在的指引、超過節數 | 完整 | 完整 |
+| 參數型別與範圍的檢查 | 部分，比原生嚴格 | 部分，比原生嚴格 |
 | 條件路由與狀態合併 | 不適用，沒有圖 | 完整，但狀態只存在於單次呼叫 |
 | 不同權限並行 | 完整 | 完整 |
 | 暫停等人確認 | 無法保留，回報錯誤 | 無法保留，回報錯誤 |
 | 核准後取得結果 | 無法保留 | 部分，由應用在任務之外完成 |
+
+### 參數檢查的差異
+
+原生的圖以 `TypedDict` 描述狀態，執行時不檢查型別。Tool 會在執行前檢查。以 `refund` 的 `section` 為例：
+
+| `section` | 原生圖 | 兩種封裝 |
+| --- | --- | --- |
+| `0` | 讀到最後一節，因為 Python 接受負的索引 | 拒絕，沒有讀取 |
+| `"2"` | `TypeError`，沒有讀取 | 轉成 2，讀到第二節 |
+| `"two"` | `TypeError`，沒有讀取 | 拒絕，沒有讀取 |
 
 ### 暫停不能當成成功
 
@@ -96,25 +112,26 @@ Pydantic AI 在一般執行時會嘗試連線檢查新版本。不希望對外�
 
 - 原本的任務不會繼續，要由應用把結果放進新的任務。
 - **恢復時，暫停的節點會從頭執行**。範例中的申請因此送出 2 次，這是原生的行為。暫停之前的寫入要能安全重複，或放在另一個節點。
-- 恢復時不會重跑檢查節點，所以 `resume()` 會重新檢查權限。其他權限的單號、已撤回的權限與已完成的單號都會被拒絕。
+- 恢復時不會重跑檢查節點，所以 `resume()` 會重新檢查權限。其他權限的單號、已撤回或已刪除的權限，以及已完成的單號都會被拒絕。`policy_ref` 只識別權限設定，不能代替個別使用者的身分驗證。
+- **核准值只接受 `True` 或 `False`**。原生節點只看值的真假，文字 `"false"` 會被當成核准，所以 `resume()` 遇到其他型別一律報錯，單號保留等待。
 - 同一任務的兩次申請各有單號，互不影響。重用 `thread_id` 會讀到前一次的狀態：範例中，被拒絕的呼叫仍帶著前一次的正文。
 - SQLite checkpointer 換一個程序後仍可接續。記憶體 checkpointer 不行。
-- 沒有測試兩個核准同時送出。
+- **同時核准**：原生的圖同時收到兩次核准時，核准與讀取各執行兩次。`resume()` 只在同一個程序內擋下第二次。核准入口有多個程序時，應用必須自行保證同一單號只處理一次，並讓有副作用的操作可以去重。跨程序的情況沒有測試。
 
 ## 遷移成本
 
 | 做法 | 改原本的程式 | 接合程式（非空白行） | 比核心多出的套件 | 額外模型呼叫 | 維護風險 |
 | --- | --- | --- | --- | --- | --- |
 | 抽出核心 | 新增 17 行核心函式 | 22 | 0 | 0 | 原生與核心各有一份規則，改一邊要改兩邊，除非讓原生改用核心 |
-| 保留 Toolset | 0 | 32 | 6 個，約 21 MB | 0 | 自行建立 `RunContext`，升級後要重跑對照 |
+| 保留 Toolset | 0 | 32 | 6 個 | 0 | 自行建立 `RunContext`，升級後要重跑對照 |
 | 保留整個 Agent | 0 | 14，另加共用 3 | 同上 | 由 2 次變成 4 次 | 內外兩層各自重試與計費，外層 Hook 看不到內層步驟 |
-| 保留圖 | 0 | 34，`resume()` 另加 10 | 5 個，約 3 MB | 0，這張圖沒有模型 | 圖新增會暫停的節點時，要更新 `PAUSING_NODES` |
+| 保留圖 | 0 | 34，`resume()` 另加 20 | 5 個。要用 SQLite 接續時再加 3 個 | 0，這張圖沒有模型 | 圖新增會暫停的節點時，要更新 `PAUSING_NODES` |
 
 - 接合程式不含抽出核心與保留 Toolset 共用的 6 行提示詞函式。
 - 使用端都一樣：安裝套件、Worker 加 `--app`、提供模型。要接續暫停的圖時，還要提供 checkpointer 與核准入口。
-- 套件在 Python 3.12 的乾淨環境實際安裝後計算。3.11 也安裝並跑過一次，結果與套件數量相同，後續只以 3.12 為準。只安裝核心是 40 個套件。
+- 本輪以 Python 3.12 的乾淨環境驗收。安裝 `agent-hook-framework[runtime]` 與不含來源框架的 `portable-guides` 共 40 個套件（包含這兩個），以上增量均以這個環境為基準。Python 3.11 曾在較早版本執行，未以本次待審版本重新驗證。
 - Pydantic AI 多出 `genai-prices`、`griffelib`、`logfire-api`、`opentelemetry-api`、`pydantic-ai-slim`、`pydantic-graph`。
-- LangGraph 多出 `langgraph`、`langgraph-checkpoint`、`langgraph-prebuilt`、`langgraph-sdk`、`ormsgpack`。
+- LangGraph 多出 `langgraph`、`langgraph-checkpoint`、`langgraph-prebuilt`、`langgraph-sdk`、`ormsgpack`。SQLite 接續再加 `aiosqlite`、`langgraph-checkpoint-sqlite`、`sqlite-vec`。
 - 真實 token、延遲與維護工時沒有量測。
 
 ## 怎麼選
@@ -131,7 +148,7 @@ Pydantic AI 在一般執行時會嘗試連線檢查新版本。不希望對外�
 
 - 一個收 `policy_ref`、回傳 Hook 與 Tool 的函式，設定都是純資料。
 - Tool 自己檢查權限，不依賴 Hook。
-- 可預期的失敗轉成 `agent.ToolError`，沒有取得結果就不算成功。
+- 可預期的失敗轉成 `agent.ToolError`，沒有取得結果就不算成功。保留整個 Agent 時做不到這一項，因為內層的拒絕只會以文字回答呈現。
 
 ## 重跑
 
@@ -143,7 +160,7 @@ uv pip install pydantic-ai-slim==2.85.0 langgraph==1.3.4 langgraph-checkpoint-sq
 PYTHONPATH=tests uv run --no-sync python -m unittest -v test_guides_pydantic_runtime test_guides_graph_runtime
 ```
 
-沒有安裝來源框架時，對應的測試會跳過。`uv sync` 會移除這些額外套件，之後要重新安裝。輸出中的 traceback 是刻意製造的失敗，以最後的 `OK` 為準。
+沒有安裝來源框架時，完整測試會跳過這些模組。`uv sync` 會移除這些額外套件，之後要重新安裝。輸出中的 traceback 是刻意製造的失敗，以最後的 `OK` 為準。
 
 在乾淨環境安裝並執行接收者範例。以下是 Pydantic AI，核心用 `portable-guides` 與 `core`，LangGraph 用 `portable-guides[langgraph]` 與 `graph`：
 
