@@ -238,12 +238,48 @@ class Clearing(unittest.TestCase):
         messages[2]["tool_call_id"] = "other"
         self.assertEqual(results_to_clear(messages, trigger_tokens=0, keep=1), [4])
 
-    def test_structured_results_count_but_images_do_not(self):
-        def size(block):
-            return context.estimate_tokens([{"role": "tool", "content": [block]}])
+    def test_results_without_one_certain_call_are_kept(self):
+        def chosen(calls, results, **settings):
+            messages = [{"role": "assistant", "content": "", "tool_calls": [{"id": i, "name": n, "args": {}} for i, n in calls]}]
+            messages += [{"role": "tool", "content": "x", "tool_call_id": i} for i in results]
+            return results_to_clear(messages, trigger_tokens=0, keep=0, **settings)
 
-        self.assertGreater(size({"type": "json", "json": {"k": "z" * 4000}}), 1000)
-        self.assertEqual(size({"type": "image", "base64": "z" * 4000}), 0)
+        self.assertEqual(chosen([("a", "find"), ("b", "find")], ["a", "b"]), [1, 2])
+        for missing in (None, "", " ", 0, []):
+            with self.subTest(id=missing):
+                self.assertEqual(chosen([(missing, "find"), ("b", "find")], [missing, "b"]), [2])
+        self.assertEqual(chosen([("a", "find"), ("b", "find")], ["a", "a", "b"]), [3])
+        self.assertEqual(chosen([("a", "find"), ("a", "log"), ("b", "find")], ["a", "b"], exclude=["log"]), [2])
+        self.assertEqual(chosen([("a", None), ("b", "find")], ["a", "b"]), [2])
+        # The newest result makes the older one uncertain, even though only the older one could be cleared.
+        messages = conversation(1)
+        messages.append(dict(messages[-1]))
+        self.assertEqual(results_to_clear(messages, trigger_tokens=0, keep=1), [])
+
+    def test_the_type_of_a_block_decides_what_counts(self):
+        def size(content):
+            return context.estimate_tokens([{"role": "tool", "content": content}])
+
+        long, image = "z" * 4000, {"type": "image", "base64": "z" * 4000}
+        for kind in ("image", "image_url", "input_image", "audio", "file", "input_file", "media", "reasoning", "thinking", "tool_use"):
+            with self.subTest(kind=kind):
+                self.assertEqual(size([{"type": kind, "text": long, "data": long}]), 0)
+        self.assertEqual(size([{"type": "document", "source": {"type": "base64", "data": long}}]), 0)
+        self.assertLess(size([{"type": "tool_result", "tool_use_id": "c", "content": [image]}]), 100)
+        for block in (
+            {"type": "text", "text": long}, {"type": "output_text", "text": long}, {"text": long}, long,
+            {"type": "json", "json": {"k": long}}, {"type": "json", "text": "x", "json": {"k": long}}, {"k": long},
+            {"text": "x", "data": {"k": long}}, {"type": "json", "json": [{"type": "file", "name": long}]},
+            {"type": "document", "source": {"type": "text", "data": long}},
+            {"type": "tool_result", "tool_use_id": "c", "content": [{"type": "text", "text": long}, image]},
+            {"type": "server_tool_use", "id": "c", "name": "search", "input": {"q": long}},
+        ):
+            with self.subTest(block=str(block)[:60]):
+                self.assertTrue(1000 <= size([block]) <= 1050, size([block]))
+        self.assertGreater(size({"k": long}), 1000)
+        self.assertEqual(size([{"type": "text", "text": "z" * 40, "cache_control": {"type": "ephemeral"}}]), 10)
+        self.assertGreater(size([{("a", 1): long}]), 1000)  # JSON does not allow this key.
+        self.assertEqual(size(None), 0)
 
     def test_a_name_in_place_of_a_list_is_rejected(self):
         with self.assertRaises(ValueError):

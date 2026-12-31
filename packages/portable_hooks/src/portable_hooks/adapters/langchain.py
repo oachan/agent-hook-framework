@@ -3,13 +3,15 @@
 LangChain lets middleware read, change, and refuse everything that the capabilities need.
 """
 
+import copy
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
-from langgraph.types import Command
+from langchain_core.documents import Document
+from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage, convert_to_messages
+from langgraph.types import Command, Overwrite, Send
 
 from .. import context, prompt, redaction, tool_rules
 from ..needs import NotSupported
@@ -47,16 +49,66 @@ class RedactMiddleware(_RequestMiddleware):
         return self._result(await handler(request))
 
     def _result(self, result):
-        if isinstance(result, Command) and isinstance(result.update, dict) and isinstance(result.update.get("messages"), list):
-            messages = [self._message(item) if isinstance(item, BaseMessage) else item for item in result.update["messages"]]
-            return replace(result, update={**result.update, "messages": messages})
-        return self._message(result) if isinstance(result, ToolMessage) else result
+        """Redact every message that a tool call saves: a message, a ``Command``, or a list of them."""
+        if isinstance(result, list):
+            return [self._result(item) for item in result]
+        if isinstance(result, Command):
+            goto = result.goto
+            goto = type(goto)(map(self._send, goto)) if isinstance(goto, (list, tuple)) else self._send(goto)
+            return replace(result, update=self._update(result.update), goto=goto)
+        return self._messages(result)
+
+    def _send(self, target):
+        """Redact the messages that a ``Send`` hands to another node, which may save them as its own."""
+        if isinstance(target, Send) and not isinstance(target.arg, (list, tuple)):
+            target = copy.copy(target)
+            target.arg = self._message(target.arg) if isinstance(target.arg, BaseMessage) else self._update(target.arg)
+        return target
+
+    def _update(self, update):
+        """Redact ``messages`` in each form of a state update that LangGraph accepts. Other fields stay the same."""
+        if isinstance(update, dict):
+            return {key: self._messages(item) if key == "messages" else item for key, item in update.items()}
+        if isinstance(update, (list, tuple)):
+            pairs = all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in update)
+            if pairs:
+                return [(key, self._messages(item) if key == "messages" else item) for key, item in update]
+            return self._messages(list(update))
+        if getattr(update, "messages", None):  # A dataclass or a Pydantic model, which may be frozen.
+            messages = self._messages(update.messages)
+            update = copy.copy(update)
+            object.__setattr__(update, "messages", messages)
+        return update
+
+    def _messages(self, value):
+        """Redact one message or a list, in any form that LangChain turns into messages, such as a dictionary."""
+        if value is None:
+            return None
+        if isinstance(value, Overwrite):
+            return Overwrite(self._messages(value.value))
+        if isinstance(value, dict) and "__overwrite__" in (*value, value.get("type")):  # The same, as plain data.
+            key = "__overwrite__" if "__overwrite__" in value else "value"
+            return {**value, key: self._messages(value[key])}
+        if isinstance(value, list):
+            return [self._message(message) for message in convert_to_messages(value)]
+        return self._message(convert_to_messages([value])[0])
 
     def _message(self, message):
-        shown = message.model_dump()
+        shown = message.model_dump(exclude={"artifact"})
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
-        return message.model_copy(update=redaction.redact_message(shown, *self._settings))
+        changed = redaction.redact_message(shown, *self._settings)
+        if getattr(message, "artifact", None) is not None:  # The model does not see it, but the state keeps it.
+            changed["artifact"] = self._artifact(message.artifact)
+        return message.model_copy(update=changed)
+
+    def _artifact(self, value):
+        if isinstance(value, Document):  # What a retriever returns.
+            fields = {"page_content": value.page_content, "metadata": value.metadata}
+            return value.model_copy(update=redaction.redact(fields, *self._settings))
+        if isinstance(value, (list, tuple)) and any(isinstance(item, Document) for item in value):
+            return [self._artifact(item) for item in value]
+        return redaction.redact(value, *self._settings)
 
 
 class ClearResultsMiddleware(_RequestMiddleware):
