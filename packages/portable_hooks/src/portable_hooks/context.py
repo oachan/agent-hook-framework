@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
-from .redaction import CALLS, MEDIA, SIGNED, holds_blocks
+from .redaction import CALLS, MEDIA, RESULTS, SIGNED
 
 CLEARED = "[cleared]"
 _TEXT = {"text", "text-plain", "input_text", "output_text"}
@@ -95,7 +95,7 @@ def _counted(content: Any) -> list[str]:
             # Its text is in one of these fields. Otherwise it is a file, by its data or address.
             field = {"text": "data", "content": "content"}.get(str(source.get("type")))
             return _counted([content.get("title"), content.get("context"), source.get(field)])
-        if holds_blocks(kind) and isinstance(content.get("content"), list):  # A tool result inside a message may hold images too.
+        if kind in RESULTS and isinstance(content.get("content"), list):  # A tool result inside a message may hold images too.
             rest = {key: item for key, item in content.items() if key != "content"}
             return [_json(rest), *_counted(content["content"])]
     return [_json(content)]

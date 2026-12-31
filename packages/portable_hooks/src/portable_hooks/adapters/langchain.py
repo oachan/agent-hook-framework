@@ -128,7 +128,7 @@ class RedactMiddleware(_RequestMiddleware):
         if isinstance(message, dict) and ("role" in message or "type" in message and _MESSAGE_FIELDS & message.keys()):
             return self._dictionary(message, message.get("role", message.get("type")))
         if _is_pair(message):
-            return self._data(message[0]), self._content(message[1])
+            return self._data(message[0]), self._content(message[1], message[0])
         return self._data(message)
 
     def _dictionary(self, message, kind):
@@ -144,10 +144,10 @@ class RedactMiddleware(_RequestMiddleware):
                 result[key] = self._dictionary(item, kind)
             elif key == "kwargs" and isinstance(item, dict):  # The kind is in the class name.
                 path = message.get("id")
-                is_tool = isinstance(path, list) and str(path[-1:]).startswith("['ToolMessage")
-                result[key] = self._dictionary(item, "tool" if is_tool else kind)
+                name = str(path[-1]) if isinstance(path, list) and path else ""
+                result[key] = self._dictionary(item, {"T": "tool", "A": "ai"}.get(name[:1], kind))
             elif key == "content":
-                result[key] = self._content(item)
+                result[key] = self._content(item, kind, message.get("tool_call_id"))
             elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
                 result[key] = redaction.redact_raw_calls(item, *self._settings)
             elif key == "additional_kwargs" and isinstance(item, dict):
@@ -162,14 +162,15 @@ class RedactMiddleware(_RequestMiddleware):
             del shown["name"]  # The tool, not a person.
         return message.model_copy(update=redaction.redact_message(shown, *self._settings))
 
-    def _content(self, value):
+    def _content(self, value, role, tool_call_id=None):
         """Redact content that is not in a message object yet. LangChain writes other objects in it as text later."""
         value = list(value) if isinstance(value, tuple) else value
         try:
             json.dumps(value)
         except (TypeError, ValueError, RecursionError):
             value = ToolMessage(value, tool_call_id="").model_dump()["content"]
-        return redaction.redact_content(value, *self._settings)
+        message = {"role": role, "content": value, "tool_call_id": tool_call_id}
+        return redaction.redact_message(message, *self._settings)["content"]
 
     def _data(self, value):
         return redaction.redact(value, *self._settings)
