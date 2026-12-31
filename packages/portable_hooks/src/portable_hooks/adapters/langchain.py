@@ -3,17 +3,22 @@
 LangChain lets middleware read, change, and refuse everything that the capabilities need.
 """
 
+import copy
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
-from langgraph.types import Command
+from langgraph.errors import ParentCommand
+from langgraph.types import Command, Overwrite, Send
 
 from .. import context, prompt, redaction, tool_rules
 from ..needs import NotSupported
 
+# Fields that make a dictionary with a ``type`` a message, and not other data.
+_MESSAGE_FIELDS = {"content", "data", "kwargs", "tool_calls", "function_call", "call_id", "tool_call_id"}
 _ROLES = {"ai": "assistant", "human": "user"}
 
 
@@ -41,22 +46,135 @@ class RedactMiddleware(_RequestMiddleware):
         return request.override(messages=[self._message(message) for message in request.messages])
 
     def wrap_tool_call(self, request, handler):
-        return self._result(handler(request))
+        try:
+            return self._result(handler(request))
+        except ParentCommand as exc:
+            raise self._handoff(exc)
 
     async def awrap_tool_call(self, request, handler):
-        return self._result(await handler(request))
+        try:
+            return self._result(await handler(request))
+        except ParentCommand as exc:
+            raise self._handoff(exc)
+
+    def _handoff(self, exc):
+        """An agent that runs inside the tool hands a ``Command`` to this one by raising it."""
+        exc.args = (self._result(exc.args[0]), *exc.args[1:])
+        return exc
 
     def _result(self, result):
-        if isinstance(result, Command) and isinstance(result.update, dict) and isinstance(result.update.get("messages"), list):
-            messages = [self._message(item) if isinstance(item, BaseMessage) else item for item in result.update["messages"]]
-            return replace(result, update={**result.update, "messages": messages})
-        return self._message(result) if isinstance(result, ToolMessage) else result
+        """Redact the content of every message that a tool call saves: a message, a ``Command``, or a list of them."""
+        if isinstance(result, list):
+            return [self._result(item) for item in result]
+        if isinstance(result, Command):
+            goto = result.goto
+            goto = _each(self._send, goto) if isinstance(goto, (list, tuple)) else self._send(goto)
+            return replace(result, update=self._update(result.update), goto=goto)
+        return self._form(result)
+
+    def _send(self, target):
+        """Redact the messages that a ``Send`` hands to another node, which may save them as its own."""
+        if not isinstance(target, Send):
+            return target
+        target = copy.copy(target)
+        if isinstance(target.arg, (list, tuple)):
+            target.arg = _each(lambda item: self._message(item) if isinstance(item, BaseMessage) else item, target.arg)
+        else:
+            target.arg = self._message(target.arg) if isinstance(target.arg, BaseMessage) else self._update(target.arg)
+        return target
+
+    def _update(self, update):
+        """Redact ``messages`` in each form of a state update that LangGraph accepts. Other fields stay the same."""
+        if isinstance(update, dict):
+            return {key: self._messages(item) if key == "messages" else item for key, item in update.items()}
+        if isinstance(update, tuple) and "messages" in getattr(update, "_fields", ()):  # LangGraph reads its fields.
+            return update._replace(messages=self._messages(update.messages))
+        if isinstance(update, (list, tuple)):
+            pairs = all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in update)
+            if pairs:
+                return [(key, self._messages(item) if key == "messages" else item) for key, item in update]
+            return self._messages(list(update))
+        if getattr(update, "messages", None):  # A dataclass or a Pydantic model, which may be frozen.
+            messages = self._messages(update.messages)
+            update = copy.copy(update)
+            object.__setattr__(update, "messages", messages)
+        return update
+
+    def _messages(self, value):
+        """Redact one message or a list. Each keeps its form, since another graph may not use message objects."""
+        if isinstance(value, Overwrite):
+            return Overwrite(self._messages(value.value))
+        if isinstance(value, dict):
+            # The same, as plain data. LangGraph checks in this order, and takes any other dictionary as a message.
+            if value.keys() == {"__overwrite__"}:
+                return {"__overwrite__": self._messages(value["__overwrite__"])}
+            if value.get("type") == "__overwrite__" and "value" in value:
+                return {"type": "__overwrite__", "value": self._messages(value["value"])}
+        if isinstance(value, (list, tuple)) and not _is_pair(value):
+            return _each(self._form, value)
+        return self._form(value)
+
+    def _form(self, message):
+        if isinstance(message, BaseMessage):
+            return self._message(message)
+        if isinstance(message, dict) and ("role" in message or "type" in message and _MESSAGE_FIELDS & message.keys()):
+            return self._dictionary(message, message.get("role", message.get("type")))
+        if _is_pair(message):
+            return self._data(message[0]), self._content(message[1])
+        return self._data(message)
+
+    def _dictionary(self, message, kind):
+        """Redact a message written as ``{"role", "content"}``, or in a form that LangChain writes with its fields nested."""
+        result = {}
+        for key, item in message.items():
+            if key == "role" or key in redaction.FIXED:
+                result[key] = item
+            elif key == "name":
+                if kind == "tool" or self._data(item) == item:  # An author's name that is personal data is left out.
+                    result[key] = item
+            elif key == "data" and isinstance(item, dict):
+                result[key] = self._dictionary(item, kind)
+            elif key == "kwargs" and isinstance(item, dict):  # The kind is in the class name.
+                path = message.get("id")
+                is_tool = isinstance(path, list) and str(path[-1:]).startswith("['ToolMessage")
+                result[key] = self._dictionary(item, "tool" if is_tool else kind)
+            elif key == "content":
+                result[key] = self._content(item)
+            elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
+                result[key] = redaction.redact_raw_calls(item, *self._settings)
+            elif key == "additional_kwargs" and isinstance(item, dict):
+                result[key] = redaction.redact_message({key: item}, *self._settings).get(key, item)
+            else:
+                result[key] = self._data(item)
+        return result
 
     def _message(self, message):
-        shown = message.model_dump()
+        shown = message.model_dump(exclude={"artifact"})  # It stays as it is: only the content is covered.
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
         return message.model_copy(update=redaction.redact_message(shown, *self._settings))
+
+    def _content(self, value):
+        """Redact content that is not in a message object yet. LangChain writes other objects in it as text later."""
+        value = list(value) if isinstance(value, tuple) else value
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError, RecursionError):
+            value = ToolMessage(value, tool_call_id="").model_dump()["content"]
+        return redaction.redact_content(value, *self._settings)
+
+    def _data(self, value):
+        return redaction.redact(value, *self._settings)
+
+
+def _each(change, values):
+    """Keep a list a list and a tuple a tuple: LangGraph treats them differently."""
+    return tuple(map(change, values)) if isinstance(values, tuple) else list(map(change, values))
+
+
+def _is_pair(value):
+    """Whether this is one message as ``(role, content)``."""
+    return isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str)
 
 
 class ClearResultsMiddleware(_RequestMiddleware):
