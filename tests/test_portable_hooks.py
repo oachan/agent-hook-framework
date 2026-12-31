@@ -372,6 +372,7 @@ class Redaction(unittest.TestCase):
             self.assertEqual(json.loads(found[blocks.index(inner)]), [{"type": "text", "text": text} for text in (label, "")])
         separate = [{"type": "text", "text": text} for text in ("bob@example.com", "paid 300", "amy@example.com", "paid 0912", "345678")]
         self.assertEqual([item["text"] for item in redact(separate)], [label, f"paid {label}", "", "paid [REDACTED_TW_MOBILE]", ""])
+        self.assertEqual(redact("bob@example.com0912345678"), f"{label}[REDACTED_TW_MOBILE]")
         # Records keep their other fields.
         rows = [{"type": "text", "text": text, "row": row} for row, text in enumerate(("a probe@", "example.com b"))]
         hidden = [{**rows[0], "text": f"a {label}"}, {**rows[1], "text": " b"}]
@@ -418,6 +419,8 @@ class Redaction(unittest.TestCase):
             (['prefix {"n":4111111111111111', '2,"keep":1}'], {"n": "[REDACTED_CREDIT_CARD]", "keep": 1}),
             (['prefix {"4111111111111111', '2":1,"4111111111111111', '3":2}'],
              {"[REDACTED_CREDIT_CARD]2": 1, "[REDACTED_CREDIT_CARD]3": 2}),
+            (['{"m":"tel', '0912345678"}'], {"m": "tel[REDACTED_TW_MOBILE]"}),
+            (['{"id":1', '0912345678}'], {"id": "[REDACTED_TW_MOBILE]"}),
             (['prefix {"a":1,"a":2,"b":"probe@example.com"}'], {"a": 1, "a#2": 2, "b": label}),
             (["[" * 180 + "!" + '{"mail":"probe\\u0040example.com","n":4111111111111111}'], {"mail": label, "n": "[REDACTED_CREDIT_CARD]"}),
         ):

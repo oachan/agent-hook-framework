@@ -356,13 +356,6 @@ def _redact_run(
         return {**blocks[index], "text": text} if isinstance(blocks[index], dict) else text
 
     whole = "".join(texts)
-    if _is_json(whole):
-        changed = redact(whole, kinds, patterns)
-        if changed != whole:
-            if merge:
-                return [_merge(blocks, changed)]
-            texts = [changed] + [""] * (len(texts) - 1)
-        return [with_text(index, text) for index, text in enumerate(texts)]
     # Matches that are visible in one block alone count too.
     alone, edges = [], [0]
     for text in texts:
@@ -372,6 +365,13 @@ def _redact_run(
         elif text.lstrip()[0] == '"' and (changed := redact(text, kinds, patterns)) != text:
             alone.append((start, start + len(text), changed))
         edges.append(start + len(text))
+    if _is_json(whole) and not _uncovered(alone, _spans(whole, kinds, patterns)):
+        changed = redact(whole, kinds, patterns)
+        if changed != whole:
+            if merge:
+                return [_merge(blocks, changed)]
+            texts = [changed] + [""] * (len(texts) - 1)
+        return [with_text(index, text) for index, text in enumerate(texts)]
     if not merge:
         # A match that ends with its record does not go on in the next one, as in "bob@example.com" and "paid".
         rules = {**{kind: KINDS[kind][0] for kind in kinds}, **{name: re.compile(rule) for name, rule in (patterns or {}).items()}}
@@ -379,6 +379,10 @@ def _redact_run(
             end for start, end, name in alone
             if name in rules and end < len(whole) and (match := rules[name].match(whole[start:end + 100])) and match.end() > end - start
         }
+        if ends:  # JSON over several records stays one value.
+            parts = _json_parts(whole)
+            starts = [start for start, _ in parts]
+            ends = {end for end in ends if (part := bisect_left(starts, end) - 1) < 0 or parts[part][1] <= end}
         cuts = [0, *(index for index, edge in enumerate(edges) if edge in ends and index), len(run)]
         if ends and len(cuts) > 2:
             return [
@@ -508,9 +512,13 @@ def _json_changes(
             if matches and token[1]:
                 # A text block may end inside an escape. What is left of the escape stays, so that the JSON is valid.
                 escapes = [escape.span() for escape in _JSON_ESCAPE.finditer(text, *token.span(1))]
+
+                def outside(position: int) -> int:
+                    index = bisect_left(escapes, (position,)) - 1
+                    return max(position, escapes[index][1]) if index >= 0 else position
+
                 for start, end, name in matches:
-                    start = next((last for first, last in escapes if first < start < last), start)
-                    end = next((last for first, last in escapes if first < end < last), end)
+                    start, end = outside(start), outside(end)
                     hidden += [(start, end, _label(name))] if start < end else []
             elif matches:
                 hidden.append((*token.span(), f'"{_label(matches[0][2])}"'))
@@ -682,6 +690,12 @@ def _spans(text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None) 
                 if not valid(match[0]):
                     continue
             spans.append((match.start(), match.end(), kind))
+    for _, end, _ in spans:  # Right after a match, the next one needs no other boundary. New ones are checked in turn.
+        rest = text[end:end + 400]
+        for kind in kinds if rest[:1].isalnum() else ():
+            expression, valid = KINDS[kind]
+            if (match := expression.match(rest)) and (valid is None or valid(match[0])):
+                spans.append((end, end + match.end(), kind))
     for name, pattern in (patterns or {}).items():
         spans += [(match.start(), match.end(), name) for match in re.finditer(pattern, text) if match[0]]
     return spans
@@ -696,6 +710,13 @@ def _join(spans: Iterable[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
         else:
             joined.append((start, end, name))
     return joined
+
+
+def _uncovered(alone: Iterable[tuple[int, int, str]], found: Iterable[tuple[int, int, str]]) -> bool:
+    """Whether one block shows a match that the whole text hides, such as a number right after a letter."""
+    joined = _join(found)
+    starts = [start for start, _, _ in joined]
+    return any((index := bisect_right(starts, start) - 1) < 0 or joined[index][1] < end for start, end, _ in alone)
 
 
 def _replace(text: str, replacements: Sequence[tuple[int, int, str]], position: int, stop: int) -> str:
