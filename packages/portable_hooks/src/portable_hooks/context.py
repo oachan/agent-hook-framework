@@ -93,7 +93,8 @@ def _counted(content: Any) -> list[str]:
         source = content.get("source")
         if kind == "document" and isinstance(source, dict):
             # Its text is in one of these fields. Otherwise it is a file, by its data or address.
-            return _counted(source.get({"text": "data", "content": "content"}.get(source.get("type"))))
+            field = {"text": "data", "content": "content"}.get(str(source.get("type")))
+            return _counted([content.get("title"), content.get("context"), source.get(field)])
         if isinstance(content.get("content"), list):  # A tool result inside a message may hold images too.
             rest = {key: item for key, item in content.items() if key != "content"}
             return [_json(rest), *_counted(content["content"])]

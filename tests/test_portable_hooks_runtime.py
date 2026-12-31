@@ -265,6 +265,13 @@ class PortableHooks(PortabilityRuntimeCase):
                 {**raw, "function": {"name": "find", "arguments": json.dumps({"q": label})}}]}),
             ({"type": "tool", "data": {"content": secret, "name": "a@example.com", "tool_call_id": secret}},
              {"type": "tool", "data": {"content": label, "name": "a@example.com", "tool_call_id": secret}}),
+            ({"lc": 1, "type": "constructor", "id": ["langchain", "ToolMessage"], "kwargs": {
+                "content": secret, "name": "a@example.com", "tool_call_id": secret}},
+             {"lc": 1, "type": "constructor", "id": ["langchain", "ToolMessage"], "kwargs": {
+                "content": label, "name": "a@example.com", "tool_call_id": secret}}),
+            ({"type": "function_call_output", "call_id": secret, "output": secret},
+             {"type": "function_call_output", "call_id": secret, "output": label}),
+            ({"type": "note", secret: 1}, {"type": "note", label: 1}),
             ({"role": "tool", "content": [{"type": "text", "text": "bob@exa"}, {"type": "text", "text": "mple.com"}]},
              {"role": "tool", "content": [{"type": "text", "text": label}]}),
         ]
@@ -291,8 +298,10 @@ class PortableHooks(PortabilityRuntimeCase):
         self.assertEqual((found.page_content, found.metadata), (label, {"by": label}))
         self.assertEqual(saved.artifact["messages"][1].artifact[0].page_content, label)
         self.assertEqual((saved.note, document.page_content), (label, secret))
-        sent = native.RedactMiddleware()._result(Command(goto=Send("other", [inner, "a"])))
+        sent = native.RedactMiddleware()._result(Command(goto=Send("other", (inner, "a"))))
         self.assertEqual((sent.goto.arg[0].content, sent.goto.arg[1]), (label, "a"))
+        reply = native.RedactMiddleware()._result(AIMessage("x", response_metadata={"raw": secret}, note=secret))
+        self.assertEqual((reply.response_metadata, reply.note), ({"raw": label}, label))
 
     async def test_langchain_redacts_what_an_agent_in_a_tool_hands_over(self):
         def transfer(tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:

@@ -83,8 +83,8 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 
 - `agent.profile()` 會把工具結果轉成文字，所以其中的圖片資料也會檢查。LangChain 的圖片區塊保持原樣。
 - `agent.profile()` 保存的紀錄中，只有工具結果是遮蔽後的內容。任務原文，以及模型回覆和其中的工具參數，都以原樣保存。LangChain 的工具結果同樣在遮蔽後才存入狀態，包括單筆訊息、`Command`，以及兩者組成的清單。
-- LangChain 的 `Command` 只遮蔽 `messages` 裡的訊息，以及用 `Send` 交給其他節點的 `messages`。訊息維持原本的格式。工具內的 Agent 以 `Command.PARENT` 交接時也一樣。其他狀態欄位與控制資訊保持原樣。
-- LangChain 工具結果的 `artifact` 不會送到模型，但會存入狀態，所以也會遮蔽。處理的範圍是純資料，以及其中的 `Document` 與 LangChain 訊息。自訂物件保持原樣，tuple 會變成 list。
+- LangChain 的 `Command` 只遮蔽 `messages` 裡的訊息，以及用 `Send` 交給其他節點的 `messages` 與訊息物件。訊息維持原本的格式。工具內的 Agent 以 `Command.PARENT` 交接時也一樣。其他狀態欄位與控制資訊保持原樣。
+- LangChain 工具結果的 `artifact` 不會送到模型，但會存入狀態，所以也會遮蔽。處理的範圍是 JSON 能表示的資料，以及其中的 `Document` 與 LangChain 訊息。自訂物件保持原樣，tuple 會變成 list。
 - 動態提示詞的 `model` 條件，在 `agent.profile()` 比對註冊名稱（例如 `default`），在 LangChain 比對供應商的模型名稱。兩邊名稱不同時，要各自設定。LangChain 的模型沒有提供名稱時會拋出 `NotSupported`。
 
 與 LangChain 內建 middleware 的差異：

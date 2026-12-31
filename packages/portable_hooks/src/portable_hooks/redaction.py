@@ -38,7 +38,7 @@ DEFAULT_KINDS = tuple(KINDS)
 SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
 MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
 _MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
-_FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
+FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
 CALLS = {"tool_use", "server_tool_use", "tool_call", "server_tool_call", "function_call"}  # Their name is a tool.
 _JSON_VALUE = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*')  # A string or a number in valid JSON.
 _PROTOCOL_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)_*$")
@@ -149,12 +149,12 @@ def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None)
     media, call = block.get("type") in MEDIA, block.get("type") in CALLS
     result = {}
     for key, item in block.items():
-        if key in _FIXED or call and key == "name" or media and key in _MEDIA_DATA and isinstance(item, str):
+        if key in FIXED or call and key == "name" or media and key in _MEDIA_DATA and isinstance(item, str):
             result[key] = item
         elif key == "content":  # Blocks inside a tool result.
             result[key] = redact_content(item, kinds, patterns)
         elif key == "extras" and isinstance(item, dict):  # Where LangChain keeps a provider's own fields.
-            result[key] = {name: value if name in _FIXED else redact(value, kinds, patterns) for name, value in item.items()}
+            result[key] = {name: value if name in FIXED else redact(value, kinds, patterns) for name, value in item.items()}
         elif media and isinstance(item, dict):
             result[key] = _block({**item, "type": block["type"]}, kinds, patterns)
             if "type" not in item:
@@ -173,7 +173,7 @@ def redact_raw_calls(call: Any, kinds: Sequence[str], patterns: Mapping[str, str
     if not isinstance(call, dict):
         return redact(call, kinds, patterns)
     return {
-        key: item if key in _FIXED or key in ("name", "index")
+        key: item if key in FIXED or key in ("name", "index")
         else redact_raw_calls(item, kinds, patterns) if key == "function" else redact(item, kinds, patterns)
         for key, item in call.items()
     }

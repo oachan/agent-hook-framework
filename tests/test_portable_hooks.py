@@ -267,6 +267,7 @@ class Clearing(unittest.TestCase):
         for block in (
             {"type": "document", "source": {"type": "base64", "data": long}},
             {"type": "document", "source": {"type": "content", "content": [image]}},
+            {"type": "document", "source": {"type": []}},
             {"type": "non_standard", "value": image}, {"type": "text-plain", "base64": long},
         ):
             self.assertEqual(size([block]), 0)
@@ -276,6 +277,7 @@ class Clearing(unittest.TestCase):
             {"type": "json", "json": {"k": long}}, {"type": "json", "text": "x", "json": {"k": long}}, {"k": long},
             {"text": "x", "data": {"k": long}}, {"type": "json", "json": [{"type": "file", "name": long}]},
             {"type": "document", "source": {"type": "text", "data": long}}, {"type": "text-plain", "text": long},
+            {"type": "document", "title": long, "source": {"type": "url", "url": long}},
             {"type": "tool_result", "tool_use_id": "c", "content": [{"type": "text", "text": long}, image]},
             {"type": "server_tool_use", "id": "c", "name": "search", "input": {"q": long}},
         ):

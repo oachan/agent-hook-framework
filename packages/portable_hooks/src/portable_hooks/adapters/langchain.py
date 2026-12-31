@@ -17,6 +17,8 @@ from langgraph.types import Command, Overwrite, Send
 from .. import context, prompt, redaction, tool_rules
 from ..needs import NotSupported
 
+# Fields that make a dictionary with a ``type`` a message, and not other data.
+_MESSAGE_FIELDS = {"content", "data", "kwargs", "tool_calls", "function_call", "call_id", "tool_call_id"}
 _ROLES = {"ai": "assistant", "human": "user"}
 
 
@@ -76,7 +78,7 @@ class RedactMiddleware(_RequestMiddleware):
             return target
         target = copy.copy(target)
         if isinstance(target.arg, (list, tuple)):
-            target.arg = [self._saved(item) if isinstance(item, BaseMessage) else item for item in target.arg]
+            target.arg = _each(lambda item: self._saved(item) if isinstance(item, BaseMessage) else item, target.arg)
         else:
             target.arg = self._saved(target.arg) if isinstance(target.arg, BaseMessage) else self._update(target.arg)
         return target
@@ -110,23 +112,27 @@ class RedactMiddleware(_RequestMiddleware):
     def _form(self, message):
         if isinstance(message, BaseMessage):
             return self._saved(message)
-        if isinstance(message, dict) and ("role" in message or "type" in message):
+        if isinstance(message, dict) and ("role" in message or "type" in message and _MESSAGE_FIELDS & message.keys()):
             return self._dictionary(message, message.get("role", message.get("type")))
         if _is_pair(message):
-            return message[0], redaction.redact_content(message[1], *self._settings)
+            return self._data(message[0]), redaction.redact_content(message[1], *self._settings)
         return self._data(message)
 
     def _dictionary(self, message, kind):
-        """Redact a message written as ``{"role", "content"}``, ``{"type", "content"}``, or ``{"type", "data"}``."""
+        """Redact a message written as ``{"role", "content"}``, or in a form that LangChain writes with its fields nested."""
         result = {}
         for key, item in message.items():
-            if key in ("role", "type", "id", "tool_call_id"):
+            if key == "role" or key in redaction.FIXED:
                 result[key] = item
             elif key == "name":
                 if kind == "tool" or self._data(item) == item:  # An author's name that is personal data is left out.
                     result[key] = item
             elif key == "data" and isinstance(item, dict):
                 result[key] = self._dictionary(item, kind)
+            elif key == "kwargs" and isinstance(item, dict):  # The kind is in the class name.
+                path = message.get("id")
+                is_tool = isinstance(path, list) and str(path[-1:]).startswith("['ToolMessage")
+                result[key] = self._dictionary(item, "tool" if is_tool else kind)
             elif key == "content":
                 result[key] = redaction.redact_content(item, *self._settings)
             elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
@@ -140,9 +146,9 @@ class RedactMiddleware(_RequestMiddleware):
     def _saved(self, message):
         """Redact a message for the state, which keeps fields that the model does not see."""
         message = self._message(message)
-        if not isinstance(message, ToolMessage):
-            return message
-        fields = {name: getattr(message, name) for name in ("artifact", "response_metadata", *(message.model_extra or ()))}
+        fields = {"response_metadata": message.response_metadata, **(message.model_extra or {})}
+        if isinstance(message, ToolMessage):
+            fields["artifact"] = message.artifact
         return message.model_copy(update=self._data(fields))
 
     def _message(self, message):
