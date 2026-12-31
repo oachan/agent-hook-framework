@@ -93,6 +93,8 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
         if any(isinstance(item, dict) and _text(item) is not None for item in value):
             return _redact_blocks(value, redact, kinds, patterns)
         return [redact(item, kinds, patterns) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return [redact(item, kinds, patterns) for item in value]
     if isinstance(value, dict):
         names = _names(value, kinds, patterns)
         return {names[key]: redact(item, kinds, patterns) for key, item in value.items()}

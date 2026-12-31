@@ -94,7 +94,7 @@ PYTHONPATH=packages/portable_hooks/src python3 -c 'from portable_hooks import re
 **存入狀態的內容只保證遮蔽訊息正文**，也就是工具結果的 `content`。以下內容即使出現在訊息裡，也可能以原文存入 LangChain 的狀態，附加欄位還可能送到模型。工具作者不能把個資放在這些地方：
 
 - `artifact`、`response_metadata`、`additional_kwargs`，以及自行加在訊息上的欄位。
-- `Command` 更新的其他狀態欄位。
+- `Command` 更新的其他狀態欄位，以及直接放在 `Send` 清單裡的字典。
 - 正文裡的識別欄位，例如區塊的 `id` 與 `tool_call_id`。
 
 工具需要回傳個資時，請放在正文，或只放查詢用的代號，讓程式另外取得資料。

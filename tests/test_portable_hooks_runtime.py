@@ -7,7 +7,7 @@ import unittest
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
-from typing import Annotated
+from typing import Annotated, NamedTuple
 from uuid import uuid4
 
 if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
@@ -20,10 +20,12 @@ from langchain.agents.middleware import AgentMiddleware, AgentState, ClearToolUs
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, messages_from_dict, messages_to_dict
 from langchain_core.tools import InjectedToolCallId, StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph.message import add_messages
 from langgraph.types import Command, Overwrite, Send
 from portable_hooks import NotSupported, needs
 from portable_hooks.adapters import agent_profile as ours
 from portable_hooks.adapters import langchain as native
+from pydantic import BaseModel
 from test_portability_runtime import PortabilityRuntimeCase
 
 from agent_hook_framework import ModelRequestContext, agent
@@ -299,6 +301,40 @@ class PortableHooks(PortabilityRuntimeCase):
                 ))
                 self.assertEqual(command.update["messages"], [expected])
                 self.assertEqual(command.goto[0].arg["messages"], expected)
+
+    def test_langchain_redacts_content_of_any_type(self):
+        """LangChain accepts other objects as content, and writes them as text when it builds the message."""
+        @dataclass
+        class Customer:
+            mail: str
+
+        class Model(BaseModel):
+            mail: str
+
+        class Update(NamedTuple):
+            messages: list
+            note: str
+
+        secret = "bob@example.com"
+        middleware = native.RedactMiddleware()
+        for content in (
+            Customer(secret), Model(mail=secret), {secret}, secret.encode(), ("bob@exa", "mple.com"), [Model(mail=secret)],
+            {"customer": Model(mail=secret)}, [{"type": "json", "json": Customer(secret)}], [{"type": "json", "json": {secret}}],
+        ):
+            with self.subTest(content=content):
+                plain = {"role": "tool", "tool_call_id": "c", "content": content}
+                nested = {"lc": 1, "type": "constructor", "id": ["ToolMessage"], "kwargs": {"tool_call_id": "c", "content": content}}
+                given = [plain, nested, ToolMessage(content, tool_call_id="c")]
+                saved = add_messages([], middleware._result(Command(update={"messages": given})).update["messages"])
+                self.assertEqual(len(saved), 3)
+                for message in saved:
+                    self.assertNotIn(secret, message.text + str(message.content))
+                    self.assertIn("[REDACTED_EMAIL]", str(message.content))
+        update = middleware._result(Command(update=Update([ToolMessage(secret, tool_call_id="c")], secret))).update
+        self.assertEqual((type(update), update.messages[0].content, update.note), (Update, "[REDACTED_EMAIL]", secret))
+        image = [{"type": "image", "data": b"\x89PNG"}]
+        [message] = middleware._result(Command(update={"messages": [{"role": "tool", "content": image}]})).update["messages"]
+        self.assertEqual(message["content"], image)
 
     def test_langchain_redacts_only_the_content_of_messages(self):
         """The documentation tells tool authors which fields stay as they are."""

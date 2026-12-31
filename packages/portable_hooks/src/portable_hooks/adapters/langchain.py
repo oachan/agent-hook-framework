@@ -4,6 +4,7 @@ LangChain lets middleware read, change, and refuse everything that the capabilit
 """
 
 import copy
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -86,6 +87,8 @@ class RedactMiddleware(_RequestMiddleware):
         """Redact ``messages`` in each form of a state update that LangGraph accepts. Other fields stay the same."""
         if isinstance(update, dict):
             return {key: self._messages(item) if key == "messages" else item for key, item in update.items()}
+        if isinstance(update, tuple) and "messages" in getattr(update, "_fields", ()):  # LangGraph reads its fields.
+            return update._replace(messages=self._messages(update.messages))
         if isinstance(update, (list, tuple)):
             pairs = all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in update)
             if pairs:
@@ -117,7 +120,7 @@ class RedactMiddleware(_RequestMiddleware):
         if isinstance(message, dict) and ("role" in message or "type" in message and _MESSAGE_FIELDS & message.keys()):
             return self._dictionary(message, message.get("role", message.get("type")))
         if _is_pair(message):
-            return self._data(message[0]), redaction.redact_content(message[1], *self._settings)
+            return self._data(message[0]), self._content(message[1])
         return self._data(message)
 
     def _dictionary(self, message, kind):
@@ -136,7 +139,7 @@ class RedactMiddleware(_RequestMiddleware):
                 is_tool = isinstance(path, list) and str(path[-1:]).startswith("['ToolMessage")
                 result[key] = self._dictionary(item, "tool" if is_tool else kind)
             elif key == "content":
-                result[key] = redaction.redact_content(item, *self._settings)
+                result[key] = self._content(item)
             elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
                 result[key] = redaction.redact_raw_calls(item, *self._settings)
             elif key == "additional_kwargs" and isinstance(item, dict):
@@ -150,6 +153,15 @@ class RedactMiddleware(_RequestMiddleware):
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
         return message.model_copy(update=redaction.redact_message(shown, *self._settings))
+
+    def _content(self, value):
+        """Redact content that is not in a message object yet. LangChain writes other objects in it as text later."""
+        value = list(value) if isinstance(value, tuple) else value
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError):
+            value = ToolMessage(value, tool_call_id="").model_dump()["content"]
+        return redaction.redact_content(value, *self._settings)
 
     def _data(self, value):
         return redaction.redact(value, *self._settings)
