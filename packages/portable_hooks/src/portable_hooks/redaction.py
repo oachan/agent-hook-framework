@@ -1,12 +1,16 @@
 """Replace personal data that follows a pattern. Names, addresses, and other free text are not recognized."""
 
+import base64
 import json
 import math
 import re
+import unicodedata
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from functools import partial
 from typing import Any
+
+from .files import is_file
 
 
 def _luhn(text: str) -> bool:
@@ -46,14 +50,21 @@ FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature"}
 _MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
 # Never renamed.
 _FIELDS = FIXED | MEDIA | _MEDIA_DATA | {"cache_control", "text", "content", "extras", "name", "input", "output"}
-# An address, an uploaded file, or encoded bytes, maybe in long lines. Anything else in a media field, such as text with
-# spaces, is checked like other data.
-_BASE64 = r"(?:[A-Za-z0-9+/_-]{60,}\r?\n)*[A-Za-z0-9+/_-]*={0,2}\s*"
-_MEDIA_VALUE = re.compile(rf"(?:https?|gs|s3)://\S+|file[-_]\w+|data:[^,\s]*;base64,{_BASE64}|(?=[^\s=]{{60}}){_BASE64}")
+_PAIRING = {"tool_use_id", "tool_call_id", "call_id"}  # Where a result names its call.
+# The names that providers and LangChain give to blocks. Any other type in a tool result is data.
+_TYPES = SIGNED | MEDIA | CALLS | RESULTS | {
+    "text", "input_text", "output_text", "input_image", "input_file", "document", "json", "base64", "url", "content", "non_standard",
+}
+_URL = re.compile(r"(?:https?|gs|s3)://\S+")
+_FILE_ID = re.compile(r"file[-_](?=[\w-]*[A-Za-z])[\w-]{16,}")
+_BASE64 = re.compile(r"(?:data:[^,\s]*;base64,)?((?:[A-Za-z0-9+/_-]{60,}\r?\n)*[A-Za-z0-9+/_-]*={0,2})\s*")
 _MODEL = {"assistant", "ai", "AIMessageChunk"}
-_TYPE_NAME = re.compile(r"[a-z][a-z0-9_-]*")
-# In valid JSON: a string, with the colon after a key, a bracket, or a number.
-_JSON_TOKEN = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:)?|[{}]|-?\d[\d.eE+-]*')
+# In a reply: what the provider needs back as it was, and what the model wrote as data for a tool.
+_PROVIDER_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)$|(?:Id|Signature)$|^encrypted_")
+_ARGUMENTS = {"input", "args", "arguments", "parameters", "action"}
+# In valid JSON: a string, with the colon after a key, a brace, or another plain value.
+_JSON_TOKEN = re.compile(r'("(?:[^"\\]++|\\.)*+")(\s*:)?|[{}]|-?\d[\d.eE+-]*|true|false|null|NaN|-?Infinity')
+_JSON_ESCAPE = re.compile(r"\\+(?:u[0-9a-fA-F]{4}|.)")  # Also of JSON in JSON.
 _LABEL = re.compile(r".*\[REDACTED_[A-Z0-9_]+\].*?(?=#\d+$|$)", re.DOTALL)
 _PROTOCOL_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)_*$")
 
@@ -100,6 +111,11 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
             return value  # Longer than any supported format, and Python limits how long a number it writes out.
         text = str(int(value))
         changed = redact(text, kinds, patterns)
+        if changed != text:
+            return changed
+    if isinstance(value, float) and patterns and math.isfinite(value):  # Only own patterns may be about decimals.
+        text = getattr(value, "text", str(value))
+        changed = redact(text, (), patterns)
         return value if changed == text else changed
     if isinstance(value, (list, tuple)):
         if any(isinstance(item, dict) and _text(item) is not None for item in value):
@@ -135,8 +151,8 @@ def redact_content(
 ) -> Any:
     """Redact message content: text, or a list of blocks.
 
-    Everything is redacted by default, since a tool may return data that looks like any block. Only the bytes and
-    addresses of media, and the given ``ids`` that pair the message with a call, stay.
+    Everything is redacted by default, since a tool may return data that looks like any block. Only files and their
+    addresses stay, and the given ``ids`` where a block names the call that it answers.
 
     ``from_model`` is for replies: their identifiers, signatures, and reasoning came from the provider, which rejects
     them when they change. Whoever knows where the content came from decides this; its form does not.
@@ -147,22 +163,27 @@ def redact_content(
 
 
 def redact_message(
-    message: Mapping[str, Any], kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None,
+    message: Mapping[str, Any], kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None, *,
+    from_model: bool | None = None, call_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Return the fields of a message that may hold personal data, redacted.
 
     Uses ``content``, ``name``, ``additional_kwargs``, and the ``args`` in ``tool_calls`` and ``invalid_tool_calls``,
-    where present. Its ``role`` or ``type`` tells whether a model wrote it; see ``redact_content``. Identifiers that
-    pair a call with its result stay the same everywhere. An author name with personal data is removed, since providers
-    accept only plain names.
+    where present. An author name with personal data is removed, since providers accept only plain names.
+
+    ``from_model`` tells whether a model wrote it; see ``redact_content``. Without it, ``role`` and ``type`` decide, so
+    set it for messages that someone else may have written. Blocks may name the calls in ``call_ids``: give the IDs of
+    the model's own calls. Without them, a tool message may name its own ``tool_call_id``, so check where it came from.
     """
-    role, content, ids = message.get("role") or message.get("type"), message.get("content"), [message.get("tool_call_id")]
-    if message.get("type") == "tool" or message.get("tool_call_id"):
-        role = "tool"  # Whatever role the tool gave its own message.
-    if role != "tool" and isinstance(content, list):  # Anthropic's own form has results in a user message.
-        ids = [block.get("tool_use_id") for block in content if isinstance(block, dict) and block.get("type") == "tool_result"]
-    ids = {item for item in ids if isinstance(item, str)}
-    changed: dict[str, Any] = {"content": redact_content(content, kinds, patterns, from_model=role in _MODEL, ids=ids)}
+    if from_model is None:
+        claims = [message[key] for key in ("role", "type") if message.get(key) not in (None, "message")]
+        from_model = bool(claims) and all(claim in _MODEL for claim in claims) and not message.get("tool_call_id")
+    if call_ids is None:
+        own = message.get("tool_call_id")
+        call_ids = {own} if isinstance(own, str) and "tool" in (message.get("role"), message.get("type")) else ()
+    changed: dict[str, Any] = {
+        "content": redact_content(message.get("content"), kinds, patterns, from_model=from_model, ids=call_ids),
+    }
     if message.get("name") and redact(message["name"], kinds, patterns) != message["name"]:
         changed["name"] = None
     if message.get("additional_kwargs"):
@@ -185,46 +206,63 @@ def _block(
     if not isinstance(kind, str):
         return redact(block, kinds, patterns)
     media, result = kind in MEDIA, {}
-    # A text file may hold its text as it is, unless it says that it is encoded.
-    plain = str(block.get("mime_type") or block.get("media_type")).startswith("text/") and block.get("source_type") != "base64"
     for key, item in block.items():
         text = item if isinstance(item, str) else ""
-        if key == "type" and _TYPE_NAME.fullmatch(text) or key in FIXED - {"signature"} and text in ids:
-            result[key] = item
-        elif media and key in _MEDIA_DATA and not (plain and key == "data") and _MEDIA_VALUE.fullmatch(text):
+        if key == "type" and text in _TYPES or key in _PAIRING and text in ids or media and _is_file(key, text):
             result[key] = item
         elif key == "content" and kind in RESULTS:
-            result[key] = redact_content(item, kinds, patterns, ids=ids)
+            result[key] = redact_content(item, kinds, patterns)
         elif isinstance(item, dict) and (media and key in MEDIA or key == "source" and kind in MEDIA | {"document"}):
-            result[key] = _media(item, kind if media else "file", partial(_block, ids=ids), kinds, patterns)
+            result[key] = _media(item, kind if media else "file", _block, kinds, patterns)
         else:
             result[key] = redact(item, kinds, patterns)
     return _rename(result, kinds, patterns)
 
 
+def _is_file(key: str, text: str) -> bool:
+    """Whether a field of a media block holds a file or its address, and not text that only looks like one."""
+    if key == "file_id":
+        return bool(_FILE_ID.fullmatch(text))
+    if key not in _MEDIA_DATA:
+        return False
+    if key in ("url", "image_url") and not text.startswith("data:"):
+        return bool(_URL.fullmatch(text))
+    encoded = _BASE64.fullmatch(text)
+    if not encoded or len(encoded[1]) < 24:
+        return False
+    encoded = re.sub(r"[\r\n=]", "", encoded[1]).translate({ord("-"): "+", ord("_"): "/"})
+    try:
+        data = base64.b64decode(encoded + "=" * (-len(encoded) % 4))
+        if is_file(data):
+            return True
+        decoded = data.decode()  # A text file. Text that was not encoded gives bytes that no text has.
+    except ValueError:
+        return False
+    decoded = re.sub(r"[\r\n\t]", "", decoded)
+    return decoded.isprintable() or all(
+        character.isprintable() or unicodedata.category(character) in ("Zs", "Cf") for character in decoded
+    )
+
+
 def _model_block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
-    """Redact a block that a provider sent."""
-    kind = block.get("type") if isinstance(block, dict) else None
-    if not isinstance(kind, str):
+    """Redact a block that a provider sent, or a part of it. What the provider needs back as it was stays."""
+    if isinstance(block, list):
+        return _redact_blocks(block, _model_block, kinds, patterns, in_content=True)
+    if not isinstance(block, dict):
         return redact(block, kinds, patterns)
+    kind = block.get("type") if isinstance(block.get("type"), str) else ""
     if kind in SIGNED:
         return block
     media, call, result = kind in MEDIA, kind in CALLS or kind.endswith("_call"), {}
     for key, item in block.items():
-        if isinstance(item, str) and (key in FIXED or call and key == "name" or media and key in _MEDIA_DATA):
+        fixed = key == "type" or call and key == "name" or media and key in _MEDIA_DATA
+        fixed = fixed or isinstance(key, str) and bool(_PROVIDER_KEY.search(key))
+        if fixed and (isinstance(item, str) or isinstance(item, list) and all(isinstance(part, str) for part in item)):
             result[key] = item
-        elif key == "content":
-            result[key] = redact_content(item, kinds, patterns, from_model=True)
-        elif key == "extras" and isinstance(item, dict):  # Where LangChain keeps a provider's own fields.
-            kept = {name: value for name, value in item.items() if name in FIXED and isinstance(value, str)}
-            rest = {name: redact(value, kinds, patterns) for name, value in item.items()}
-            result[key] = {**_rename(rest, kinds, patterns), **kept}
-        elif kind == "non_standard" and key == "value":  # Where LangChain keeps a provider's own block.
-            result[key] = _model_block(item, kinds, patterns)
         elif media and isinstance(item, dict):
             result[key] = _media(item, kind, _model_block, kinds, patterns)
         else:
-            result[key] = redact(item, kinds, patterns)
+            result[key] = (redact if key in _ARGUMENTS else _model_block)(item, kinds, patterns)
     return _rename(result, kinds, patterns)
 
 
@@ -236,9 +274,13 @@ def _media(
         return redact(item, kinds, patterns)
     result = redact_one({**item, "type": kind}, kinds, patterns)
     if "type" in item:
-        return {**result, "type": redact(item["type"], kinds, patterns)}
+        return {**result, "type": item["type"] if _known(item["type"]) else redact(item["type"], kinds, patterns)}
     del result["type"]
     return result
+
+
+def _known(kind: Any) -> bool:
+    return isinstance(kind, str) and kind in _TYPES
 
 
 def _rename(result: dict[Any, Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> dict[Any, Any]:
@@ -288,31 +330,39 @@ def _redact_blocks(
     run: list[tuple[Any, str]] = []
     for block in blocks:
         if (text := _text(block, in_content)) is None:
-            result += _redact_run(run, redact_one, kinds, patterns)
+            result += _redact_run(run, redact_one, kinds, patterns, in_content)
             run = []
             result.append(redact_one(block, kinds, patterns))
         else:
             run.append((block, text))
-    return result + _redact_run(run, redact_one, kinds, patterns)
+    return result + _redact_run(run, redact_one, kinds, patterns, in_content)
 
 
 def _redact_run(
     run: list[tuple[Any, str]], redact_one: Callable[..., Any], kinds: Sequence[str], patterns: Mapping[str, str] | None,
+    merge: bool,
 ) -> list[Any]:
-    """Redact consecutive text blocks. Only those that share a match, or a JSON value that changes, are merged."""
+    """Redact consecutive text blocks as one text.
+
+    In message content, those that share a match, or a JSON value that changes, become one block. In plain data they are
+    records, so all of them stay, and what they share is replaced in the first.
+    """
     if len(run) < 2:
         return [redact_one(block, kinds, patterns) for block, _ in run]
-    texts = [text for _, text in run]
     # The other fields of each block. Its text is redacted once below, since text in text may be nested.
     blocks = [redact_one({**block, "text": ""}, kinds, patterns) if isinstance(block, dict) else block for block, _ in run]
+    return _redact_texts(blocks, [text for _, text in run], kinds, patterns, merge)
+
+
+def _redact_texts(
+    blocks: list[Any], texts: list[str], kinds: Sequence[str], patterns: Mapping[str, str] | None, merge: bool,
+) -> list[Any]:
+    """Redact the texts of consecutive blocks, whose other fields are redacted already."""
 
     def with_text(index: int, text: str) -> Any:
         return {**blocks[index], "text": text} if isinstance(blocks[index], dict) else text
 
     whole = "".join(texts)
-    if _is_json(whole):
-        changed = redact(whole, kinds, patterns)
-        return [_merge(blocks, changed)] if changed != whole else [with_text(index, text) for index, text in enumerate(texts)]
     # Matches that are visible in one block alone count too.
     alone, edges = [], [0]
     for text in texts:
@@ -322,12 +372,43 @@ def _redact_run(
         elif text.lstrip()[0] == '"' and (changed := redact(text, kinds, patterns)) != text:
             alone.append((start, start + len(text), changed))
         edges.append(start + len(text))
+    if _is_json(whole) and not _uncovered(alone, _spans(whole, kinds, patterns)):
+        changed = redact(whole, kinds, patterns)
+        if changed != whole:
+            if merge:
+                return [_merge(blocks, changed)]
+            texts = [changed] + [""] * (len(texts) - 1)
+        return [with_text(index, text) for index, text in enumerate(texts)]
+    if not merge:
+        # A match that ends with its record does not go on in the next one, as in "bob@example.com" and "paid".
+        rules = {**{kind: KINDS[kind][0] for kind in kinds}, **{name: re.compile(rule) for name, rule in (patterns or {}).items()}}
+        ends = {
+            end for start, end, name in alone
+            if name in rules and end < len(whole) and (match := rules[name].match(whole[start:end + 100])) and match.end() > end - start
+        }
+        if ends:  # JSON over several records stays one value.
+            parts = _json_parts(whole)
+            starts = [start for start, _ in parts]
+            ends = {end for end in ends if (part := bisect_left(starts, end) - 1) < 0 or parts[part][1] <= end}
+        cuts = [0, *(index for index, edge in enumerate(edges) if edge in ends and index), len(texts)]
+        if ends and len(cuts) > 2:
+            return [
+                item for first, last in zip(cuts, cuts[1:])
+                for item in _redact_texts(blocks[first:last], texts[first:last], kinds, patterns, merge)
+            ]
     replacements = _changes(whole, kinds, patterns, alone)
     starts = [start for start, _, _ in replacements]
+    if not merge:
+        result, position = [], 0
+        for index, (first, last) in enumerate(zip(edges, edges[1:])):
+            inside = replacements[bisect_left(starts, first):bisect_left(starts, last)]
+            result.append(with_text(index, _replace(whole, inside, max(first, position), last)))
+            position = inside[-1][1] if inside else position
+        return result
     result, first = [], 0
     for last, edge in enumerate(edges[1:]):
         before = bisect_left(starts, edge) - 1
-        if last + 1 < len(run) and before >= 0 and replacements[before][1] > edge:
+        if last + 1 < len(texts) and before >= 0 and replacements[before][1] > edge:
             continue
         inside = replacements[bisect_left(starts, edges[first]):bisect_left(starts, edge)]
         text = _replace(whole, inside, edges[first], edge)
@@ -343,46 +424,155 @@ def _changes(
     text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None, alone: Iterable[tuple[int, int, str]] = (),
 ) -> list[tuple[int, int, str]]:
     """Find what to replace in text that is not JSON as a whole. JSON values inside it are redacted as data."""
-    parts, values = _json_parts(text), []
-    for start, end in parts:
-        values += [(start + first, start + last, new) for first, last, new in _json_changes(text[start:end], kinds, patterns)]
-    found = _spans(text, kinds, patterns)
-    starts = [start for start, _ in parts]
-    names = {*kinds, *(patterns or {})}
+    parts, found, names = _json_parts(text), _spans(text, kinds, patterns), {*kinds, *(patterns or {})}
+    starts, wide = [start for start, _ in parts], _join(found)
+    firsts, lasts = [start for start, _, _ in wide], [end for _, end, _ in wide]
+    values = []
+    in_parts: dict[int, list[tuple[int, int, str]]] = {}
 
-    def in_data(span: tuple[int, int, str]) -> bool:
+    def part_of(span: tuple[int, int, str]) -> int | None:
         part = bisect_right(starts, span[0]) - 1
-        return part >= 0 and span[1] <= parts[part][1]
+        return part if part >= 0 and span[1] <= parts[part][1] else None
 
-    # Data decides on the matches in it, except those of own patterns, which may cover a key with its value.
-    seen = set(found)
-    spans = [span for span in found if span[2] not in KINDS or not in_data(span)]
-    spans += [span for span in alone if span[2] in names and span not in seen]
-    values += [value for value in alone if value[2] not in names and not in_data(value)]
+    # Data decides on the matches in it. Those of own patterns may show more, such as a key with its value.
+    spans = [span for span in found if part_of(span) is None]
+    own: dict[int, set[tuple[int, int, str]]] = {}
+    for span in [*found, *alone]:
+        if (part := part_of(span)) is not None and span[2] in names and span[2] not in KINDS:
+            own.setdefault(part, set()).add(span)
+    for span in alone:
+        part = part_of(span)
+        if span[2] not in names:
+            values += [span] if part is None else []
+            continue
+        near = wide[bisect_right(lasts, span[0]):bisect_left(firsts, span[1])]
+        if part is None:
+            spans.append(span)
+        elif span[2] in KINDS and not any(start <= span[0] and span[1] <= end for start, end, _ in near):  # The whole text shows it less.
+            in_parts.setdefault(part, []).extend([span, *(item for item in near if part_of(item) == part)])
+    for part, (start, end) in enumerate(parts):
+        inside = [(first - start, last - start, name) for first, last, name in in_parts.get(part, ())]
+        changes = _json_changes(text[start:end], kinds, patterns, inside)
+        if part in own:
+            shown = sorted((first - start, last - start, name) for first, last, name in own[part])
+            single, crossing = _by_token(text[start:end], shown, changes)
+            spans += [(start + first, start + last, name) for first, last, name in crossing]
+            if single:
+                changes = _json_changes(text[start:end], kinds, patterns, inside + single)
+        values += [(start + first, start + last, new) for first, last, new in changes]
     return _replacements(text, spans, values)
 
 
-def _json_parts(text: str) -> list[tuple[int, int]]:
-    """Find the objects and lists in text that are valid JSON."""
-    parts, position, budget = [], 0, 10 * len(text) + 10_000
-    while budget > 0 and (opening := _OPENING.search(text, position)):
-        start = position = opening.start()
-        try:
-            _, position = _DECODER.raw_decode(text, start)
-            parts.append((start, position))
+def _by_token(
+    text: str, matches: list[tuple[int, int, str]], changes: list[tuple[int, int, str]],
+) -> tuple[list[tuple[int, int, str]], list[tuple[int, int, str]]]:
+    """Split the matches in valid JSON that the changes leave: those in one string or number, and those that go beyond."""
+    single, crossing = [], []
+    tokens = [token.span(1) if token[1] else token.span() for token in _JSON_TOKEN.finditer(text) if token[0] not in "{}"]
+    starts, changed = [start for start, _ in tokens], [start for start, _, _ in changes]
+    inside: dict[int, set[str]] = {}  # The matches that each change covers.
+    for start, end, _ in matches:
+        change = bisect_right(changed, start) - 1
+        if change >= 0 and end <= changes[change][1]:
+            inside.setdefault(change, set()).add(text[start:end])
+    left = {change: _found_in(changes[change][2], shown) for change, shown in inside.items()}
+    for start, end, name in matches:
+        change = bisect_right(changed, start) - 1
+        if change >= 0 and end <= changes[change][1] and text[start:end] not in left[change]:
             continue
-        except json.JSONDecodeError as exc:
-            # Text with many brackets would otherwise be read again from each of them.
-            # An error also counts the lines before it.
-            budget -= 10 + (len(text) if exc.msg.startswith("Unterminated") else exc.pos) - start + exc.pos // 100
-        except (ValueError, RecursionError):
-            budget -= 5_000
-        position += 1
+        token = bisect_right(starts, start) - 1
+        if token < 0 or tokens[token][1] < end:
+            crossing.append((start, end, name))
+            continue
+        first, last = tokens[token]
+        if text[first] == '"':  # The quotes stay.
+            start, end = max(start, first + 1), min(end, last - 1)
+        single += [(start, end, name)] if start < end else []
+    return single, crossing
+
+
+def _json_parts(text: str) -> list[tuple[int, int]]:
+    """Find the objects and lists in text that are valid JSON, or the whole text when it is a JSON string."""
+    if text.lstrip()[:1] == '"' and _is_json(text):
+        return [(0, len(text))]  # One string, which may hold JSON too.
+    parts, position, failures = [], 0, 0
+    known: dict[int, int | None] = {}  # Where the value ends that starts at a bracket, or None when it is not valid.
+    while opening := _OPENING.search(text, position):
+        start = opening.start()
+        if start not in known and failures < 20:  # The fast way, but each error costs time for all the text before it.
+            try:
+                known[start] = _DECODER.raw_decode(text, start)[1]
+            except (ValueError, RecursionError):
+                failures += 1
+        if start not in known:
+            _scan_json(text, start, known)
+        if known[start] is None:
+            position = start + 1
+        else:
+            position = known[start]
+            parts.append((start, position))
     return parts
 
 
-def _json_changes(text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> list[tuple[int, int, str]]:
-    """Find the strings and numbers to replace in valid JSON. Keys stay distinct in their object, as in ``redact``."""
+def _scan_json(text: str, position: int, known: dict[int, int | None]) -> None:
+    """Read one value, and note for every bracket in it where its value ends. So no bracket has to be read again."""
+    opened: list[int] = []
+    expected = "value"
+    while token := _JSON_SCAN.match(text, position):
+        position = token.end()
+        string, plain, mark = token.groups()
+        if mark in ("{", "[") and expected in ("value", "value or end"):
+            opened.append(token.start(3))
+            expected = "key or end" if mark == "{" else "value or end"
+        elif mark in ("}", "]") and text[opened[-1]] == {"}": "{", "]": "["}[mark] and (
+            expected == "comma" or expected.endswith("or end")
+        ):
+            known[opened.pop()] = position
+            if not opened:
+                return
+            expected = "comma"
+        elif (string or plain) and expected in ("value", "value or end"):
+            expected = "comma"
+        elif string and expected in ("key", "key or end"):
+            expected = "colon"
+        elif mark == ":" and expected == "colon":
+            expected = "value"
+        elif mark == "," and expected == "comma":
+            expected = "key" if text[opened[-1]] == "{" else "value"
+        else:
+            break
+    known.update(dict.fromkeys(opened))
+
+
+def _json_changes(
+    text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None, inside: Sequence[tuple[int, int, str]] = (),
+) -> list[tuple[int, int, str]]:
+    """Find the strings and numbers to replace in valid JSON. Keys stay distinct in their object, as in ``redact``.
+
+    ``inside`` are more matches to hide, which the data does not show. A number that holds one is replaced as a whole.
+    """
+    if inside:
+        hidden, inside = [], _join(inside)
+        starts, ends = [start for start, _, _ in inside], [end for _, end, _ in inside]
+        for token in _JSON_TOKEN.finditer(text):
+            matches = inside[bisect_right(ends, token.start()):bisect_left(starts, token.end())]
+            if matches and token[1]:
+                # A text block may end inside an escape. What is left of the escape stays, so that the JSON is valid.
+                escapes = [escape.span() for escape in _JSON_ESCAPE.finditer(text, *token.span(1))]
+
+                def outside(position: int) -> int:
+                    index = bisect_left(escapes, (position,)) - 1
+                    return max(position, escapes[index][1]) if index >= 0 else position
+
+                for start, end, name in matches:
+                    start, end = outside(start), outside(end)
+                    hidden += [(start, end, _label(name))] if start < end else []
+            elif matches:
+                hidden.append((*token.span(), f'"{_label(matches[0][2])}"'))
+        written = _replace(text, hidden, 0, len(text))
+        if written == text:  # They were all parts of escapes.
+            return _json_changes(text, kinds, patterns)
+        return [(0, len(text), _replace(written, _json_changes(written, kinds, patterns) or _repeated(written), 0, len(written)))]
     try:
         data = _read_json(text)
         if _has_text_blocks(data):  # Their strings are checked together, so the value is written as a whole.
@@ -391,22 +581,38 @@ def _json_changes(text: str, kinds: Sequence[str], patterns: Mapping[str, str] |
     except RecursionError:
         pass
     changes = []
-    objects: list[list[re.Match[str]]] = []  # The keys of each object that is open.
+    for keys, distinct in _objects(text):
+        names = _names(distinct, kinds, patterns)
+        changes += [(*key.span(1), _write_json(names[name])) for key, name in zip(keys, distinct) if names[name] != name]
+    for token in _JSON_TOKEN.finditer(text):
+        if token[0] not in "{}" and not token[2]:
+            data = _read_json(token[0])
+            if (changed := redact(data, kinds, patterns)) != data:
+                changes.append((*token.span(), _write_json(changed)))
+    # Once anything changes, equal keys are numbered too, as in JSON that is the whole text.
+    done = {start for start, _, _ in changes}
+    return sorted(changes + [change for change in _repeated(text) if change[0] not in done]) if changes else []
+
+
+def _objects(text: str) -> Iterable[tuple[list[re.Match[str]], dict[str, None]]]:
+    """Yield the keys of each object in valid JSON, with the distinct names of equal ones."""
+    objects: list[list[re.Match[str]]] = []  # Those that are open.
     for token in _JSON_TOKEN.finditer(text):
         if token[0] == "{":
             objects.append([])
         elif token[0] == "}":
             keys = objects.pop()
-            distinct = _keep_repeated([(json.loads(key[1]), None) for key in keys])
-            names = _names(distinct, kinds, patterns)
-            changes += [(*key.span(1), _write_json(names[name])) for key, name in zip(keys, distinct) if names[name] != name]
+            yield keys, _keep_repeated([(json.loads(key[1]), None) for key in keys])
         elif token[2]:
             objects[-1].append(token)
-        else:
-            data = json.loads(token[0], parse_float=_Float)
-            if (changed := redact(data, kinds, patterns)) != data:
-                changes.append((*token.span(), _write_json(changed)))
-    return sorted(changes)
+
+
+def _repeated(text: str) -> list[tuple[int, int, str]]:
+    """Number equal keys in valid JSON."""
+    return sorted(
+        (*key.span(1), _write_json(name))
+        for keys, distinct in _objects(text) for key, name in zip(keys, distinct) if json.loads(key[1]) != name
+    )
 
 
 def _has_text_blocks(data: Any) -> bool:
@@ -430,13 +636,32 @@ def _replacements(
     kept, hidden, wider = [], set(), []
     for start, end, text in values:
         touching = joined[bisect_right(ends, start):bisect_left(starts, end)]
-        if all(start <= first and last <= end and whole[first:last] not in text for first, last, _ in touching):
+        covered = all(start <= first and last <= end for first, last, _ in touching)
+        if covered and not _found_in(text, {whole[first:last] for first, last, _ in touching}):
             hidden.update(touching)
             kept.append((start, end, text))
         else:
             wider.append((start, end, touching[0][2]))
     labels = _join([span for span in joined if span not in hidden] + wider)
     return sorted(kept + [(start, end, _label(name)) for start, end, name in labels])
+
+
+def _found_in(text: str, matches: set[str]) -> set[str]:
+    """Return the matches that the text still shows. Many of one length are looked up by how they start, in one pass."""
+    lengths: dict[int, list[str]] = {}
+    for match in matches:
+        lengths.setdefault(min(len(match), 32), []).append(match)
+    found = set()
+    for length, group in lengths.items():
+        if len(group) >= 20:
+            wanted = {match[:length] for match in group}
+            shown = {part for start in range(len(text) - length + 1) if (part := text[start:start + length]) in wanted}
+            if length < 32:
+                found |= shown
+                continue
+            group = [match for match in group if match[:length] in shown]
+        found.update(match for match in group if match in text)
+    return found
 
 
 def _merge(blocks: list[Any], text: str) -> dict[str, Any]:
@@ -507,7 +732,15 @@ def _keep_repeated(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 _OPENING = re.compile(r"""\{(?=\s*["}])|\[(?=\s*["\d\-\[\]{tfnNI])""")
-_DECODER = json.JSONDecoder(object_pairs_hook=_keep_repeated, parse_float=_Float)
+# Python limits how long a number it reads, and no match is that long.
+_DECODER = json.JSONDecoder(
+    object_pairs_hook=_keep_repeated, parse_float=_Float, parse_int=lambda text: int(text) if len(text) < 1000 else _Float(text),
+)
+# The next string, other plain value, or mark in JSON, as Python reads it.
+_JSON_SCAN = re.compile(
+    r"""[ \t\n\r]*+(?:("(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+")"""
+    r"""|(-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?+(?:[eE][+-]?[0-9]++)?+|true|false|null|NaN|-?Infinity)|([{}\[\],:]))""",
+)
 
 
 def _spans(text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> list[tuple[int, int, str]]:
@@ -525,6 +758,16 @@ def _spans(text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None) 
                 if not valid(match[0]):
                     continue
             spans.append((match.start(), match.end(), kind))
+    ends = set()
+    for _, end, _ in spans:  # Right after a match, the next one needs no other boundary. New ones are checked in turn.
+        if end in ends:
+            continue
+        ends.add(end)
+        rest = text[end:end + 400]
+        for kind in kinds if rest[:1].isalnum() else ():
+            expression, valid = KINDS[kind]
+            if (match := expression.match(rest)) and (valid is None or valid(match[0])):
+                spans.append((end, end + match.end(), kind))
     for name, pattern in (patterns or {}).items():
         spans += [(match.start(), match.end(), name) for match in re.finditer(pattern, text) if match[0]]
     return spans
@@ -539,6 +782,13 @@ def _join(spans: Iterable[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
         else:
             joined.append((start, end, name))
     return joined
+
+
+def _uncovered(alone: Iterable[tuple[int, int, str]], found: Iterable[tuple[int, int, str]]) -> bool:
+    """Whether one block shows a match that the whole text hides, such as a number right after a letter."""
+    joined = _join(found)
+    starts = [start for start, _, _ in joined]
+    return any((index := bisect_right(starts, start) - 1) < 0 or joined[index][1] < end for start, end, _ in alone)
 
 
 def _replace(text: str, replacements: Sequence[tuple[int, int, str]], position: int, stop: int) -> str:
