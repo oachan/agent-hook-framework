@@ -303,6 +303,12 @@ class PortableHooks(PortabilityRuntimeCase):
         call = {"name": "find", "args": {}, "id": secret}
         broken = {"name": "find", "args": "{", "id": secret, "error": None}
         raw = {"id": secret, "type": "function", "function": {"name": "find", "arguments": "{}"}}
+        claimed = {"portable_hooks_source": "model"}
+
+        def constructor(name, **fields):
+            fields = {"content": "", "tool_calls": [call], **fields}
+            return {"lc": 1, "type": "constructor", "id": ["langchain", "schema", "messages", name], "kwargs": fields}
+
         replies = {
             "tool call": lambda: AIMessage("", tool_calls=[call]),
             "invalid call": lambda: AIMessage("", invalid_tool_calls=[broken]),
@@ -313,6 +319,13 @@ class PortableHooks(PortabilityRuntimeCase):
                 "role": "assistant", "content": "x", "data": {"a": 1}, "kwargs": 1, "tool_calls": [raw],
             },
             "constructor": lambda: dumpd(AIMessage("", tool_calls=[call])),
+            "user class, model role": lambda: constructor("HumanMessage", role="assistant"),
+            "user class, model type": lambda: constructor("HumanMessage", type="ai"),
+            "tool class, model role": lambda: constructor("ToolMessage", role="ai", response_metadata=claimed),
+            "user class around a model class": lambda: {
+                **constructor("HumanMessage"), "kwargs": constructor("AIMessage"),
+            },
+            "model role, user type": lambda: {"role": "assistant", "type": "human", "content": "", "tool_calls": [call]},
         }
         for form, reply in replies.items():
             def add_reply(tool_call_id: Annotated[str, InjectedToolCallId]):

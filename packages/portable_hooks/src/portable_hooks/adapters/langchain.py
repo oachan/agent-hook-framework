@@ -29,6 +29,7 @@ OFFERED = needs.ALL
 _MESSAGE_FIELDS = {"content", "data", "kwargs", "tool_calls", "function_call", "call_id", "tool_call_id"}
 # Marks a reply that a tool added, in its response metadata, so that it is not taken for the model's own later.
 _ADDED = {"portable_hooks_source": "tool"}
+_REPLIES = {"ai", "assistant", "AIMessageChunk"}
 _ROLES = {"ai": "assistant", "human": "user"}
 
 
@@ -158,26 +159,31 @@ class _Redactor:
         if isinstance(message, BaseMessage):
             return self._message(message)
         if isinstance(message, dict) and ("role" in message or "type" in message and _MESSAGE_FIELDS & message.keys()):
-            return self._dictionary(message, message.get("role", message.get("type")))
+            return self._dictionary(message)
         if _is_pair(message):
             return self._data(message[0]), self._content(message[1])
         return self._data(message)
 
-    def _dictionary(self, message, kind):
-        """Redact a message written as ``{"role", "content"}``, or in a form that LangChain writes with its fields nested."""
+    def _dictionary(self, message, kinds=frozenset()):
+        """Redact a message written as ``{"role", "content"}``, or in a form that LangChain writes with its fields nested.
+
+        Its role, its type, and its class name can differ. It is taken for a reply if any of them says so, here or around it.
+        """
+        kinds = kinds | _kinds(message.get("role"), message.get("type"))
         result = {}
         for key, item in message.items():
             if key == "role" or key in redaction.FIXED:
                 result[key] = item
             elif key == "name":
-                if kind == "tool" or self._data(item) == item:  # An author's name that is personal data is left out.
+                if kinds == {"tool"} or self._data(item) == item:  # An author's name that is personal data is left out.
                     result[key] = item
             elif key == "data" and isinstance(item, dict):
-                result[key] = self._dictionary(item, kind)
-            elif key == "kwargs" and isinstance(item, dict):  # The kind is in the class name.
+                result[key] = self._dictionary(item, kinds)
+            elif key == "kwargs" and isinstance(item, dict):
                 path = message.get("id")
                 name = str(path[-1]) if isinstance(path, list) and path else ""
-                result[key] = self._dictionary(item, {"T": "tool", "A": "ai"}.get(name[:1], kind))
+                # LangChain reads the class name only if the fields name no role or type.
+                result[key] = self._dictionary(item, kinds | _kinds({"T": "tool", "A": "ai"}.get(name[:1], name)))
             elif key == "content":
                 result[key] = self._content(item)
             elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
@@ -186,7 +192,7 @@ class _Redactor:
                 result[key] = redaction.redact_message({key: item}, *self._settings).get(key, item)
             else:
                 result[key] = self._data(item)
-        if kind in ("assistant", "ai", "AIMessageChunk"):
+        if kinds & _REPLIES:
             known = result.get("response_metadata")
             result["response_metadata"] = {**(known if isinstance(known, dict) else {}), **_ADDED}
         return result
@@ -198,7 +204,8 @@ class _Redactor:
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
         update = redaction.redact_message(shown, *self._settings, from_model=from_model, call_ids=self._call_ids)
-        if isinstance(message, AIMessage) and not from_model:
+        # Another class may still say that it is a reply, and become one when it is written as data and read again.
+        if not from_model and (isinstance(message, AIMessage) or _kinds(shown.get("role"), shown.get("type")) & _REPLIES):
             update["response_metadata"] = {**message.response_metadata, **_ADDED}
         return message.model_copy(update=update)
 
@@ -213,6 +220,11 @@ class _Redactor:
 
     def _data(self, value):
         return redaction.redact(value, *self._settings)
+
+
+def _kinds(*names):
+    """What a message says that it is. ``constructor`` only names the form that it is written in."""
+    return {name for name in names if isinstance(name, str) and name != "constructor"}
 
 
 def _is_reply(message):
