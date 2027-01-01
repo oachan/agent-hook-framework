@@ -27,6 +27,8 @@ OFFERED = needs.ALL
 
 # Fields that make a dictionary with a ``type`` a message, and not other data.
 _MESSAGE_FIELDS = {"content", "data", "kwargs", "tool_calls", "function_call", "call_id", "tool_call_id"}
+# Marks a reply that a tool added, in its response metadata, so that it is not taken for the model's own later.
+_ADDED = {"portable_hooks_source": "tool"}
 _ROLES = {"ai": "assistant", "human": "user"}
 
 
@@ -76,12 +78,15 @@ class RedactMiddleware(_RequestMiddleware):
 
 
 class _Redactor:
-    """Redact messages by who wrote them. Of what a tool returns, only a reply that is in the conversation is a reply."""
+    """Redact messages by who wrote them.
+
+    Of what a tool returns, only a reply that is in the conversation is a reply. Any other is marked when it is saved.
+    """
 
     def __init__(self, settings, conversation=(), call_id=None) -> None:
         self._settings = settings
         self._conversation = conversation
-        replies = [message for message in conversation if isinstance(message, AIMessage)]
+        replies = [message for message in conversation if _is_reply(message)]
         self._replies = {}
         for message in replies:
             self._replies.setdefault(message.id, []).append(message)
@@ -90,7 +95,7 @@ class _Redactor:
         self._call_ids = {item for item in [*calls, call_id] if isinstance(item, str)}
 
     def conversation(self):
-        return [self._message(message, isinstance(message, AIMessage)) for message in self._conversation]
+        return [self._message(message, _is_reply(message)) for message in self._conversation]
 
     def handoff(self, exc):
         """An agent that runs inside the tool hands a ``Command`` to this one by raising it."""
@@ -171,8 +176,8 @@ class _Redactor:
                 result[key] = self._dictionary(item, kind)
             elif key == "kwargs" and isinstance(item, dict):  # The kind is in the class name.
                 path = message.get("id")
-                is_tool = isinstance(path, list) and str(path[-1:]).startswith("['ToolMessage")
-                result[key] = self._dictionary(item, "tool" if is_tool else kind)
+                name = str(path[-1]) if isinstance(path, list) and path else ""
+                result[key] = self._dictionary(item, {"T": "tool", "A": "ai"}.get(name[:1], kind))
             elif key == "content":
                 result[key] = self._content(item)
             elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
@@ -181,6 +186,9 @@ class _Redactor:
                 result[key] = redaction.redact_message({key: item}, *self._settings).get(key, item)
             else:
                 result[key] = self._data(item)
+        if not {"data", "kwargs"} & result.keys() and kind in ("assistant", "ai", "AIMessageChunk"):
+            known = result.get("response_metadata")
+            result["response_metadata"] = {**(known if isinstance(known, dict) else {}), **_ADDED}
         return result
 
     def _message(self, message, from_model=None):
@@ -189,9 +197,10 @@ class _Redactor:
         shown = message.model_dump(exclude={"artifact"})  # It stays as it is: only the content is covered.
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
-        return message.model_copy(update=redaction.redact_message(
-            shown, *self._settings, from_model=from_model, call_ids=self._call_ids,
-        ))
+        update = redaction.redact_message(shown, *self._settings, from_model=from_model, call_ids=self._call_ids)
+        if isinstance(message, AIMessage) and not from_model:
+            update["response_metadata"] = {**message.response_metadata, **_ADDED}
+        return message.model_copy(update=update)
 
     def _content(self, value):
         """Redact content that is not in a message object yet. LangChain writes other objects in it as text later."""
@@ -204,6 +213,10 @@ class _Redactor:
 
     def _data(self, value):
         return redaction.redact(value, *self._settings)
+
+
+def _is_reply(message):
+    return isinstance(message, AIMessage) and not _ADDED.items() <= message.response_metadata.items()
 
 
 def _each(change, values):

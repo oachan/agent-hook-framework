@@ -2,18 +2,36 @@
 
 import base64
 import json
+import struct
 import subprocess
 import sys
 import time
 import tracemalloc
 import unittest
+import zlib
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
 
-PNG = base64.b64encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0").decode()
 SOURCE = Path(__file__).parents[1] / "packages" / "portable_hooks" / "src"
 sys.path.insert(0, str(SOURCE))
+# Bytes that read "/0912345678/" in Base64, where they start at a multiple of three.
+PHONE = base64.b64decode("AAA/0912345678/AAAAA")
+
+
+def chunk(name, data):
+    return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+
+FILES = {
+    "png": b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", bytes(13)) + chunk(b"IDAT", b"\0" + PHONE) + chunk(b"IEND", b""),
+    "jpeg": b"\xff\xd8\xff\xe0\0\3\0\xff\xda\0\2\0" + PHONE + b"\xff\xd9",
+    "gif": b"GIF89a" + bytes(7) + b"!\xfe\x11\0\0" + PHONE + b"\0;",
+    "wav": b"RIFF" + struct.pack("<I", 19) + b"WAVE" + PHONE,
+    "pdf": b"%PDF-1.7\n%aa" + PHONE + b"\nstartxref\n9\n%%EOF\n",
+    "ogg": b"OggS\0\2" + bytes(20) + b"\1\x11\0\0" + PHONE,
+    "mp4": b"\0\0\0\x0cftypisom\0\0\0\x18mdat\0" + PHONE,
+}
 from portable_hooks import (  # noqa: E402
     NotSupported,
     check_tool_call,
@@ -329,7 +347,7 @@ class Redaction(unittest.TestCase):
         self.assertLess(time.perf_counter() - started, 5)
 
     def test_media_in_a_tool_result(self):
-        mail, label, data = "bob@example.com", "[REDACTED_EMAIL]", PNG + "/0912345678+" + "AbC9" * 20
+        mail, label, data = "bob@example.com", "[REDACTED_EMAIL]", base64.b64encode(FILES["png"]).decode()
         for block in (
             {"type": "image", "base64": data, "mime_type": "image/png"}, {"type": "image", "url": f"https://x.test/a.png?by={mail}"},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
@@ -340,11 +358,17 @@ class Redaction(unittest.TestCase):
             with self.subTest(block=block):
                 self.assertEqual(redact_content([block]), [block])
         wrapped = "\n".join([data[:64], data[64:]]) + "\n"
+        for name, whole in FILES.items():
+            with self.subTest(file=name):
+                self.assertIn(b"/0912345678/", base64.b64encode(whole))
+                for field in (base64.b64encode(whole).decode(), base64.urlsafe_b64encode(whole).decode().rstrip("=")):
+                    self.assertEqual(redact_content([{"type": "file", "data": field}]), [{"type": "file", "data": field}])
+                start = base64.b64encode(whole[:-3]).decode()  # Only a part of a file, or text after its first bytes.
+                for field in (start, start[:16] + "-0912345678-report", start[:24] + "/0912345678/report"):
+                    self.assertNotIn("0912345678", str(redact_content([{"type": "file", "data": field}])))
         encoded = {"type": "file", "source_type": "base64", "mime_type": "text/plain", "data": data}
-        small = {"type": "image", "base64": PNG + "/0912345678/", "mime_type": "image/png"}
         text = {"type": "file", "base64": base64.b64encode("全形\u3000空白，以及 👨\u200d👩".encode()).decode()}
-        sound = {"type": "audio", "data": "SUQzBAAAAAAAAAAA/0912345678/"}
-        for block in ({"type": "image", "base64": wrapped}, encoded, small, text, sound):
+        for block in ({"type": "image", "base64": wrapped}, encoded, text):
             self.assertEqual(redact_content([block]), [block])
         # Text in the place of bytes is checked, even without any punctuation.
         note = f"Customer Bob Lee phone 0912345678 please call back tomorrow {'and again ' * 5}"
@@ -358,6 +382,8 @@ class Redaction(unittest.TestCase):
             {"type": "file", "data": "0912345678-" * 6}, {"type": "file", "data": "0912345678-" * 8},
             {"type": "file", "data": "https://x.test/0912345678"}, {"type": "file", "url": "//server/0912345678/documents/report"},
             {"type": "file", "data": "//server/0912345678/documents/report"}, {"type": "audio", "url": "//server/0912345678/a/b"},
+            {"type": "file", "data": "T2dnUwAC-0912345678-report"},
+            {"type": "file", "data": "iVBORw0KGgowMDAwSUhEUnh4-0912345678-report"},
             {"type": "file", "data": "R0lGODlh-0912345678-report"}, {"type": "file", "data": "/9j/0912345678/customers/list"},
             {"type": "image", "data": "reports_0912345678_quarterly_x"},
             {"type": "file", "url": f"data:text/plain;base64,{note}"},

@@ -10,6 +10,8 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from functools import partial
 from typing import Any
 
+from .files import is_file
+
 
 def _luhn(text: str) -> bool:
     digits = [int(character) for character in reversed(text) if character.isdigit()]
@@ -56,14 +58,6 @@ _TYPES = SIGNED | MEDIA | CALLS | RESULTS | {
 _URL = re.compile(r"(?:https?|gs|s3)://\S+")
 _FILE_ID = re.compile(r"file[-_](?=[\w-]*[A-Za-z])[\w-]{16,}")
 _BASE64 = re.compile(r"(?:data:[^,\s]*;base64,)?((?:[A-Za-z0-9+/_-]{60,}\r?\n)*[A-Za-z0-9+/_-]*={0,2})\s*")
-# The files that a model can read: PNG, JPEG, GIF, TIFF, PDF, new and old Office, WebP and WAV, MP4 and HEIC, Ogg, FLAC, MP3, and WebM.
-# Each shows more than its first bytes, which text may have too.
-_FILE = re.compile(
-    rb"\x89PNG\r\n\x1a\n.{4}IHDR|\xff\xd8\xff.*\xff\xd9|GIF8[79]a.*;\Z|%PDF-.*%%EOF|PK\x03\x04.*PK\x05\x06|RIFF.{4}WAVE|RIFF.{4}WEBP"
-    rb"|II\*\0\x08\0\0\0|MM\0\*\0\0\0\x08|\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-    rb"|\0\0.{2}ftyp|OggS\0\x02|fLaC\0\0\0\x22|ID3[\x02-\x04]\0\0[\0-\x7f]{4}|\x1aE\xdf\xa3.{0,60}(?:webm|matroska)",
-    re.DOTALL,
-)
 _MODEL = {"assistant", "ai", "AIMessageChunk"}
 # In a reply: what the provider needs back as it was, and what the model wrote as data for a tool.
 _PROVIDER_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)$|(?:Id|Signature)$|^encrypted_")
@@ -239,7 +233,7 @@ def _is_file(key: str, text: str) -> bool:
     encoded = re.sub(r"[\r\n=]", "", encoded[1]).translate({ord("-"): "+", ord("_"): "/"})
     try:
         data = base64.b64decode(encoded + "=" * (-len(encoded) % 4))
-        if _FILE.match(data):
+        if is_file(data):
             return True
         decoded = data.decode()  # A text file. Text that was not encoded gives bytes that no text has.
     except ValueError:
