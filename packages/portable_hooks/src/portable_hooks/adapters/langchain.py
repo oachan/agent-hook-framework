@@ -8,11 +8,13 @@ import inspect
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
+from langchain_core.load import dumpd
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage, convert_to_openai_messages
 from langchain_core.tools import StructuredTool, ToolException
 from langchain_core.tools.base import ToolOutputMixin
 from langgraph.errors import GraphBubbleUp, ParentCommand
@@ -29,6 +31,9 @@ OFFERED = needs.ALL
 
 # Fields that make a dictionary with a ``type`` a message, and not other data.
 _MESSAGE_FIELDS = {"content", "data", "kwargs", "tool_calls", "function_call", "call_id", "tool_call_id"}
+# Marks a reply that a tool added, in its response metadata, so that it is not taken for the model's own later.
+_ADDED = {"portable_hooks_source": "tool"}
+_REPLIES = {"ai", "assistant", "AIMessageChunk"}
 _ROLES = {"ai": "assistant", "human": "user"}
 
 
@@ -53,29 +58,57 @@ class RedactMiddleware(_RequestMiddleware):
         self._settings = (kinds, patterns)
 
     def edit(self, request):
-        return request.override(messages=[self._message(message) for message in request.messages])
+        return request.override(messages=_Redactor(self._settings, request.messages).conversation())
 
     def wrap_tool_call(self, request, handler):
+        redactor = self._redactor(request)
         try:
-            return self._result(handler(request))
+            return redactor.result(handler(request))
         except ParentCommand as exc:
-            raise self._handoff(exc)
+            raise redactor.handoff(exc)
 
     async def awrap_tool_call(self, request, handler):
+        redactor = self._redactor(request)
         try:
-            return self._result(await handler(request))
+            return redactor.result(await handler(request))
         except ParentCommand as exc:
-            raise self._handoff(exc)
+            raise redactor.handoff(exc)
 
-    def _handoff(self, exc):
+    def _redactor(self, request):
+        state = request.state
+        messages = state if isinstance(state, list) else (
+            state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
+        )
+        return _Redactor(self._settings, messages or (), request.tool_call["id"])
+
+
+class _Redactor:
+    """Redact messages by who wrote them.
+
+    Of what a tool returns, only a reply that is in the conversation is a reply. Any other is marked when it is saved.
+    """
+
+    def __init__(self, settings, conversation=(), call_id=None) -> None:
+        self._settings = settings
+        self._conversation = conversation
+        self._replies = replies = [message for message in conversation if _is_reply(message)]
+        calls = [call.get("id") for message in replies for call in (*message.tool_calls, *message.invalid_tool_calls)]
+        # Only these are known to be IDs. A message may claim any other text as its own.
+        self._call_ids = {item for item in [*calls, call_id] if isinstance(item, str)}
+        self._written = None
+
+    def conversation(self):
+        return [self._message(message, _is_reply(message)) for message in self._conversation]
+
+    def handoff(self, exc):
         """An agent that runs inside the tool hands a ``Command`` to this one by raising it."""
-        exc.args = (self._result(exc.args[0]), *exc.args[1:])
+        exc.args = (self.result(exc.args[0]), *exc.args[1:])
         return exc
 
-    def _result(self, result):
+    def result(self, result):
         """Redact the content of every message that a tool call saves: a message, a ``Command``, or a list of them."""
         if isinstance(result, list):
-            return [self._result(item) for item in result]
+            return [self.result(item) for item in result]
         if isinstance(result, Command):
             goto = result.goto
             goto = _each(self._send, goto) if isinstance(goto, (list, tuple)) else self._send(goto)
@@ -128,54 +161,130 @@ class RedactMiddleware(_RequestMiddleware):
         if isinstance(message, BaseMessage):
             return self._message(message)
         if isinstance(message, dict) and ("role" in message or "type" in message and _MESSAGE_FIELDS & message.keys()):
-            return self._dictionary(message, message.get("role", message.get("type")))
+            return self._dictionary(message)
         if _is_pair(message):
-            return self._data(message[0]), self._content(message[1], message[0])
+            return self._data(message[0]), self._content(message[1])
         return self._data(message)
 
-    def _dictionary(self, message, kind):
-        """Redact a message written as ``{"role", "content"}``, or in a form that LangChain writes with its fields nested."""
+    def _dictionary(self, message, kinds=frozenset()):
+        """Redact a message written as ``{"role", "content"}``, or in a form that LangChain writes with its fields nested.
+
+        Its role, its type, and its class name can differ. It is taken for a reply if any of them says so, here or around it.
+        """
+        kinds = kinds | _kinds(message.get("role"), message.get("type"))
+        known = bool(kinds) and kinds <= _REPLIES and self._is_known(message)
         result = {}
         for key, item in message.items():
-            if key == "role" or key in redaction.FIXED:
+            if key == "role" or key in redaction.FIXED or known and key == "response_metadata":
                 result[key] = item
             elif key == "name":
-                if kind == "tool" or self._data(item) == item:  # An author's name that is personal data is left out.
+                if kinds == {"tool"} or self._data(item) == item:  # An author's name that is personal data is left out.
                     result[key] = item
             elif key == "data" and isinstance(item, dict):
-                result[key] = self._dictionary(item, kind)
-            elif key == "kwargs" and isinstance(item, dict):  # The kind is in the class name.
+                result[key] = self._dictionary(item, kinds)
+            elif key == "kwargs" and isinstance(item, dict):
                 path = message.get("id")
                 name = str(path[-1]) if isinstance(path, list) and path else ""
-                result[key] = self._dictionary(item, {"T": "tool", "A": "ai"}.get(name[:1], kind))
+                # LangChain reads the class name only if the fields name no role or type.
+                result[key] = self._dictionary(item, kinds | _kinds({"T": "tool", "A": "ai"}.get(name[:1], name)))
             elif key == "content":
-                result[key] = self._content(item, kind, message.get("tool_call_id"))
+                result[key] = self._content(item, known)
             elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
                 result[key] = redaction.redact_raw_calls(item, *self._settings)
             elif key == "additional_kwargs" and isinstance(item, dict):
                 result[key] = redaction.redact_message({key: item}, *self._settings).get(key, item)
             else:
                 result[key] = self._data(item)
+        if kinds & _REPLIES and not known:
+            given = result.get("response_metadata")
+            result["response_metadata"] = {**(given if isinstance(given, dict) else {}), **_ADDED}
         return result
 
-    def _message(self, message):
+    def _is_known(self, fields):
+        """Whether these are fields of a reply in the conversation. Its ID alone does not show that: all must match."""
+        if self._written is None:  # Only needed here, so other tool calls do not pay for it.
+            self._written = {}
+            for reply in self._replies:
+                written = _written(reply)
+                for content in written.get("content", ()):
+                    self._written.setdefault(content, []).append(written)
+        try:
+            given = _flat(fields)
+        except (TypeError, ValueError, RecursionError):  # It holds something that is not plain data.
+            return False
+        return any(
+            all(item in written.get(key, ()) for key, item in given)
+            for content in {item for key, item in given if key == "content"}
+            for written in self._written.get(content, ())
+        )
+
+    def _message(self, message, from_model=None):
+        if from_model is None:
+            from_model = isinstance(message, AIMessage) and (
+                any(message is reply for reply in self._replies) or self._is_known(message.model_dump(exclude_defaults=True))
+            )
         shown = message.model_dump(exclude={"artifact"})  # It stays as it is: only the content is covered.
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
-        return message.model_copy(update=redaction.redact_message(shown, *self._settings))
+        update = redaction.redact_message(shown, *self._settings, from_model=from_model, call_ids=self._call_ids)
+        # Another class may still say that it is a reply, and become one when it is written as data and read again.
+        if not from_model and (isinstance(message, AIMessage) or _kinds(shown.get("role"), shown.get("type")) & _REPLIES):
+            update["response_metadata"] = {**message.response_metadata, **_ADDED}
+        return message.model_copy(update=update)
 
-    def _content(self, value, role, tool_call_id=None):
+    def _content(self, value, from_model=False):
         """Redact content that is not in a message object yet. LangChain writes other objects in it as text later."""
         value = list(value) if isinstance(value, tuple) else value
         try:
             json.dumps(value)
         except (TypeError, ValueError, RecursionError):
             value = ToolMessage(value, tool_call_id="").model_dump()["content"]
-        message = {"role": role, "content": value, "tool_call_id": tool_call_id}
-        return redaction.redact_message(message, *self._settings)["content"]
+        return redaction.redact_content(value, *self._settings, from_model=from_model, ids=self._call_ids)
 
     def _data(self, value):
         return redaction.redact(value, *self._settings)
+
+
+def _kinds(*names):
+    """What a message says that it is. ``constructor`` only names the form that it is written in."""
+    return {name for name in names if isinstance(name, str) and name != "constructor"}
+
+
+def _written(reply):
+    """Each field of a reply, as text in every form that LangChain writes it in."""
+    writers = [lambda: dumpd(reply)["kwargs"], lambda: {"content": reply.content_blocks}]
+    writers += [partial(reply.model_dump, mode=mode, exclude_none=short) for mode in ("python", "json") for short in (False, True)]
+    writers += [
+        partial(convert_to_openai_messages, reply, text_format=text, include_id=True, pass_through_unknown_blocks=unknown)
+        for text in ("string", "block") for unknown in (True, False)
+    ]
+    written = {}
+    for write in writers:
+        try:
+            form = _flat(write())
+        except Exception:  # This form cannot hold the reply, and each raises errors of its own.
+            continue
+        for key, item in form:
+            written.setdefault(key, set()).add(item)
+    return written
+
+
+def _flat(fields):
+    """Pairs of a name and a text. LangChain moves fields that it does not expect in a dictionary to ``additional_kwargs``."""
+    extra = fields.get("additional_kwargs")
+    own = [(key, item) for key, item in fields.items() if key not in ("role", "type")]
+    if isinstance(extra, dict):
+        own = [*((key, item) for key, item in own if key != "additional_kwargs"), *extra.items()]
+    return [(key, _text(item)) for key, item in own if key != "id" or item is not None]
+
+
+def _text(value):
+    """Compared as text, so that objects cannot decide themselves what they are equal to."""
+    return json.dumps(value, sort_keys=True, default=lambda item: [type(item).__name__, str(item)])
+
+
+def _is_reply(message):
+    return isinstance(message, AIMessage) and not _ADDED.items() <= message.response_metadata.items()
 
 
 def _each(change, values):
