@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage, convert_to_openai_messages
 from langchain_core.tools import StructuredTool, ToolException
 from langgraph.errors import ParentCommand
 from langgraph.types import Command, Overwrite, Send
@@ -94,6 +94,7 @@ class _Redactor:
         calls = [call.get("id") for message in replies for call in (*message.tool_calls, *message.invalid_tool_calls)]
         # Only these are known to be IDs. A message may claim any other text as its own.
         self._call_ids = {item for item in [*calls, call_id] if isinstance(item, str)}
+        self._written = None
 
     def conversation(self):
         return [self._message(message, _is_reply(message)) for message in self._conversation]
@@ -170,9 +171,10 @@ class _Redactor:
         Its role, its type, and its class name can differ. It is taken for a reply if any of them says so, here or around it.
         """
         kinds = kinds | _kinds(message.get("role"), message.get("type"))
+        known = bool(kinds) and kinds <= _REPLIES and self._is_known(message)
         result = {}
         for key, item in message.items():
-            if key == "role" or key in redaction.FIXED:
+            if key == "role" or key in redaction.FIXED or known and key == "response_metadata":
                 result[key] = item
             elif key == "name":
                 if kinds == {"tool"} or self._data(item) == item:  # An author's name that is personal data is left out.
@@ -185,17 +187,29 @@ class _Redactor:
                 # LangChain reads the class name only if the fields name no role or type.
                 result[key] = self._dictionary(item, kinds | _kinds({"T": "tool", "A": "ai"}.get(name[:1], name)))
             elif key == "content":
-                result[key] = self._content(item)
+                result[key] = self._content(item, known)
             elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
                 result[key] = redaction.redact_raw_calls(item, *self._settings)
             elif key == "additional_kwargs" and isinstance(item, dict):
                 result[key] = redaction.redact_message({key: item}, *self._settings).get(key, item)
             else:
                 result[key] = self._data(item)
-        if kinds & _REPLIES:
-            known = result.get("response_metadata")
-            result["response_metadata"] = {**(known if isinstance(known, dict) else {}), **_ADDED}
+        if kinds & _REPLIES and not known:
+            given = result.get("response_metadata")
+            result["response_metadata"] = {**(given if isinstance(given, dict) else {}), **_ADDED}
         return result
+
+    def _is_known(self, message):
+        """Whether this is a reply in the conversation, written as data. Its ID alone does not show that: all must match."""
+        if "content" not in message:
+            return False
+        if self._written is None:  # Only needed here, so other tool calls do not pay for it.
+            self._written = [form for same in self._replies.values() for reply in same for form in _written(reply)]
+        given = {key: item for key, item in message.items() if key not in ("role", "type")}
+        try:
+            return any(all(key in reply and reply[key] == item for key, item in given.items()) for reply in self._written)
+        except (TypeError, ValueError, RecursionError):  # Objects that cannot be compared are not plain data.
+            return False
 
     def _message(self, message, from_model=None):
         if from_model is None:
@@ -209,14 +223,14 @@ class _Redactor:
             update["response_metadata"] = {**message.response_metadata, **_ADDED}
         return message.model_copy(update=update)
 
-    def _content(self, value):
+    def _content(self, value, from_model=False):
         """Redact content that is not in a message object yet. LangChain writes other objects in it as text later."""
         value = list(value) if isinstance(value, tuple) else value
         try:
             json.dumps(value)
         except (TypeError, ValueError, RecursionError):
             value = ToolMessage(value, tool_call_id="").model_dump()["content"]
-        return redaction.redact_content(value, *self._settings, ids=self._call_ids)
+        return redaction.redact_content(value, *self._settings, from_model=from_model, ids=self._call_ids)
 
     def _data(self, value):
         return redaction.redact(value, *self._settings)
@@ -225,6 +239,15 @@ class _Redactor:
 def _kinds(*names):
     """What a message says that it is. ``constructor`` only names the form that it is written in."""
     return {name for name in names if isinstance(name, str) and name != "constructor"}
+
+
+def _written(reply):
+    """A reply in the forms that LangChain writes it in. ``dumpd`` and ``message_to_dict`` nest the first ones."""
+    forms = [reply.model_dump(), reply.model_dump(exclude_none=True)]
+    try:
+        return [*forms, convert_to_openai_messages(reply)]
+    except (KeyError, TypeError, ValueError):  # It has a block that OpenAI does not know.
+        return forms
 
 
 def _is_reply(message):

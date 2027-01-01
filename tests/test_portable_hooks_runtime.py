@@ -1,6 +1,7 @@
 """The same portable logic on ``agent.profile()`` (real Temporal and PostgreSQL) and on LangChain's ``create_agent``."""
 
 import asyncio
+import copy
 import json
 import os
 import unittest
@@ -19,7 +20,16 @@ import runtime_app
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, AgentState, ClearToolUsesEdit, ContextEditingMiddleware, ModelRequest, PIIMiddleware
 from langchain_core.load import dumpd
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, messages_from_dict, messages_to_dict
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+    convert_to_openai_messages,
+    message_to_dict,
+    messages_from_dict,
+    messages_to_dict,
+)
 from langchain_core.tools import InjectedToolCallId, StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.message import add_messages
@@ -297,6 +307,45 @@ class PortableHooks(PortabilityRuntimeCase):
         handed = redactor.result(Command(update={"messages": [reply, AIMessage([thinking])]})).update["messages"]
         self.assertEqual(handed[0].content, [thinking])
         self.assertNotIn(secret, str(handed[1].content))
+
+    def test_langchain_keeps_a_reply_that_a_tool_hands_over_as_data(self):
+        secret, label = "bob@example.com", "[REDACTED_EMAIL]"
+        thinking = {"type": "thinking", "thinking": "Check " + secret, "signature": "opaque"}
+        call = {"name": "find", "args": {"q": secret}, "id": "c", "type": "tool_call"}
+        reply = AIMessage(
+            [thinking, {"type": "text", "text": secret}], id="run-1", tool_calls=[call],
+            response_metadata={"model": "m"}, usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        )
+        forms = {
+            "model_dump": reply.model_dump(),
+            "without none": reply.model_dump(exclude_none=True),
+            "JSON": json.loads(reply.model_dump_json()),
+            "dumpd": dumpd(reply),
+            "message_to_dict": message_to_dict(reply),
+            "OpenAI": convert_to_openai_messages(reply),
+            "by hand": {"role": "assistant", "content": reply.content, "tool_calls": reply.tool_calls},
+        }
+
+        def saved(message):
+            [message] = redactor.result(Command(update={"messages": [message]})).update["messages"]
+            return message.get("kwargs") or message.get("data") or message
+
+        for form, given in forms.items():
+            redactor = native._Redactor(native.RedactMiddleware()._settings, [reply])
+            with self.subTest(form=form):
+                fields = saved(given)
+                self.assertEqual(fields["content"], [thinking, {"type": "text", "text": label}])
+                self.assertNotIn("portable_hooks_source", str(fields))
+                self.assertNotIn(secret, str(fields["tool_calls"]))
+            # One different field, and it is the tool's own.
+            other_call, other_text = {**call, "id": secret}, {**thinking, "thinking": "Now " + secret}
+            for field, value in (("tool_calls", [other_call]), ("content", [other_text]), ("id", "run-2"), ("more", 1)):
+                with self.subTest(form=form, field=field):
+                    changed = copy.deepcopy(given)
+                    (changed.get("kwargs") or changed.get("data") or changed)[field] = value
+                    fields = saved(changed)
+                    self.assertNotIn(secret, str(fields["content"]))
+                    self.assertEqual(fields["response_metadata"]["portable_hooks_source"], "tool")
 
     async def test_langchain_does_not_trust_a_reply_that_an_earlier_tool_added(self):
         secret = "bob@example.com"
