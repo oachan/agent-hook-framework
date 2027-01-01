@@ -327,7 +327,7 @@ def guarded_tool(
 
     def clean(value):
         many = isinstance(value, list) and any(isinstance(item, (BaseMessage, Command)) for item in value)
-        return messages._result(value) if many or isinstance(value, (BaseMessage, Command)) else messages._content(value)
+        return messages._result(value) if many or isinstance(value, (BaseMessage, Command)) else messages._content(value, "tool")
 
     def control(error):
         """LangGraph raises these to pause or to hand over, not because the tool failed."""
