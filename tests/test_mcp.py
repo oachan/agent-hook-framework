@@ -85,6 +85,9 @@ class DiscoveryTests(McpTestCase):
         spec = agent.profile(**combine(first, await mcp_tools(self.reader, only=["lookup_order"], prefix="ro_"))).spec
         self.assertEqual([tool["name"] for tool in spec["tools"]], ["lookup_order", "get_receipt", "cancel_order", "ro_lookup_order"])
         self.assertEqual(spec["tools"][-1]["config"]["tool"], "lookup_order")
+        # Tools only, so an agent can still give its own hooks without combine().
+        self.assertEqual(set(first), {"tools"})
+        agent.profile(hooks=[], **first)
 
     async def test_names_that_models_do_not_accept_are_changed(self):
         self.server.tools.append(types.Tool(name="admin.orders.list", input_schema={"type": "object"}))

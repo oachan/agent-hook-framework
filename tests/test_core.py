@@ -311,11 +311,25 @@ class ToolHookTests(unittest.IsolatedAsyncioTestCase):
         request = ToolRequestContext({"page": 2}, **identity)
         for hook in (Refuse(), Answer()):
             self.assertEqual((await HookDispatcher([hook]).before_tool(request)).arguments, {"page": 2})
+        seen = []
+
+        class Read:
+            async def after_tool(self, context):
+                seen.append(context.arguments)
+
+        class Retype:
+            async def after_tool(self, context):
+                return replace(context, arguments={"page": 2.0})
+
         response = request.respond("old")
+        await HookDispatcher([Replace(), Read(), Observe(), Read()]).after_tool(response)
+        self.assertEqual(seen, [{"page": 2}] * 2)
+        for hook in (Forge(), Retype()):
+            with self.assertRaisesRegex(ValueError, "after_tool cannot change the arguments"):
+                await HookDispatcher([hook, Read()]).after_tool(response)
+        self.assertEqual(len(seen), 2)  # No later hook read the changed arguments.
         for hook in (Replace(), Observe()):
             self.assertEqual((await HookDispatcher([hook]).after_tool(response)).arguments, {"page": 2})
-        with self.assertRaisesRegex(ValueError, "after_tool cannot change the arguments"):
-            await HookDispatcher([Forge()]).after_tool(response)
 
     async def test_request_helpers_cover_both_schema_and_prompt_forms(self):
         request = ModelRequestContext("m", {}, (), tools=({"type": "function", "function": {"name": "a"}}, {"name": "b"}, {}))

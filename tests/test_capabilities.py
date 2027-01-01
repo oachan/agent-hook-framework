@@ -10,7 +10,7 @@ from portable_hooks import needs
 from test_skills import LIBRARY, MARKER, NAMED, ORDER, UNNAMED, model, run_native, system_text
 
 from agent_hook_framework import agent
-from agent_hook_framework.capabilities import Capability, capability, combine
+from agent_hook_framework.capabilities import PERMISSIONS, Capability, capability, combine
 from agent_hook_framework.conversation import compaction, todos
 from agent_hook_framework.skills import Skill, Skills, skills
 from profile_double import ProfileDouble
@@ -73,7 +73,9 @@ class Composition(unittest.TestCase):
         self.assertEqual(named, {"hooks": named["hooks"], "tools": named["tools"]})
         self.assertEqual(agent.profile(**named).spec, agent.profile(**dict(named)).spec)
         self.assertEqual(agent.profile(**combine(named)).spec, agent.profile(**named).spec)
-        self.assertEqual(capability("empty"), {"hooks": [], "tools": []})
+        self.assertEqual(capability("empty"), {})
+        tools_only = capability("tools", tools=[app.lookup])  # Its own hooks can be given next to it, as before.
+        self.assertEqual(len(agent.profile(hooks=[parts.Record()], **tools_only).spec["hooks"]), 1)
         self.assertEqual(deepcopy(named).name, "payment")
 
     def test_an_order_that_skips_a_check_is_refused_with_both_names(self):
@@ -93,11 +95,12 @@ class Composition(unittest.TestCase):
         agent.profile(**combine(parts.cache(["transfer"]), parts.payment()))
         agent.profile(**combine(parts.transfers(), parts.payment()))  # A check, then a rewrite for another tool.
         with self.assertRaisesRegex(agent.ProfileError, "transfers must come before cache"):
-            combine(parts.cache(name for name in ["transfer"]), parts.payment(), parts.transfers())
-        with self.assertRaisesRegex(agent.ProfileError, "applies_to must be a list"):
-            combine(parts.cache("transfer"))
-        with self.assertRaisesRegex(agent.ProfileError, "applies_to must be a list"):
-            combine(parts.cache(5))
+            combine(parts.cache(["transfer"]), parts.payment(), parts.transfers())
+        for none in ([], set()):  # Handles no tool, wherever the other hook applies.
+            combine(parts.cache(none), parts.payment(), hooks=[parts.CheckAll()])
+        for wrong in ("transfer", 5, [" "], {"pay": False}, (name for name in ["pay"])):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(agent.ProfileError, "applies_to must be a list"):
+                combine(parts.cache(wrong))
 
     def test_hooks_without_a_stage_keep_their_place(self):
         mixed = combine({"hooks": [parts.Record()]}, parts.payment(), hooks=[parts.Record()])
@@ -115,6 +118,7 @@ class Composition(unittest.TestCase):
         with self.assertRaisesRegex(agent.ProfileError, "cache is mounted twice"):
             combine(twice, twice)
         combine(parts.cache(["pay"]), parts.cache(["transfer"]))  # Other settings make another capability.
+        combine(*(capability("limits", hooks=[parts.Record(), parts.Limit("pay", limit)]) for limit in (50, 100)))
 
     def test_a_missing_permission_names_the_capability(self):
         offered = needs.ALL - {needs.REFUSE_CALL, needs.MODIFY_CALL}
@@ -123,6 +127,13 @@ class Composition(unittest.TestCase):
         ):
             combine(todos(), combine(parts.payment()), offered=offered)
         combine(todos(), parts.payment(), offered=needs.ALL)
+        self.assertEqual(PERMISSIONS, needs.ALL)
+        with self.assertRaisesRegex(agent.ProfileError, "x: needs: unknown permissions before_tool.call:refuze"):
+            capability("x", needs=["before_tool.call:refuze"])
+        with self.assertRaisesRegex(agent.ProfileError, "offered: unknown permissions"):
+            combine(offered=[*needs.ALL, "before_tool.call:refuze"])
+        with self.assertRaisesRegex(agent.ProfileError, "offered must be a list"):
+            combine(parts.payment(), offered=dict.fromkeys(needs.ALL, False))
         for build in (lambda: skills(LIBRARY), todos, compaction):
             item = build()
             self.assertLessEqual(item.needs, needs.ALL)

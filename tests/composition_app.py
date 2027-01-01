@@ -41,6 +41,12 @@ class Limit:
             raise agent.ToolError(f"At most {self.limit}")
 
 
+@agent.hook("compose.check_all", stage="check")
+@dataclass(frozen=True)
+class CheckAll:
+    async def before_tool(self, context): ...
+
+
 @agent.hook("compose.cache", stage="answer")
 @dataclass(frozen=True)
 class Cache:

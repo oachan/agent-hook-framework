@@ -4,7 +4,7 @@ import inspect
 import json
 import sys
 import typing
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, Protocol
 
@@ -211,12 +211,16 @@ def check_hook_order(hooks: Sequence[tuple[str, object]]) -> None:
             continue
         tools = getattr(item, "applies_to", None)
         if tools is not None:
-            tools = None if isinstance(tools, str) or not isinstance(tools, Iterable) else list(tools)
-            if tools is None or not all(isinstance(name, str) for name in tools):
+            # A generator would be empty the next time that the order is checked.
+            valid = isinstance(tools, (list, tuple, set, frozenset))
+            if not valid or not all(isinstance(name, str) and name.strip() for name in tools):
                 raise ProfileError(f"{owner} {type(item).__qualname__}.applies_to must be a list of tool names, or None for all")
             tools = set(tools)
         for earlier_owner, earlier, earlier_stage, earlier_tools in staged:
-            shared = tools is None or earlier_tools is None or tools & earlier_tools
+            if tools is None or earlier_tools is None:
+                shared = tools != set() and earlier_tools != set()  # An empty list handles no tool at all.
+            else:
+                shared = bool(tools & earlier_tools)
             if shared and STAGES.index(stage) < STAGES.index(earlier_stage):
                 raise ProfileError(
                     f"{owner} must come before {earlier_owner}: {type(item).__qualname__} ({stage}) has to run before "

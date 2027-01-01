@@ -36,7 +36,7 @@ Worker 中斷時，已記錄的 Tool 不會重跑，未完成的模型步驟約 
 | `before_model` | 結構化訊息、system message、tool schema、模型參數、模型識別與能力 |
 | `after_model` | 模型回應、tool calls、usage、provider metadata，以及可取得時的拒絕與錯誤資訊 |
 | `before_tool` | Tool 名稱、參數、`tool_call_id`、`invocation_id` |
-| `after_tool` | Tool 結果、結果 metadata、Tool 實際收到的參數（唯讀）、`tool_call_id`、`invocation_id` |
+| `after_tool` | Tool 結果、結果 metadata、呼叫參數（唯讀，Hook 改寫後、型別轉換前）、`tool_call_id`、`invocation_id` |
 
 欄位定義見 [`contexts.py`](../src/agent_hook_framework/core/contexts.py)。
 
