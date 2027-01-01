@@ -4,7 +4,7 @@ import inspect
 import json
 import sys
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, Protocol
 
@@ -12,6 +12,8 @@ from ..core import ToolContext
 from ..errors import ProfileError
 
 HOOK_POINTS = ("before_model", "after_model", "before_tool", "after_tool")
+# What a hook does in before_tool, in the order that keeps one hook from bypassing another.
+STAGES = ("rewrite", "check", "answer")
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,11 +106,18 @@ def _mentions_context(annotation: Any) -> bool:
     return annotation is ToolContext or any(_mentions_context(item) for item in typing.get_args(annotation))
 
 
-def hook(name: str, *, version: int = 1) -> Callable[[type], type]:
-    """Register a frozen dataclass under a stable name. Its fields are the settings sent to the Worker."""
+def hook(name: str, *, version: int = 1, stage: str | None = None) -> Callable[[type], type]:
+    """Register a frozen dataclass under a stable name. Its fields are the settings sent to the Worker.
+
+    ``stage`` says what ``before_tool`` does: ``"rewrite"`` changes arguments, ``"check"`` may refuse the call, and
+    ``"answer"`` may respond in place of the tool. Hooks mounted in an order that bypasses a check are then refused. A
+    hook may limit this to some tools with an ``applies_to`` attribute or property that lists their names.
+    """
     _check_name("Hook", name)
     if type(version) is not int or version < 1:
         raise ProfileError(f"Hook {name!r} version must be a positive integer")
+    if stage is not None and stage not in STAGES:
+        raise ProfileError(f"Hook {name!r} stage must be one of {', '.join(STAGES)}")
 
     def register(cls: type) -> type:
         if not isinstance(cls, type):
@@ -120,11 +129,14 @@ def hook(name: str, *, version: int = 1) -> Callable[[type], type]:
         for point in points:
             if not inspect.iscoroutinefunction(getattr(cls, point)):
                 raise ProfileError(f"Hook {name!r}: {point} must be an async method")
+        if stage is not None and "before_tool" not in points:
+            raise ProfileError(f"Hook {name!r} has a stage but no before_tool")
         existing = HOOKS.get((name, version))
         if existing is not None and not _same_origin(existing, cls):
             raise ProfileError(f"Hook {name}@{version} is already registered by {existing.__module__}.{existing.__qualname__}")
         HOOKS[name, version] = cls
         cls.__agent_hook__ = (name, version)
+        cls.__agent_stage__ = stage
         return cls
 
     return register
@@ -185,6 +197,45 @@ def model(name: str) -> Callable:
         return factory
 
     return register
+
+
+def check_hook_order(hooks: Sequence[tuple[str, object]]) -> None:
+    """Refuse an order in which a call could skip a check, or change after it. ``hooks`` holds pairs of owner and hook.
+
+    Only hooks with a ``stage`` can be judged, and only pairs that handle the same tool matter.
+    """
+    staged = []
+    for owner, item in hooks:
+        stage = type(item).__dict__.get("__agent_stage__")
+        if stage is None:
+            continue
+        tools = getattr(item, "applies_to", None)
+        if tools is not None:
+            # A generator would be empty the next time that the order is checked.
+            valid = isinstance(tools, (list, tuple, set, frozenset))
+            if not valid or not all(isinstance(name, str) and name.strip() for name in tools):
+                raise ProfileError(f"{owner} {type(item).__qualname__}.applies_to must be a list of tool names, or None for all")
+            tools = set(tools)
+        for earlier_owner, earlier, earlier_stage, earlier_tools in staged:
+            if tools is None or earlier_tools is None:
+                shared = tools != set() and earlier_tools != set()  # An empty list handles no tool at all.
+            else:
+                shared = bool(tools & earlier_tools)
+            if shared and STAGES.index(stage) < STAGES.index(earlier_stage):
+                raise ProfileError(
+                    f"{owner} must come before {earlier_owner}: {type(item).__qualname__} ({stage}) has to run before "
+                    f"{type(earlier).__qualname__} ({earlier_stage}). The order in before_tool is {', '.join(STAGES)}"
+                )
+        staged.append((owner, item, stage, tools))
+
+
+def tool_name(item: object) -> str | None:
+    """Return the name that the model will see, or None for something that is not a registered tool."""
+    if isinstance(item, str):
+        return item
+    if isinstance(item, ExternalTool):
+        return item.name
+    return getattr(item, "__agent_tool__", None) if inspect.isfunction(item) else type(item).__dict__.get("__agent_tool__")
 
 
 def hook_reference(instance: object, position: int) -> dict[str, Any]:

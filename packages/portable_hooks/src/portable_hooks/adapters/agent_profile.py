@@ -79,7 +79,7 @@ class ClearResultsHook:
         ))
 
 
-@agent.hook("portable.tool_rules")
+@agent.hook("portable.tool_rules", stage="check")
 @dataclass(frozen=True)
 class ToolRulesHook:
     """Refuse calls that break a rule. Put it after any hook that changes arguments."""
@@ -89,6 +89,10 @@ class ToolRulesHook:
     def __post_init__(self) -> None:
         tool_rules.check_settings(self.rules)
         needs.require("Tool rules", needs.TOOL_RULES, OFFERED)
+
+    @property
+    def applies_to(self) -> list[str]:
+        return [rule["tool"] for rule in self.rules]
 
     async def before_tool(self, request):
         if reason := tool_rules.check_tool_call(request.tool_name, request.arguments, self.rules):
@@ -110,7 +114,7 @@ class PromptHook:
         system = request.system_message or {"type": "system", "data": {"content": ""}}
         content = prompt.compose_prompt(
             system["data"]["content"], self.sections, model=request.model,
-            tools=[schema.get("function", schema).get("name") for schema in request.tools],
+            tools=request.tool_names,
             tool_results=sum(message["type"] == "tool" for message in request.messages),
         )
         if not content:

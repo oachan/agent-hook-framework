@@ -139,7 +139,7 @@ class DeepAgentsHooks(AgentMiddleware):
 
     async def _tool_result(self, context: ToolRequestContext, message: ToolMessage) -> ToolMessage:
         response = await self._dispatcher.after_tool(ToolResponseContext(
-            message.content, tool_name=context.tool_name, tool_call_id=context.tool_call_id,
+            message.content, arguments=context.arguments, tool_name=context.tool_name, tool_call_id=context.tool_call_id,
             invocation_id=context.invocation_id, agent_id=context.agent_id, model=context.model,
             result_metadata={"status": message.status, "artifact": message.artifact},
         ))

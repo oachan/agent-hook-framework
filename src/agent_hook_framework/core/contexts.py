@@ -1,6 +1,6 @@
 """Typed contexts for model and tool calls."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 
@@ -44,6 +44,25 @@ class ModelRequestContext(ModelCallContext):
     provider_extensions: dict[str, Any] | None = None
     session_id: str | None = field(default=None, kw_only=True)
 
+    @property
+    def tool_names(self) -> tuple[str, ...]:
+        """The names of the tools that this request offers to the model."""
+        names = (schema["function"].get("name") if isinstance(schema.get("function"), dict) else schema.get("name")
+                 for schema in self.tools)
+        return tuple(name for name in names if name)
+
+    def append_system_text(self, text: str) -> "ModelRequestContext":
+        """Return a copy whose system message ends with ``text`` as its own paragraph."""
+        message = self.system_message
+        if message is None:
+            return replace(self, system_message={"type": "system", "data": {"content": text}})
+        content = message["data"]["content"]
+        if isinstance(content, str):
+            content = f"{content}\n\n{text}" if content else text
+        else:
+            content = [*content, {"type": "text", "text": f"\n\n{text}"}]
+        return replace(self, system_message={**message, "data": {**message["data"], "content": content}})
+
     def _identity(self) -> tuple[str | None, ...]:
         return self.execution_id, self.agent_id, self.invocation_id, self.run_id, self.session_id
 
@@ -83,6 +102,7 @@ class ToolRequestContext(ToolCallContext):
         return ToolResponseContext(
             result, {"status": "success"}, tool_name=self.tool_name, tool_call_id=self.tool_call_id, model=self.model,
             execution_id=self.execution_id, agent_id=self.agent_id, invocation_id=self.invocation_id, run_id=self.run_id,
+            arguments=self.arguments,
         )
 
 
@@ -90,3 +110,6 @@ class ToolRequestContext(ToolCallContext):
 class ToolResponseContext(ToolCallContext):
     result: Any
     result_metadata: dict[str, Any] | None = None
+    # The arguments of the call after every before_tool hook. They are not yet converted to the types of the tool, and
+    # the tool's defaults are not filled in. Hooks can read them but not change them.
+    arguments: dict[str, Any] | None = field(default=None, kw_only=True)

@@ -34,7 +34,7 @@ except ModuleNotFoundError as exc:
         raise
     raise ModuleNotFoundError("Install agent-hook-framework[mcp] to use MCP servers", name="mcp") from exc
 
-from .capabilities import Capability
+from .capabilities import Capability, capability
 from .errors import CapabilityUnavailable, ProfileError, ToolError, ToolNotRun
 from .runtime.registry import SOURCES, ExternalTool
 from .runtime.workflow import STEP_TIMEOUT
@@ -114,7 +114,7 @@ async def mcp_tools(
             raise ProfileError(
                 f"MCP server {server!r}: {label} names {', '.join(missing)}; available: {', '.join(known) or 'none'}"
             )
-    return {"tools": [
+    return capability(f"mcp:{server}", needs=["agent.tools:register"], tools=[
         ExternalTool(
             # Model providers accept fewer characters in a tool name than MCP does.
             name=re.sub(r"[^a-zA-Z0-9_-]", "_", prefix + tool.name),
@@ -125,7 +125,7 @@ async def mcp_tools(
             idempotent=tool.name in repeatable,
         )
         for tool in selected
-    ]}
+    ])
 
 
 def _client(server: str, protocol: str | None = None) -> Client:

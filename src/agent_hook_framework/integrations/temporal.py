@@ -97,6 +97,7 @@ class ActivityHooks:
                 agent_id=prepared.agent_id,
                 tool_name=prepared.tool_name,
                 tool_call_id=prepared.tool_call_id,
+                arguments=prepared.arguments,
                 model=prepared.model,
                 run_id=prepared.run_id,
                 **identity,
