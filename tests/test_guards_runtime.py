@@ -163,6 +163,9 @@ class Guards(PortabilityRuntimeCase):
             # LangChain writes these lists as text, with every field.
             ([ToolMessage("ok", tool_call_id="call-1"), {"role": "user", "id": "bob@example.com", "content": "ok"}], None),
             ([ToolMessage("ok", tool_call_id="call-1"), HumanMessage("ok", id="bob@example.com")], None),
+            ([{"error": ValueError("bob@example.com")}], None),
+            ([ToolMessage("ok", tool_call_id="call-1"), {"error": [ValueError("bob@example.com"), b"bob@example.com"]}], None),
+            ({"errors": [b"bob@example.com"]}, None),
             ([{"type": "text", "text": "bob@example.com"}, image], [{"type": "text", "text": "[REDACTED_EMAIL]"}, image]),
         ):
             def contact():
@@ -213,6 +216,7 @@ class Guards(PortabilityRuntimeCase):
     async def test_an_error_with_personal_data_is_retried_like_any_other(self):
         for raised, options, runs in (
             (ModelInvalidRequestError, {}, 1), (TimeoutError, {"retry_on": (TimeoutError,)}, 2), (ValueError, {"retry_on": (TimeoutError,)}, 1),
+            (TimeoutError, {"retry_on": lambda error: "already processed" not in str(error)}, 1),
             (TimeoutError, {"retry_on": lambda error: type(error) is not TimeoutError}, 1),
             (ConnectionError, {"retry_on": lambda error: error.codes != (503,)}, 1),
             (ConnectionError, {"retry_on": lambda error: getattr(error, "code", 0) == 503}, 2),
@@ -220,21 +224,24 @@ class Guards(PortabilityRuntimeCase):
             def fail():
                 """Fail."""
                 app.RAN.append(1)
-                error = raised("cannot reach bob@example.com")
+                error = raised(message)
+                error.details = "cannot reach bob@example.com"
                 error.code, error.codes = 503, (503,)
                 raise error
 
-            for tool in (StructuredTool.from_function(fail), native.guarded_tool(fail, "fail")):
-                with self.subTest(raised=raised.__name__, guarded=tool.handle_tool_error):
-                    app.RAN.clear()
-                    assistant = create_agent(runtime_app.ScriptModel(), tools=[tool], middleware=[
-                        ToolRetryMiddleware(max_retries=1, initial_delay=0, jitter=False, on_failure="continue", **options)])
-                    try:
-                        state = str(await assistant.ainvoke({"messages": [HumanMessage(self.new_script("fail", {}))]}))
-                    except raised as error:
-                        state = str(error)
-                    self.assertEqual(len(app.RAN), runs)
-                    self.assertEqual("bob@example.com" in state, not tool.handle_tool_error)
+            guarded = native.guarded_tool(fail, "fail")
+            for message in ("already processed", "already processed for bob@example.com"):
+                for tool in (StructuredTool.from_function(fail), guarded):
+                    with self.subTest(raised=raised.__name__, message=message, guarded=tool is guarded):
+                        app.RAN.clear()
+                        assistant = create_agent(runtime_app.ScriptModel(), tools=[tool], middleware=[
+                            ToolRetryMiddleware(max_retries=1, initial_delay=0, jitter=False, on_failure="continue", **options)])
+                        try:
+                            state = str(await assistant.ainvoke({"messages": [HumanMessage(self.new_script("fail", {}))]}))
+                        except raised as error:
+                            state = str(error)
+                        self.assertEqual(len(app.RAN), runs)
+                        self.assertEqual("bob@example.com" in state, "bob" in message and tool is not guarded)
 
     def test_later_changes_to_the_settings_have_no_effect(self):
         for build in (

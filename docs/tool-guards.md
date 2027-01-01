@@ -42,9 +42,11 @@ assistant = create_agent(model, tools=[pay_tool])
 ## 行為
 
 - 檢查的是 Tool 真正收到的參數，包含 Hook 改寫後的值與函式的預設值。違反規則時，函式不會執行，模型收到原因。
-- 遮蔽涵蓋回傳值與錯誤。錯誤含個資時會換成遮蔽後的複本，包括訊息、參數、附註、純資料的屬性，以及它引發、包含或放在參數與屬性裡的其他錯誤。複本不附原本的 traceback，因為裡面的變數仍有原文。沒有個資的錯誤保持原樣。
-- 複本與原本的錯誤類型相同，沒有個資的參數與屬性也保持原本的型別和內容，所以依這些資料判斷的重試次數不變。重試條件若看的是個資原文、traceback 或錯誤是否為同一個物件，結果可能改變。
-- 錯誤類別若從物件產生訊息（例如直接顯示 HTTP 回應），複本會改用同名的子類別，`isinstance` 仍成立，但 `type(error) is ...` 不成立。有些類別無法產生複本，例如 Pydantic 的 `ValidationError`。這時若含個資，`agent.ToolError`、`ToolNotRun` 與 `ToolException` 會換成同類的錯誤，其他則變成 `ToolCrashed`，訊息寫出原本的類型名稱與遮蔽後的內容。它仍屬於 Python 內建的上層類型（例如 `ValueError`），但依原本類別或屬性判斷的重試可能改變。
+- 遮蔽涵蓋回傳值與錯誤。錯誤只改寫含個資的部分，包括訊息、參數、附註、純資料的屬性，以及它引用的其他錯誤，並移除 traceback，因為裡面的變數仍有原文。整個錯誤都沒有個資時，不做任何修改。
+- 改寫後仍是同一個錯誤物件，類型與沒有個資的內容都不變，所以重試次數不變。重試條件若看的是個資原文或 traceback，結果可能改變。Tool 若另外留著這個物件，看到的也是改寫後的內容。
+- 有兩種類別會換掉類型：
+  - 從物件產生訊息的類別（例如直接顯示 HTTP 回應），改用同名的子類別。`isinstance` 仍成立，但 `type(error) is ...` 不成立。
+  - 不允許改寫的類別（例如 Pydantic 的 `ValidationError`），含個資時換成 `ToolCrashed`，並仍屬於 Python 內建的上層類型，例如 `ValueError`。`agent.ToolError`、`ToolNotRun` 與 `ToolException` 則維持同類。依原本類別或屬性判斷的重試可能改變。
 - 建立後再修改傳入的 `rules`、`kinds` 或 `patterns`，不會影響已建立的 Tool。
 - 名稱沒有對應的規則、規則的參數不存在、裝飾器順序錯誤，或 Tool 以 `yield` 逐筆回傳時，載入時就會報錯。
 
@@ -85,12 +87,14 @@ LangChain 從 `portable_hooks.adapters.langchain` 匯入同名函式，放進 `c
 - 只保護有加上這層的 Tool，管不到平台內建工具。
 - 不遮蔽使用者輸入、模型的回覆，以及模型寫進呼叫的參數。這些內容會照原樣保存，要改寫它們仍需要 Hook。
 - 參數型別不符等執行前的錯誤由框架產生，不經過這層。
-- 錯誤的屬性是物件時（例如 HTTP 回應），物件會原樣保留，讓重試規則讀取，內容不檢查。Tool 自行寫出的日誌也不檢查。
+- 錯誤裡含個資的 tuple 會變成清單，含有物件的容器可能變成文字。自我參照的清單或巢狀過深的錯誤，即使沒有個資也會換成 `ToolCrashed`。
+- 錯誤的屬性是物件時（例如 HTTP 回應），物件會原樣保留，讓重試規則讀取，內容不檢查。錯誤類別若保留了資料卻不顯示在訊息、參數或屬性裡，也檢查不到，只有 Pydantic 的錯誤會另外檢查。Tool 自行寫出的日誌同樣不檢查。
 - 在 `except` 區塊裡呼叫 Tool 時，Python 會把呼叫端正在處理的錯誤接到 Tool 的錯誤後面。那個錯誤不屬於 Tool，不會遮蔽。
 - LangGraph 的 `interrupt()` 會把內容原樣交給接收者，不遮蔽。
 - 個資格式與遮蔽範圍的限制和 [`RedactHook`](portable-hooks.md#行為與限制) 相同。
+- LangChain 只遮蔽訊息正文。`artifact`、附加欄位與 `Command` 更新的其他狀態欄位都保持原樣。
 - LangChain 的 `guarded_tool()` 只接受函式，不接受已經建立的 Tool。
-- LangChain 的 `guarded_tool()` 看不到對話，所以 Tool 交回的模型回覆一律遮蔽，並標成不是模型寫的。推理內容若含個資，改寫後簽章可能失效。需要原樣交回對話中既有的回覆時，改用 `RedactMiddleware`。
+- LangChain 的 `guarded_tool()` 看不到對話，所以 Tool 交回的模型回覆一律遮蔽。推理內容若含個資，改寫後簽章可能失效。需要原樣交回對話中既有的回覆時，改用 `RedactMiddleware`。
 - 少見的遮蔽問題列在 [#43](https://github.com/oachan/agent-hook-framework/issues/43)。
 
 與 `ToolRulesHook` 的差異：Hook 看到模型原本寫的參數，沒有提供或型別不對就拒絕。Tool 內的檢查看到框架轉換型別並補上預設值之後的參數，值符合規則就會執行。例如 `amount: int` 收到 `"50"` 時，只用 Tool 內的檢查會執行，同時掛上 `ToolRulesHook` 則會拒絕。

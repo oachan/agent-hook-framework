@@ -2,7 +2,9 @@
 
 import asyncio
 import collections
+import dataclasses
 import sys
+import time
 import traceback
 import unittest
 from pathlib import Path
@@ -188,7 +190,8 @@ class Results(unittest.TestCase):
 
         def nested():
             error = RuntimeError({"batch": [ValueError(mail)]})
-            error.details, error.__dict__[mail] = (ValueError(mail), {("tenant", mail): {KeyError(mail)}}), 42
+            error.details, error.__dict__[mail] = (ValueError(mail),), 42
+            error.keys = {("tenant", mail): 1, KeyError(mail): 2}
             raise error
 
         def with_object():
@@ -238,9 +241,48 @@ class Results(unittest.TestCase):
         self.assertIs(type(error), ValueError)
         self.assertEqual(vars(error), kept)
         self.assertEqual([type(value) for value in vars(error).values()], [type(value) for value in kept.values()])
-        self.assertEqual(error.args, ("[REDACTED_EMAIL]", (1, 2), ("[REDACTED_EMAIL]", (3,))))
+        self.assertEqual(error.args, ("[REDACTED_EMAIL]", (1, 2), ["[REDACTED_EMAIL]", [3]]))
 
-    def test_a_class_that_cannot_be_copied(self):
+    def test_a_message_without_personal_data_stays(self):
+        for kind in (ValueError, TimeoutError, ConnectionError, FileNotFoundError, KeyError):
+            for arguments in (("already processed",), (2, "already processed"), ()):
+                def fail():
+                    error = kind(*arguments)
+                    error.details = "bob@example.com"
+                    raise error
+
+                with self.subTest(kind=kind, arguments=arguments), self.assertRaises(kind) as caught:
+                    wrap(fail)()
+                self.assertEqual(str(caught.exception), str(kind(*arguments)))
+                self.assertEqual(caught.exception.details, "[REDACTED_EMAIL]")
+
+    def test_an_error_that_the_caller_is_handling_is_left_alone(self):
+        def fail():
+            raise TimeoutError("amy@example.com")
+
+        try:
+            raise ValueError("bob@example.com")
+        except ValueError as outer:
+            with self.assertRaises(TimeoutError) as caught:
+                wrap(fail)()
+            self.assertEqual((str(outer), str(caught.exception)), ("bob@example.com", "[REDACTED_EMAIL]"))
+            self.assertIsNotNone(outer.__traceback__)
+
+    def test_a_frozen_class(self):
+        @dataclasses.dataclass(frozen=True)
+        class Frozen(Exception):
+            code: int
+            to: str = ""
+
+        for to, expected in (("", ""), ("bob@example.com", "[REDACTED_EMAIL]")):
+            def fail():
+                raise Frozen(503, to)
+
+            with self.assertRaises(Frozen) as caught:
+                wrap(fail)()
+            self.assertEqual((caught.exception.code, caught.exception.to), (503, expected))
+
+    def test_a_class_that_cannot_be_changed(self):
         def invalid(value):
             return lambda: pydantic.TypeAdapter(int).validate_python(value)
 
@@ -257,12 +299,45 @@ class Results(unittest.TestCase):
         with self.assertRaisesRegex(failures.ToolCrashed, r"(?s)^ValidationError: .*\[REDACTED_EMAIL\]") as caught:
             wrap(invalid("bob@example.com"))()
         self.assertIsInstance(caught.exception, ValueError)
-        for value, cause in (("x", pydantic.ValidationError), ("bob@example.com", failures.ToolCrashed)):
+        # Its message leaves out the middle of a long value.
+        long = "a " * 50 + "bob@example.com" + " b" * 50
+        with self.assertRaises(failures.ToolCrashed):
+            wrap(invalid(long))()
+        for value, cause in (
+            ("x", pydantic.ValidationError), ("bob@example.com", failures.ToolCrashed), (long, failures.ToolCrashed),
+        ):
             with self.assertRaises(TimeoutError) as caught:
                 wrap(chained(value))()
             self.assertIs(type(caught.exception), TimeoutError)
             self.assertIsInstance(caught.exception.__cause__, cause)
             self.assertNotIn("bob@example.com", str(caught.exception.__cause__))
+
+    def test_no_traceback_is_left_behind_a_redacted_error(self):
+        def fail():
+            to = "bob@example.com"
+            try:
+                int("x")
+            except ValueError as exc:
+                raise TimeoutError(to) from exc
+
+        with self.assertRaises(TimeoutError) as caught:
+            wrap(fail)()
+        self.assertIsNone(caught.exception.__cause__.__traceback__)
+        frames = [frame.f_code.co_name for frame, _ in traceback.walk_tb(caught.exception.__traceback__)]
+        self.assertNotIn("fail", frames)
+
+    def test_an_error_that_is_nested_too_deeply(self):
+        def fail():
+            error = ValueError("bob@example.com")
+            for _ in range(1000):
+                error = ExceptionGroup("failed", [error])
+            raise error
+
+        started = time.perf_counter()
+        with self.assertRaises(failures.ToolCrashed) as caught:
+            wrap(fail)()
+        self.assertLess(time.perf_counter() - started, 5)
+        self.assertNotIn("bob@example.com", str(caught.exception))
 
     def test_other_errors_stay_the_same_object(self):
         for error in (KeyError("missing"), OSError(2, "No such file", "a"), RuntimeError(object(), (1, 2)), Paused("bob@example.com")):

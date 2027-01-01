@@ -442,7 +442,13 @@ def guarded_tool(
         kept = all(isinstance(item, ToolOutputMixin) for item in items)
         # A tool alone does not see the conversation, so no message that it returns counts as the model's.
         redactor = _Redactor(settings)
-        return redactor.result(value) if kept else redactor._content(value)
+        if kept:
+            return redactor.result(value)
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError, RecursionError):
+            value = str(value)  # As LangChain does, so that the objects in it are covered.
+        return redactor._content(value)
 
     def control(error):
         """LangGraph raises these to pause or to hand over, not because the tool failed."""

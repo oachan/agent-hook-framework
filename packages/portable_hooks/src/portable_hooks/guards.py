@@ -6,6 +6,7 @@ This protects only the tools that are wrapped, not those that the platform bring
 import copy
 import functools
 import inspect
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -67,13 +68,11 @@ def wrap(
             if reason := tool_rules.check_tool_call(name, given, rules):
                 raise refusal(hide(reason))
 
-    def failure(error: Exception) -> Exception | None:
-        """Return the error to raise instead, or None to keep it with its traceback."""
+    def failure(error: Exception, outer: BaseException | None) -> Exception | None:
+        """Return the redacted error, or None to keep it as it is."""
         if not hides or control(error):
             return None
-        changed = failures.redact_error(error, hide, clean)
-        if changed is error:
-            return None
+        changed = failures.redact_error(error, hide, clean, outer=outer)
         kind = next((kind for kind in keep if isinstance(error, kind)), None)
         return kind(str(changed)) if kind and not isinstance(changed, kind) else changed
 
@@ -83,22 +82,24 @@ def wrap(
     if inspect.iscoroutinefunction(function):
         @functools.wraps(function)
         async def guarded(*args, **kwargs):
+            outer = sys.exception()
             try:
                 check(args, kwargs)
                 return result(await function(*args, **kwargs))
             except Exception as exc:
-                if (error := failure(exc)) is None:
+                if (error := failure(exc, outer)) is None:
                     raise
             # Raised outside the except block, so that the original is not attached to it.
             raise error
     else:
         @functools.wraps(function)
         def guarded(*args, **kwargs):
+            outer = sys.exception()
             try:
                 check(args, kwargs)
                 return result(function(*args, **kwargs))
             except Exception as exc:
-                if (error := failure(exc)) is None:
+                if (error := failure(exc, outer)) is None:
                     raise
             raise error
     return guarded
