@@ -662,6 +662,9 @@ def _found_in(text: str, matches: set[str]) -> set[str]:
         if len(group) >= 20:
             wanted = {match[:length] for match in group}
             shown = {part for start in range(len(text) - length + 1) if (part := text[start:start + length]) in wanted}
+            if length < 32:
+                found |= shown
+                continue
             group = [match for match in group if match[:length] in shown]
         found.update(match for match in group if match in text)
     return found

@@ -297,6 +297,7 @@ class Redaction(unittest.TestCase):
         logged = "".join(f"EMP-{number} " for number in range(20000))
         started = time.perf_counter()
         self.assertNotIn("EMP-", redact(f'log {{"m":"{logged}"}}', patterns={"emp": r"EMP-\d+"}))
+        redact(f'log {{"m":"{logged} {logged.replace("EMP", "xEMP")}"}}', patterns={"emp": r"\bEMP-\d+"})
         self.assertLess(time.perf_counter() - started, 3)
         tokens = " ".join(f"TOK-{number:03}" + "a" * 5000 for number in range(25))
         written = f'log {{"m":"{tokens} {" ".join(map(str, range(40000)))}"}}'
