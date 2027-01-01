@@ -86,6 +86,18 @@ class Guards(PortabilityRuntimeCase):
                     self.assertEqual(on_profile[1:], (status, ran))
                     self.assertNotIn("cached report", on_profile[0])
 
+    async def test_fields_named_like_those_of_a_provider_are_redacted_too(self):
+        plain = native.guarded_tool(app.lookup, "guarded_lookup")
+        for form in app.LOOKUPS:
+            with self.subTest(form=form):
+                arguments = {"form": form}
+                alone = await self.on_profile("guarded_lookup", arguments, app.guarded_lookup)
+                self.assertEqual(alone, await self.on_profile("guarded_lookup", arguments, app.guarded_lookup, [ours.RedactHook()]))
+                for content, status, _ in (alone, await self.on_langchain("guarded_lookup", arguments, plain)):
+                    self.assertEqual((status, "example.com" in str(content)), ("success", False))
+                    self.assertIn("[REDACTED_EMAIL]", str(content))
+                    self.assertIn("data", str(content))
+
     async def test_a_hook_that_changes_arguments_after_the_check_cannot_pass_the_tool(self):
         rules = [{**app.RULES[0]}]
         hooks = [ours.ToolRulesHook(rules), portable_hooks_app.RaiseAmount(500)]

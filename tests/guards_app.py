@@ -1,5 +1,6 @@
 """Tools that protect themselves, shared by ``agent.profile()`` and LangChain."""
 
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,18 @@ RULES = [
     {"tool": "guarded_report", "argument": "amount", "max": 100},
 ]
 
+_RECORD = {"signature": {"bob@example.com": "bob@example.com"}, "id": "bob@example.com", "call_id": ["bob@example.com"], "keep": "data"}
+LOOKUPS = {
+    "record": _RECORD, "records": [_RECORD], "json": json.dumps([_RECORD]),
+    "typed": [{"type": "phone_call", **_RECORD}], "nested": [{"type": "json", "content": [_RECORD]}],
+    "split": [{"type": "text", "text": "keep data bob@"}, {"type": "text", "text": "example.com"}],
+}
+
+
+def lookup(form: str) -> Any:
+    """Find a contact, whose fields have names that a model provider also uses."""
+    return LOOKUPS[form]
+
 
 def pay(amount: Any = 500, fail: str = "") -> dict:
     """Pay an amount."""
@@ -37,6 +50,7 @@ def report(amount: int) -> str:
 
 
 guarded_pay = agent.tool("guarded_pay")(guard("guarded_pay", rules=RULES)(pay))
+guarded_lookup = agent.tool("guarded_lookup")(guard("guarded_lookup")(lookup))
 guarded_report = agent.tool("guarded_report", idempotent=True)(guard("guarded_report", rules=RULES)(report))
 
 
