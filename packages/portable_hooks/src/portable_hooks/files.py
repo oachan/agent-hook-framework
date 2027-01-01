@@ -3,7 +3,8 @@
 import re
 from zlib import crc32
 
-_PDF = re.compile(rb"%PDF-\d\.\d.*startxref\s+\d+\s+%%EOF\s*\Z", re.DOTALL)
+_PDF_END = re.compile(rb"startxref\s+(\d{1,12})\s+%%EOF\s*\Z")
+_PDF_TABLE = re.compile(rb"\s*(?:xref\s|\d+ \d+ obj)")
 
 
 def is_file(data: bytes) -> bool:
@@ -46,10 +47,14 @@ def _png(data: bytes) -> bool:
 
 
 def _jpeg(data: bytes) -> bool:
-    position = 2
-    while data[position] == 0xFF and data[position + 1] != 0xDA:  # The picture starts after its tables.
+    position, framed = 2, False
+    while data[position] == 0xFF and data[position + 1] != 0xDA:  # The picture starts after its tables and its frame.
+        framed = framed or data[position + 1] in range(0xC0, 0xD0) and data[position + 1] not in (0xC4, 0xC8, 0xCC)
         position += 2 + _number(data, position + 2, 2)
-    return data[position] == 0xFF and data.rstrip(b"\0\r\n").endswith(b"\xff\xd9")
+    return (
+        framed and data[position] == 0xFF and _number(data, position + 2, 2) == 6 + 2 * data[position + 4]
+        and data.rstrip(b"\0\r\n").endswith(b"\xff\xd9")
+    )
 
 
 def _gif(data: bytes) -> bool:
@@ -73,7 +78,21 @@ def _gif(data: bytes) -> bool:
 
 
 def _riff(data: bytes) -> bool:
-    return data[8:12] in (b"WAVE", b"WEBP") and _number(data, 4, order="little") + 8 in (len(data), len(data) + 1, len(data) - 1)
+    position, names = 12, []
+    while position < len(data):
+        names.append(data[position:position + 4])
+        size = _number(data, position + 4, order="little")
+        position += 8 + size + size % 2
+    if position - len(data) not in (0, 1):  # The last byte only fills up, and may be missing.
+        return False
+    return data[8:12] == b"WEBP" and names[0] in (b"VP8 ", b"VP8L", b"VP8X") or (
+        data[8:12] == b"WAVE" and b"fmt " in names and b"data" in names
+    )
+
+
+def _pdf(data: bytes) -> bool:
+    end = _PDF_END.search(data, max(0, len(data) - 100))
+    return end is not None and _PDF_TABLE.match(data, int(end[1])) is not None
 
 
 def _zip(data: bytes) -> bool:
@@ -108,6 +127,6 @@ def _mp4(data: bytes) -> bool:
 
 
 _KINDS = (
-    (b"\x89PNG\r\n\x1a\n", _png), (b"\xff\xd8\xff", _jpeg), (b"GIF8", _gif), (b"RIFF", _riff), (b"%PDF-", _PDF.match),
+    (b"\x89PNG\r\n\x1a\n", _png), (b"\xff\xd8\xff", _jpeg), (b"GIF8", _gif), (b"RIFF", _riff), (b"%PDF-", _pdf),
     (b"PK\x03\x04", _zip), (b"OggS", _ogg),
 )

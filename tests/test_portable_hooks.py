@@ -25,10 +25,11 @@ def chunk(name, data):
 
 FILES = {
     "png": b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", bytes(13)) + chunk(b"IDAT", b"\0" + PHONE) + chunk(b"IEND", b""),
-    "jpeg": b"\xff\xd8\xff\xe0\0\3\0\xff\xda\0\2\0" + PHONE + b"\xff\xd9",
+    "jpeg": b"\xff\xd8\xff\xc0\0\4\0\0\xff\xda\0\x08\1\0\0\0\0\0" + PHONE + b"\xff\xd9",
     "gif": b"GIF89a" + bytes(7) + b"!\xfe\x11\0\0" + PHONE + b"\0;",
-    "wav": b"RIFF" + struct.pack("<I", 19) + b"WAVE" + PHONE,
-    "pdf": b"%PDF-1.7\n%aa" + PHONE + b"\nstartxref\n9\n%%EOF\n",
+    "wav": b"RIFF\0\0\0\0WAVEfmt \2\0\0\0\0\0data\x12\0\0\0\0\0\0" + PHONE,
+    "webp": b"RIFF\0\0\0\0WEBPVP8 \x10\0\0\0\0" + PHONE,
+    "pdf": b"%PDF-1.7\n%aa" + PHONE + b"\nxref\nstartxref\n28\n%%EOF\n",
     "ogg": b"OggS\0\2" + bytes(20) + b"\1\x11\0\0" + PHONE,
     "mp4": b"\0\0\0\x0cftypisom\0\0\0\x18mdat\0" + PHONE,
 }
@@ -386,6 +387,9 @@ class Redaction(unittest.TestCase):
             {"type": "file", "data": "iVBORw0KGgowMDAwSUhEUnh4-0912345678-report"},
             {"type": "file", "data": "R0lGODlhAQABAAAAADs7-0912345678-report"},
             {"type": "file", "data": "iVBORw0KGgoAAAAASUVORK5CYII7-0912345678-report"},
+            {"type": "file", "data": "_9j_2gAA-0912345678-report-to-Bob-xx_9k"},
+            {"type": "file", "data": "UklGRhkAAABXRUJQ-0912345678-report-to-Bob-xx"},
+            {"type": "file", "data": "JVBERi0xLjQg-0912345678-report-to-Bob-xxIHN0YXJ0eHJlZiAwICUlRU9G"},
             {"type": "file", "data": "AAAADGZ0eXBpc29tAAAAADs7-0912345678-report"},
             *({"type": "file", "data": base64.b64encode(whole + bytes(-len(whole) % 3)).decode() + "/0912345678/report"}
               for whole in FILES.values()),
