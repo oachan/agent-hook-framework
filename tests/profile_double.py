@@ -82,7 +82,7 @@ class ProfileDouble:
             result = await result if inspect.isawaitable(result) else result
             trace.raw_results.append(result)
             response = await self._dispatcher.after_tool(ToolResponseContext(
-                result, tool_name=request.tool_name, tool_call_id=request.tool_call_id,
+                result, arguments=request.arguments, tool_name=request.tool_name, tool_call_id=request.tool_call_id,
                 invocation_id=request.invocation_id, model=model,
             ))
         except Exception as exc:

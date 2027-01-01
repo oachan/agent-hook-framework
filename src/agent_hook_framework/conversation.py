@@ -15,11 +15,12 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal, TypedDict
 
 from . import agent
-from .capabilities import Capability
+from .capabilities import Capability, capability
 from .core import ModelRequestContext
 
 COMPACT = "compact_conversation"
 WRITE_TODOS = "write_todos"
+_NEEDS = ["before_model.history:read", "before_model.messages:modify", "agent.tools:register"]
 
 Message = dict[str, Any]
 Turn = list[Message]  # A model reply and everything that follows it, up to the next reply.
@@ -36,12 +37,15 @@ def compaction(*, trigger_tokens: int = 50_000) -> Capability:
     When the conversation is estimated to exceed ``trigger_tokens``, the model is asked to do so. It may also decide
     to earlier, or ignore the request. The recorded conversation always stays complete.
     """
-    return {"hooks": [CompactionHook(trigger_tokens)], "tools": [compact_conversation]}
+    return capability(
+        "compaction", hooks=[CompactionHook(trigger_tokens)], tools=[compact_conversation],
+        needs=[*_NEEDS, "before_model.tools:read"],
+    )
 
 
 def todos() -> Capability:
     """Give the model a to-do list that lasts for one run."""
-    return {"hooks": [TodoHook()], "tools": [write_todos]}
+    return capability("todos", hooks=[TodoHook()], tools=[write_todos], needs=_NEEDS)
 
 
 @agent.tool(COMPACT, idempotent=True)
@@ -89,7 +93,7 @@ class CompactionHook:
         messages = [*opening, *(message for turn in visible for message in turn)]
         # Right after a summary, or with a single turn, another summary would not remove anything worth a turn.
         useful = len(turns) > 1 if compacted is None else compacted < len(turns) - 1
-        if useful and COMPACT in _tool_names(context) and estimate_tokens(messages) >= self.trigger_tokens:
+        if useful and COMPACT in context.tool_names and estimate_tokens(messages) >= self.trigger_tokens:
             messages.append(_note(
                 f"The conversation is getting long. Call `{COMPACT}` now, before you continue, unless you can "
                 "already give the final answer."
@@ -157,10 +161,6 @@ def _latest_list(turns: list[Turn], start: int) -> list[Turn]:
             result = next(item for item in turn if item["type"] == "tool" and item["data"]["tool_call_id"] == call["id"])
             return [[{"type": "ai", "data": {"content": "", "tool_calls": [call]}}, result]]
     return []
-
-
-def _tool_names(context: ModelRequestContext) -> set[str | None]:
-    return {schema.get("function", schema).get("name") for schema in context.tools}
 
 
 def _note(text: str) -> Message:

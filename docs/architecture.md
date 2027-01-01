@@ -36,7 +36,7 @@ Worker 中斷時，已記錄的 Tool 不會重跑，未完成的模型步驟約 
 | `before_model` | 結構化訊息、system message、tool schema、模型參數、模型識別與能力 |
 | `after_model` | 模型回應、tool calls、usage、provider metadata，以及可取得時的拒絕與錯誤資訊 |
 | `before_tool` | Tool 名稱、參數、`tool_call_id`、`invocation_id` |
-| `after_tool` | Tool 結果、結果 metadata、`tool_call_id`、`invocation_id` |
+| `after_tool` | Tool 結果、結果 metadata、呼叫參數（唯讀，Hook 改寫後、型別轉換前）、`tool_call_id`、`invocation_id` |
 
 欄位定義見 [`contexts.py`](../src/agent_hook_framework/core/contexts.py)。
 
@@ -60,6 +60,7 @@ Worker 中斷時，已記錄的 Tool 不會重跑，未完成的模型步驟約 
 | CORE-1 | Core 可在沒有安裝 Temporal、Deep Agents 或 LangGraph 的環境使用與測試。 |
 | CORE-2 | Hook 依清單順序執行，只需實作用到的掛點。回傳同型別 Context 會改變後續資料，回傳 `None` 只觀察。 |
 | CORE-3 | `before_tool` 可以用 `context.respond()` 或 `ToolError` 直接回應。Tool 與後面的 `before_tool` 不執行，`after_tool` 全部執行。 |
+| CORE-4 | 標示 `stage` 的 Hook 必須依改寫、檢查、直接回應的順序排列，否則在建立 Agent 時拒絕。見[標示 Hook 的角色](capability-packaging.md#標示-hook-的角色)。 |
 | CTX-1 | 每次呼叫有自己的 Context。`before_model` 只改變當次請求，不改變保存的對話。 |
 | INT-1 | Hook 在原本的模型或 Tool 步驟內執行，不增加 Temporal 步驟，也不控制重試與逾時。 |
 | INT-2 | 重試時沿用同一個 `invocation_id`，有副作用的 Tool 可用它去重。 |

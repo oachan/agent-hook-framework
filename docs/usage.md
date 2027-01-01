@@ -54,6 +54,9 @@ def build_model():
 - 回傳修改後的同型別 Context 會改變後續資料，回傳 `None` 表示只觀察。
 - 多個 Hook 依清單順序執行，後面的 Hook 看到前面修改後的結果。
 - Hook 的行為改變時增加 `version`。
+- 用 `@agent.hook(名稱, stage="check")` 標示 `before_tool` 的角色後，順序放錯會在建立 Agent 時報錯，見[標示 Hook 的角色](capability-packaging.md#標示-hook-的角色)。
+- 在 `before_model` 用 `context.tool_names` 取得這次請求的工具名稱，用 `context.append_system_text(文字)` 取得附加提示詞後的 Context。
+- `after_tool` 可從 `context.arguments` 讀取呼叫參數，不能修改。內容是 Hook 改寫後、型別轉換前的值，例如 Tool 收到整數 `1` 時，這裡可能是文字 `"1"`。`before_tool` 補上的參數看得到。改寫後仍省略的參數不會由 Tool 的預設值補入。
 - `before_tool` 可以不執行 Tool 就回應，見[由 Hook 直接回應](#由-hook-直接回應)。
 
 **Tool**

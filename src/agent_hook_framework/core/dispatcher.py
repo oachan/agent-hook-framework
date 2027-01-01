@@ -4,7 +4,7 @@ import json
 from collections.abc import Awaitable, Callable, Iterable
 from copy import deepcopy
 from dataclasses import replace
-from typing import Protocol, TypeVar, runtime_checkable
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
 from ..errors import ToolError
 from .contexts import CallContext, ModelRequestContext, ModelResponseContext, ToolRequestContext, ToolResponseContext
@@ -71,12 +71,20 @@ class HookDispatcher:
                 # Checked here, while it is still known which hook answered.
                 json.dumps(answer.result, allow_nan=False)
                 metadata = {**(answer.result_metadata or {}), "tool_executed": False}
-                return replace(answer, tool_name=current.tool_name, result_metadata=metadata)
+                return replace(answer, tool_name=current.tool_name, arguments=current.arguments, result_metadata=metadata)
             current = answer
         return deepcopy(context) if current is context else current
 
     async def after_tool(self, context: ToolResponseContext) -> ToolResponseContext:
-        return await self._dispatch(context, self._after_tool, ToolResponseContext, "after_tool")
+        current = deepcopy(context)
+        for hook in self._after_tool:
+            current = await self._dispatch(current, [hook], ToolResponseContext, "after_tool")
+            # Checked after each hook, so that the next one never reads other arguments.
+            if current.arguments is None:  # The hook built its own response.
+                current = replace(current, arguments=deepcopy(context.arguments))
+            elif not _same(current.arguments, context.arguments):
+                raise ValueError("after_tool cannot change the arguments; the call is already over")
+        return current
 
     @staticmethod
     async def _dispatch(
@@ -98,3 +106,14 @@ class HookDispatcher:
                 raise ValueError(f"{hook_point} cannot change call identifiers")
             current = result
         return current
+
+
+def _same(left: Any, right: Any) -> bool:
+    """Compare plain data. Unlike ``==``, tell 1, 1.0, and True apart."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same(value, right[key]) for key, value in left.items())
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(map(_same, left, right))
+    return left is right or left == right

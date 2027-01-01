@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import ProfileError
-from .registry import hook_reference, tool_reference
+from .registry import check_hook_order, hook_reference, tool_reference
 
 DEFAULT_MODEL = "default"
 DEFAULT_MAX_TURNS = 8
@@ -73,13 +73,15 @@ def profile(
         raise ProfileError("max_turns must be a positive integer")
     if not isinstance(hooks, Sequence) or isinstance(hooks, (str, bytes)):
         raise ProfileError("hooks must be a list of hook instances")
+    references = [hook_reference(item, position) for position, item in enumerate(hooks)]
+    check_hook_order([(f"hooks[{position}]", item) for position, item in enumerate(hooks)])
     return Agent({
         "name": name,
         "model": model,
         "system_prompt": system_prompt,
         "skills": _names("skills", skills),
         "tools": _tools(tools),
-        "hooks": [hook_reference(item, position) for position, item in enumerate(hooks)],
+        "hooks": references,
         "model_settings": _model_settings(model_settings or {}),
         "max_turns": max_turns,
     })
