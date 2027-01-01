@@ -4,12 +4,14 @@ import inspect
 from collections.abc import Sequence
 from typing import Any
 
-# The arguments of ``ReadSkill``.
-PARAMETERS: dict[str, Any] = {
-    "type": "object",
-    "properties": {"name": {"type": "string"}, "file": {"type": "string", "default": "SKILL.md"}},
-    "required": ["name"],
-}
+
+def parameters() -> dict[str, Any]:
+    """The arguments of ``ReadSkill``. A new dict each time, since each agent may change its own."""
+    return {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "file": {"type": "string", "default": "SKILL.md"}},
+        "required": ["name"],
+    }
 
 
 def name() -> str:

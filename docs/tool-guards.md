@@ -42,8 +42,9 @@ assistant = create_agent(model, tools=[pay_tool])
 ## 行為
 
 - 檢查的是 Tool 真正收到的參數，包含 Hook 改寫後的值與函式的預設值。違反規則時，函式不會執行，模型收到原因。
-- 遮蔽涵蓋回傳值與錯誤訊息。錯誤訊息含個資時會換成遮蔽後的錯誤，不附原本的錯誤。`agent.profile()` 保存的錯誤紀錄因此也沒有原文。
-- `agent.ToolError` 與 `ToolNotRun` 會保留類型，不影響重試的判斷。其他含個資的錯誤會變成 `ToolCrashed`，訊息中保留原本的類型名稱。
+- 遮蔽涵蓋回傳值與錯誤。錯誤含個資時會換成遮蔽後的複本，包括訊息、參數、附註、純資料的屬性，以及它引發或包含的其他錯誤。複本不附原本的 traceback，因為裡面的變數仍有原文。沒有個資的錯誤保持原樣。
+- 複本仍屬於原本的錯誤類型，並保留狀態碼等屬性，所以依類型或屬性判斷的重試次數不變。無法產生複本時，`agent.ToolError`、`ToolNotRun` 與 `ToolException` 會換成同類的錯誤，其他則變成 `ToolCrashed`，訊息只寫出原本的類型名稱。這時依其他類型判斷的重試可能改變。
+- 建立後再修改傳入的 `rules`、`kinds` 或 `patterns`，不會影響已建立的 Tool。
 - 名稱沒有對應的規則、規則的參數不存在、裝飾器順序錯誤，或 Tool 以 `yield` 逐筆回傳時，載入時就會報錯。
 
 ## 快取放在哪裡
@@ -74,7 +75,7 @@ assistant = agent.profile(tools=[skills_tool("skills", only=["order_summary"])])
 LangChain 從 `portable_hooks.adapters.langchain` 匯入同名函式，放進 `create_agent(model, tools=[skills_tool("skills")])`。安裝方式與[技能按需讀取](portable-hooks.md#技能按需讀取)相同。`agent.profile()` 的 Worker 只需加上 `--app portable_hooks.adapters.agent_profile`。
 
 - 說明只列出開放的技能名稱與簡述，正文在模型呼叫後才送出。讀取規則與 `skills()` 相同，未開放的技能無法讀取。
-- 每個 Agent 的目錄與技能內容隨任務保存，互不影響。
+- 每個 Agent 的目錄與技能內容互不影響。`agent.profile()` 會隨任務保存技能內容。LangChain 只放在 Tool 物件裡，重新啟動後由應用程式重新建立。
 - 與 `skills()` 擇一使用。同時使用時兩個 Tool 同名，會報錯。
 - 只測過模型收到的內容與讀取結果。真實模型看 Tool 說明時，是否同樣會主動讀取技能，由 [#18](https://github.com/oachan/agent-hook-framework/issues/18) 評估。
 
@@ -83,7 +84,8 @@ LangChain 從 `portable_hooks.adapters.langchain` 匯入同名函式，放進 `c
 - 只保護有加上這層的 Tool，管不到平台內建工具。
 - 不遮蔽使用者輸入、模型的回覆，以及模型寫進呼叫的參數。這些內容會照原樣保存，要改寫它們仍需要 Hook。
 - 參數型別不符等執行前的錯誤由框架產生，不經過這層。
-- 只檢查錯誤的訊息文字。訊息沒有個資時會保留原本的錯誤，附在它後面的其他錯誤不會檢查。
+- 錯誤的屬性是物件時（例如 HTTP 回應），物件會原樣保留，讓重試規則讀取，內容不檢查。Tool 自行寫出的日誌也不檢查。
+- LangGraph 的 `interrupt()` 會把內容原樣交給接收者，不遮蔽。
 - 個資格式與遮蔽範圍的限制和 [`RedactHook`](portable-hooks.md#行為與限制) 相同。
 - LangChain 的 `guarded_tool()` 只接受函式，不接受已經建立的 Tool。
 
@@ -91,11 +93,12 @@ LangChain 從 `portable_hooks.adapters.langchain` 匯入同名函式，放進 `c
 
 - **兩邊都會**：文字裡先有大量沒有結尾的 `[` 或 `{`，後面才出現 JSON，而且其中的 Email 以跳脫字元書寫（例如 `probe\u0040example.com`）。
 - **只在 LangChain**：Tool 回傳區塊清單或 `ToolMessage`，個資寫在區塊的 `type`（例如 `contact_0912345678`），或寫在檔案區塊的 `data` 而且外形像檔案代號或編碼資料。
-- **只在 LangChain**：Tool 透過 `Command` 加入 `AIMessage`，或標示 `role="assistant"` 的 `HumanMessage`，個資寫在推理區塊裡。
+- **只在 LangChain**：Tool 透過 `Command` 加入 `AIMessage`，或標示 `role="assistant"` 的 `HumanMessage`，個資寫在推理區塊或區塊的 `id` 裡。
+- **只在 LangChain**：Tool 自行產生的訊息帶有配對識別（例如 `tool_call_id`），個資寫在相同值的識別欄位裡。
 
 另外，JSON 分成相鄰的文字區塊，而且卡號格式的數字跨過分界時，遮蔽後的 JSON 可能無效。
 
-與 `ToolRulesHook` 的差異：Hook 看到模型原本寫的參數，沒有提供就拒絕。Tool 內的檢查看到轉換型別並補上預設值之後的參數，值符合規則就會執行。
+與 `ToolRulesHook` 的差異：Hook 看到模型原本寫的參數，沒有提供或型別不對就拒絕。Tool 內的檢查看到框架轉換型別並補上預設值之後的參數，值符合規則就會執行。例如 `amount: int` 收到 `"50"` 時，只用 Tool 內的檢查會執行，同時掛上 `ToolRulesHook` 則會拒絕。
 
 ## 重跑
 

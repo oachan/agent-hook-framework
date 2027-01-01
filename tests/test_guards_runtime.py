@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import traceback
 import unittest
 from functools import partial
 from uuid import uuid4
@@ -14,8 +15,10 @@ import guards_app as app
 import portable_hooks_app
 import runtime_app
 from langchain.agents import create_agent
+from langchain.agents.middleware import ToolRetryMiddleware
+from langchain_core.exceptions import ModelInvalidRequestError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.tools import ToolException
+from langchain_core.tools import StructuredTool, ToolException
 from langgraph.errors import ParentCommand
 from langgraph.types import Command, interrupt
 from portable_hooks.adapters import agent_profile as ours
@@ -119,7 +122,7 @@ class Guards(PortabilityRuntimeCase):
         self.assertEqual((content, status, ran), ("text must be one of a.", "error", []))
 
     async def test_failures_are_recorded_without_personal_data_and_keep_their_meaning(self):
-        for fail, error in (("crash", agent.RunOutcomeUnknown), ("not run", agent.ToolFailed)):
+        for fail, error in (("crash", agent.RunOutcomeUnknown), ("chained", agent.RunOutcomeUnknown), ("not run", agent.ToolFailed)):
             with self.subTest(fail=fail):
                 key = self.new_script("guarded_pay", {"amount": 50, "fail": fail})
                 with self.assertRaises(error) as caught:
@@ -132,7 +135,7 @@ class Guards(PortabilityRuntimeCase):
                 finally:
                     await connection.close()
                 self.assertIn("cannot reach [REDACTED_EMAIL]", recorded)
-                self.assertNotIn("bob@example.com", recorded + str(caught.exception))
+                self.assertNotIn("bob@example.com", recorded + "".join(traceback.format_exception(caught.exception)))
                 self.assertEqual(app.RAN, [50])
                 app.RAN.clear()
 
@@ -143,7 +146,7 @@ class Guards(PortabilityRuntimeCase):
 
         tool = native.guarded_tool(fail, "fail")
         self.assertEqual(await self.on_langchain("fail", {"known": True}, tool), ("cannot reach [REDACTED_EMAIL]", "error", []))
-        with self.assertRaisesRegex(Exception, r"RuntimeError: cannot reach \[REDACTED_EMAIL\]"):
+        with self.assertRaisesRegex(RuntimeError, r"^cannot reach \[REDACTED_EMAIL\]"):
             await create_agent(runtime_app.ScriptModel(), tools=[tool]).ainvoke(
                 {"messages": [HumanMessage(self.new_script("fail", {"known": False}))]})
 
@@ -157,6 +160,9 @@ class Guards(PortabilityRuntimeCase):
         for value, expected in (
             (Contact(), "[REDACTED_EMAIL]"), (message, "[REDACTED_EMAIL]"),
             (Command(update={"messages": [message]}), "[REDACTED_EMAIL]"),
+            # LangChain writes these lists as text, with every field.
+            ([ToolMessage("ok", tool_call_id="call-1"), {"role": "user", "id": "bob@example.com", "content": "ok"}], None),
+            ([ToolMessage("ok", tool_call_id="call-1"), HumanMessage("ok", id="bob@example.com")], None),
             ([{"type": "text", "text": "bob@example.com"}, image], [{"type": "text", "text": "[REDACTED_EMAIL]"}, image]),
         ):
             def contact():
@@ -165,7 +171,65 @@ class Guards(PortabilityRuntimeCase):
 
             with self.subTest(value=type(value).__name__):
                 content, _, _ = await self.on_langchain("contact", {}, native.guarded_tool(contact, "contact", kinds=iter(["email"])))
-                self.assertEqual(content, expected)
+                if expected:
+                    self.assertEqual(content, expected)
+                self.assertIn("[REDACTED_EMAIL]", str(content))
+
+    async def test_langchain_shows_the_argument_of_an_error_not_its_message(self):
+        class Summary(ToolException):
+            def __str__(self):
+                return "failed"
+
+        split = [{"type": "text", "text": "bob@"}, {"type": "text", "text": "example.com"}]
+        for error, expected in (
+            (Summary("bob@example.com"), "[REDACTED_EMAIL]"),
+            (ToolException(split), [{"type": "text", "text": "[REDACTED_EMAIL]"}]),
+            (ToolException(ValueError("bob@example.com")), "[REDACTED_EMAIL]"),
+        ):
+            def fail():
+                """Fail."""
+                raise error
+
+            with self.subTest(error=repr(error)):
+                content, status, _ = await self.on_langchain("fail", {}, native.guarded_tool(fail, "fail"))
+                self.assertEqual((content, status), (expected, "error"))
+
+    async def test_an_error_with_personal_data_is_retried_like_any_other(self):
+        for raised, options, runs in (
+            (ModelInvalidRequestError, {}, 1), (TimeoutError, {"retry_on": (TimeoutError,)}, 2), (ValueError, {"retry_on": (TimeoutError,)}, 1),
+            (ConnectionError, {"retry_on": lambda error: getattr(error, "code", 0) == 503}, 2),
+        ):
+            def fail():
+                """Fail."""
+                app.RAN.append(1)
+                error = raised("cannot reach bob@example.com")
+                error.code = 503
+                raise error
+
+            for tool in (StructuredTool.from_function(fail), native.guarded_tool(fail, "fail")):
+                with self.subTest(raised=raised.__name__, guarded=tool.handle_tool_error):
+                    app.RAN.clear()
+                    assistant = create_agent(runtime_app.ScriptModel(), tools=[tool], middleware=[
+                        ToolRetryMiddleware(max_retries=1, initial_delay=0, jitter=False, on_failure="continue", **options)])
+                    try:
+                        state = str(await assistant.ainvoke({"messages": [HumanMessage(self.new_script("fail", {}))]}))
+                    except raised as error:
+                        state = str(error)
+                    self.assertEqual(len(app.RAN), runs)
+                    self.assertEqual("bob@example.com" in state, not tool.handle_tool_error)
+
+    def test_later_changes_to_the_settings_have_no_effect(self):
+        for build in (
+            lambda **options: native.guarded_tool(app.pay, "pay", **options).func, lambda **options: ours.guard("pay", **options)(app.pay),
+        ):
+            rules, patterns = [{"tool": "pay", "argument": "amount", "max": 100}], {"paid": "paid"}
+            tool = build(rules=rules, patterns=patterns)
+            rules[0]["tool"] = "other"
+            patterns.clear()
+            with self.assertRaises((ToolException, agent.ToolError)):
+                tool(500)
+            self.assertIn("[REDACTED_PAID]", str(tool(50)))
+        self.assertEqual(app.RAN, [50, 50])
 
     def test_langgraph_control_passes_but_a_handover_is_redacted(self):
         def hand_over():

@@ -184,6 +184,11 @@ class PortableSkills(PortabilityRuntimeCase):
                 self.assertEqual(("About alpha" in str(tools), "About beta" in str(tools)), (name == "alpha", name == "beta"))
                 self.assertEqual(BETA in str(requests), name == "beta")
 
+    async def test_a_tool_alone_does_not_share_its_schema(self):
+        ours.skills_tool(self.folder).parameters["properties"]["file"]["default"] = "reference/codes.md"
+        (_, second), _, _ = await self.on_both(READ_ALPHA, alone=True)
+        self.assertEqual((ALPHA in str(second), FILE in str(second)), (True, False))
+
     async def test_a_tool_alone_refuses_malformed_calls(self):
         for arguments in ({}, {"name": 3}, {"name": "alpha", "file": None}):
             with self.subTest(arguments=arguments):

@@ -3,16 +3,17 @@
 This protects only the tools that are wrapped, not those that the platform brings itself.
 """
 
+import copy
 import functools
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from . import redaction, tool_rules
+from . import failures, redaction, tool_rules
 
 
 class ToolCrashed(Exception):
-    """A tool failed with a message that held personal data. Names the original error, but does not carry it."""
+    """A tool failed with an error that could not be checked for personal data. Names it, but does not carry it."""
 
 
 def wrap(
@@ -29,10 +30,10 @@ def wrap(
 ) -> Callable[..., Any]:
     """Return the function with the rules checked before it runs, and personal data hidden in what leaves it.
 
-    ``refusal`` is raised for a call that breaks a rule. An error message with personal data is replaced: the types in
-    ``keep`` stay what they are, and any other becomes ``ToolCrashed``. ``control`` returns True for an error that is
-    not a failure but steers the platform. It may redact that error itself, which is then raised as it is.
-    ``clean`` redacts a result that is not plain data.
+    ``refusal`` is raised for a call that breaks a rule. An error with personal data is replaced by a redacted one of the
+    same class, see ``redact_error``. If that is impossible, it becomes its type in ``keep``, or ``ToolCrashed``.
+    ``control`` returns True for an error that is not a failure but steers the platform. It may redact that error itself,
+    which is then raised as it is. ``clean`` redacts a result, and an argument of an error, that is not plain data.
     """
     if isinstance(function, type) or not inspect.isroutine(function):
         raise TypeError("Guard the tool's function, or the __call__ method of its class")
@@ -40,8 +41,8 @@ def wrap(
         raise TypeError("Put the guard below the decorator that registers the tool, which would skip it otherwise")
     if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
         raise TypeError("A tool that yields cannot be guarded, because its results leave one by one")
-    # Copied, so that a later change to the caller's lists has no effect.
-    rules, kinds = tuple(rules), kinds if isinstance(kinds, str) else tuple(kinds)
+    # Copied, so that a later change to the caller's settings has no effect.
+    rules, kinds = copy.deepcopy(list(rules)), kinds if isinstance(kinds, str) else tuple(kinds)
     patterns = dict(patterns or {})
     signature = inspect.signature(function)
     if rules:
@@ -61,20 +62,25 @@ def wrap(
         call = signature.bind(*args, **kwargs)
         # With the defaults, because those are what the tool would use.
         call.apply_defaults()
-        values = dict(call.arguments)
+        values, extra = dict(call.arguments), {}
         for parameter in signature.parameters.values():
             if parameter.kind is parameter.VAR_KEYWORD:
-                values |= values.pop(parameter.name)
-        if reason := tool_rules.check_tool_call(name, values, rules):
-            raise refusal(hide(reason))
+                extra = values.pop(parameter.name)
+        # An extra argument may have the name of a positional-only one. Then both values must pass.
+        for given in (values | extra, extra | values):
+            if reason := tool_rules.check_tool_call(name, given, rules):
+                raise refusal(hide(reason))
 
     def failure(error: Exception) -> Exception | None:
-        """Return the error to raise instead, or None to keep it with its type and traceback."""
-        text = str(error)
-        if not hides or control(error) or hide(text) == text:
+        """Return the error to raise instead, or None to keep it with its traceback."""
+        if not hides or control(error):
             return None
-        kind = next((kind for kind in keep if isinstance(error, kind)), None)
-        return kind(hide(text)) if kind else ToolCrashed(hide(f"{type(error).__name__}: {text}"))
+        try:
+            changed = failures.redact_error(error, hide, clean)
+        except Exception:
+            kind = next((kind for kind in keep if isinstance(error, kind)), ToolCrashed)
+            return kind(f"{type(error).__name__}: the message is left out, because it could not be checked for personal data")
+        return None if changed is error else changed
 
     def result(value: Any) -> Any:
         return value if not hides else (clean or hide)(value)
@@ -82,8 +88,8 @@ def wrap(
     if inspect.iscoroutinefunction(function):
         @functools.wraps(function)
         async def guarded(*args, **kwargs):
-            check(args, kwargs)
             try:
+                check(args, kwargs)
                 return result(await function(*args, **kwargs))
             except Exception as exc:
                 if (error := failure(exc)) is None:
@@ -93,8 +99,8 @@ def wrap(
     else:
         @functools.wraps(function)
         def guarded(*args, **kwargs):
-            check(args, kwargs)
             try:
+                check(args, kwargs)
                 return result(function(*args, **kwargs))
             except Exception as exc:
                 if (error := failure(exc)) is None:

@@ -38,6 +38,11 @@ def pay(amount: Any = 500, fail: str = "") -> dict:
     RAN.append(amount)
     if fail == "known":
         raise agent.ToolError("no account for bob@example.com")
+    if fail == "chained":
+        try:
+            raise ValueError("cannot reach bob@example.com")
+        except ValueError as exc:
+            raise RuntimeError("cannot reach [REDACTED_EMAIL]") from exc
     if fail:
         raise {"crash": RuntimeError, "not run": ToolNotRun}[fail]("cannot reach bob@example.com")
     return {"paid": amount, "email": "bob@example.com", "card": 4111111111111111}

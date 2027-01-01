@@ -71,11 +71,21 @@ class Rules(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "not allowed"):
             wrap(lambda: "ran", rules=[{"tool": "pay"}])()
 
+    def test_an_extra_argument_cannot_stand_for_a_positional_one(self):
+        ran = []
+        tool = wrap(lambda amount, /, **extra: ran.append(amount), rules=RULES)
+        for amount, extra in ((500, 1), (1, 500)):
+            with self.assertRaises(Refused):
+                tool(amount, amount=extra)
+        self.assertEqual(ran, [])
+
     def test_later_changes_to_the_settings_have_no_effect(self):
-        rules, kinds = list(RULES), ["email"]
-        tool = wrap(lambda amount: "bob@example.com", rules=rules, kinds=kinds)
-        rules.clear(), kinds.clear()
-        self.assertEqual(tool(1), "[REDACTED_EMAIL]")
+        rules, kinds, patterns = [{**RULES[0], "one_of": [1, 2]}], ["email"], {"employee": r"EMP-\d+"}
+        tool = wrap(lambda amount: "bob@example.com EMP-1", rules=rules, kinds=kinds, patterns=patterns)
+        rules[0]["one_of"].append(500)
+        rules[0].update(tool="other", max=900)
+        rules.clear(), kinds.clear(), patterns.clear()
+        self.assertEqual(tool(1), "[REDACTED_EMAIL] [REDACTED_EMPLOYEE]")
         with self.assertRaises(Refused):
             tool(500)
 
@@ -88,7 +98,7 @@ class Results(unittest.TestCase):
             wrap(lambda: "", rules=[{"tool": "pay", "reason": "ask bob@example.com"}])()
 
     def test_errors_do_not_carry_personal_data_in_any_form(self):
-        for raised, expected in ((Refused, Refused), (NotRun, NotRun), (KeyError, guards.ToolCrashed)):
+        for raised in (Refused, NotRun, KeyError):
             def sync():
                 try:
                     raise ValueError("amy@example.com")
@@ -99,13 +109,88 @@ class Results(unittest.TestCase):
                 sync()
 
             for run in (wrap(sync), lambda tool=wrap(later): asyncio.run(tool())):
-                with self.subTest(raised=raised), self.assertRaises(expected) as caught:
+                with self.subTest(raised=raised), self.assertRaises(raised) as caught:
                     run()
                 self.assertIn("[REDACTED_EMAIL]", str(caught.exception))
                 self.assertNotIn("@example.com", "".join(traceback.format_exception(caught.exception)))
 
+    def test_data_behind_a_safe_message_is_hidden_too(self):
+        mail = "bob@example.com"
+
+        class Summary(Refused):
+            def __init__(self, text, *, code):
+                super().__init__(text)
+                self.code, self.body, self.cause = code, {"to": text}, ValueError(text)
+
+            def __str__(self):
+                return "failed"
+
+        class Slots(Exception):
+            __slots__ = ("to",)
+
+        class Broken(Refused):
+            def __str__(self):
+                raise RuntimeError(mail)
+
+        def noted():
+            error = ValueError("failed")
+            error.add_note(mail)
+            raise error
+
+        def chained():
+            try:
+                raise ValueError(mail)
+            except ValueError as exc:
+                raise NotRun("failed") from exc
+
+        def implicit():
+            try:
+                raise ValueError(mail)
+            except ValueError:
+                raise TimeoutError("failed")
+
+        def grouped():
+            raise ExceptionGroup("failed", [ValueError("a"), ExceptionGroup("b", [KeyError(mail)])])
+
+        def circular():
+            first, second = ValueError("failed"), ValueError(mail)
+            first.__cause__, second.__cause__ = second, first
+            raise first
+
+        def slots():
+            error = Slots("failed")
+            error.to = mail
+            raise error
+
+        def summary():
+            raise Summary(mail, code=429)
+
+        def broken():
+            raise Broken("x")
+
+        def missing_file():
+            raise FileNotFoundError(2, "No such file", mail)
+
+        def parsed():
+            compile(f"'{mail}", "data", "eval")
+
+        found = {}
+        for fail, kind in (
+            (noted, ValueError), (chained, NotRun), (implicit, TimeoutError), (grouped, ExceptionGroup), (circular, ValueError),
+            (slots, Slots), (summary, Summary), (broken, Refused), (missing_file, FileNotFoundError), (parsed, SyntaxError),
+        ):
+            with self.subTest(fail=fail.__name__), self.assertRaises(kind) as caught:
+                wrap(fail)()
+            error = found[fail.__name__] = caught.exception
+            shown = [*traceback.format_exception(error), repr(error), str(error.args), str(vars(error))]
+            self.assertNotIn(mail, "".join(shown))
+        self.assertIsInstance(found["chained"].__cause__, ValueError)
+        self.assertEqual((found["summary"].code, str(found["summary"])), (429, "failed"))
+        self.assertEqual((found["missing_file"].errno, found["missing_file"].filename), (2, "[REDACTED_EMAIL]"))
+        self.assertEqual(getattr(found["slots"], "to"), "[REDACTED_EMAIL]")
+
     def test_other_errors_stay_the_same_object(self):
-        for error in (KeyError("missing"), Paused("bob@example.com")):
+        for error in (KeyError("missing"), OSError(2, "No such file", "a"), RuntimeError(object(), (1, 2)), Paused("bob@example.com")):
             def fail():
                 raise error
 

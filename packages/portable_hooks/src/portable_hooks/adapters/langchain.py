@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool, ToolException
+from langchain_core.tools.base import ToolOutputMixin
 from langgraph.errors import GraphBubbleUp, ParentCommand
 from langgraph.types import Command, Overwrite, Send
 
@@ -323,11 +324,14 @@ def guarded_tool(
     The settings are those of ``guard`` for ``agent.profile()``. ``ToolException`` reaches the model as an error.
     """
     kinds = kinds if isinstance(kinds, str) else tuple(kinds)
-    messages = RedactMiddleware(kinds, patterns) if kinds or patterns else None
+    # Copied, as in guards.wrap.
+    messages = RedactMiddleware(kinds, dict(patterns or {})) if kinds or patterns else None
 
     def clean(value):
-        many = isinstance(value, list) and any(isinstance(item, (BaseMessage, Command)) for item in value)
-        return messages._result(value) if many or isinstance(value, (BaseMessage, Command)) else messages._content(value, "tool")
+        # LangChain keeps only these as they are. It writes anything else as text, also in a list with one of these.
+        items = value if isinstance(value, list) and value else [value]
+        kept = all(isinstance(item, ToolOutputMixin) for item in items)
+        return messages._result(value) if kept else messages._content(value, "tool")
 
     def control(error):
         """LangGraph raises these to pause or to hand over, not because the tool failed."""

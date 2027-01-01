@@ -6,6 +6,7 @@ The Worker's ``--app`` module must import this module, which registers the hooks
 ``agent_hook_framework.skills`` too.
 """
 
+import copy
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -132,6 +133,8 @@ def guard(
 
     Only the rules for ``name`` apply. ``kinds=()`` without ``patterns`` leaves the results as they are.
     """
+    rules, patterns = copy.deepcopy(list(rules)), dict(patterns or {})
+    kinds = kinds if isinstance(kinds, str) else tuple(kinds)
     return lambda function: guards.wrap(
         function, name, rules=rules, kinds=kinds, patterns=patterns, refusal=agent.ToolError,
         # The runtime decides by these types whether the model may correct the call, and whether the tool ran.
@@ -157,7 +160,7 @@ def skills_tool(source: "Skills | str | Path", *, only: Sequence[str] | None = N
     needs.require("On-demand skills in a tool", needs.SKILLS_TOOL, OFFERED)
     reader, description = _skills.reader_and_description(source, only)
     return ExternalTool(
-        _skills.name(), description, _skills.PARAMETERS, _SKILLS_SOURCE,
+        _skills.name(), description, _skills.parameters(), _SKILLS_SOURCE,
         {"instructions": reader.instructions, "files": reader.files}, idempotent=True,
     )
 
@@ -171,15 +174,16 @@ class _SkillReader:
         self._name, self._reader = tool.name, ReadSkill(**tool.config)
 
     def problem(self, arguments: dict[str, Any]) -> str | None:
-        known = _skills.PARAMETERS["properties"]
+        schema = _skills.parameters()
+        known = schema["properties"]
         if unknown := sorted(set(arguments) - set(known)):
             return f"{self._name} does not accept {', '.join(unknown)}."
         wrong = [key for key in known if key in arguments and not isinstance(arguments[key], str)]
-        wrong += [key for key in _skills.PARAMETERS["required"] if key not in arguments]
+        wrong += [key for key in schema["required"] if key not in arguments]
         return f"invalid arguments for {self._name}. Give {' and '.join(wrong)} as text." if wrong else None
 
     async def call(self, arguments: dict[str, Any]) -> str:
-        return self._reader.read(arguments["name"], arguments.get("file", _skills.PARAMETERS["properties"]["file"]["default"]))
+        return self._reader.read(arguments["name"], arguments.get("file", _skills.parameters()["properties"]["file"]["default"]))
 
 
 _SKILLS_SOURCE = "portable.skills"
