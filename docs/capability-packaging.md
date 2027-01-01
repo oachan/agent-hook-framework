@@ -87,7 +87,7 @@ print([tool["name"] for tool in support.spec["tools"]])  # ['pay', 'write_todos'
 | --- | --- |
 | 名稱 | 出現在錯誤訊息，讓使用者知道是哪個能力 |
 | `hooks`、`tools` | 只需要一半時，省略另一半 |
-| `needs` | 缺少就無法運作的平台權限，名稱見 [`PERMISSIONS`](../src/agent_hook_framework/capabilities.py)。由作者自行列出，不會從 Hook 推導，名稱寫錯會報錯 |
+| `needs` | 缺少就無法運作的平台權限，名稱見 [`PERMISSIONS`](../src/agent_hook_framework/capabilities.py)。由作者自行列出，不會從 Hook 推導。只接受 `PERMISSIONS` 裡的名稱，目前不支援自訂，其他名稱會在建立能力時報錯 |
 
 直接回傳 `{"hooks": [...], "tools": [...]}` 的寫法仍可使用，但錯誤訊息只會顯示位置（例如 `capabilities[0]`），也無法檢查權限。
 
@@ -117,7 +117,24 @@ print([tool["name"] for tool in support.spec["tools"]])  # ['pay', 'write_todos'
 
 順序錯誤時只報錯，不會自動重排，因此程式寫的順序就是執行順序。Hook 直接交給 `agent.profile()` 時也會檢查順序，訊息以 `hooks[0]` 這類位置表示。
 
-**沒有傳入 `offered` 就完全不檢查權限。** 接到其他平台時，傳入該平台提供的清單：`combine(payment(), offered=["before_tool.call:read", ...])`。清單要由人確認，見[缺少權限時拒絕啟用](portable-hooks.md#缺少權限時拒絕啟用)。本專案的 `agent.profile()` 提供所有權限，不必傳入。直接傳入的 `hooks` 與沒有名稱的能力沒有宣告權限，不在檢查範圍。
+要檢查平台是否提供能力需要的權限，把該平台的完整清單傳給 `offered`。沿用上面的 `payment.py`：
+
+```python
+# check_platform.py
+from agent_hook_framework.capabilities import combine
+from payment import payment
+
+PLATFORM = ["before_tool.call:read", "before_tool.call:refuse", "agent.tools:register"]
+
+combine(payment(), offered=PLATFORM)  # 權限足夠
+
+try:
+    combine(payment(), offered=["before_tool.call:read", "agent.tools:register"])
+except ValueError as error:  # agent.ProfileError 也是 ValueError
+    print(error)  # payment cannot be enabled; the platform does not offer before_tool.call:refuse
+```
+
+**沒有傳入 `offered` 時，不會比對平台是否提供權限**，但 `needs` 的名稱仍會檢查。`offered` 也只接受 `PERMISSIONS` 裡的名稱。清單要由人確認，見[缺少權限時拒絕啟用](portable-hooks.md#缺少權限時拒絕啟用)。本專案的 `agent.profile()` 提供所有權限，不必傳入。直接傳入的 `hooks` 與沒有名稱的能力沒有宣告權限，不在檢查範圍。
 
 這些檢查假設平台會依清單順序執行 Hook。正式平台尚未確認，見[平台 Hook 最低需求](platform-hooks.md#hook-最低需求)。
 

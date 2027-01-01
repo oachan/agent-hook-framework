@@ -75,6 +75,27 @@ class Record:
         SEEN.append((context.tool_name, context.arguments, executed))
 
 
+RECEIVED = []
+
+
+@agent.tool("add_up", idempotent=True)
+def add_up(x: int = 1, y: int = 7) -> str:
+    """Add two numbers."""
+    RECEIVED.append((x, y))
+    return str(x + y)
+
+
+@agent.hook("compose.fill", stage="rewrite")
+@dataclass(frozen=True)
+class Fill:
+    """Supply an argument that the model left out."""
+
+    x: str
+
+    async def before_tool(self, context):
+        return replace(context, arguments={"x": self.x, **context.arguments})
+
+
 def payment(limit=100):
     return capability(
         "payment", hooks=[RoundAmount(), Limit("pay", limit)], tools=[app.pay],

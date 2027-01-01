@@ -52,9 +52,23 @@ class CompositionRuntime(PortabilityRuntimeCase):
         self.assertNotIn("FULL-TEXT", requests[-2])
         self.assertIn("Your current to-do list:", requests[-1])
         self.assertNotIn("bob@example.com", "".join(requests))
-        # What the tool received, not what the model asked for.
+        # As the hooks left them, not what the model asked for.
         self.assertEqual([(args["amount"], ran) for name, args, ran in parts.SEEN if name == "pay"],
                          [(500, False), (50, True), (50, False)])
+
+    async def test_after_tool_reads_arguments_before_types_and_defaults_apply(self):
+        for name, sent, hooks, seen, received in (
+            ("converted", {"x": "1", "y": 2}, [], {"x": "1", "y": 2}, (1, 2)),
+            ("defaults", {}, [], {}, (1, 7)),
+            ("supplied by a hook", {}, [parts.Fill("3")], {"x": "3"}, (3, 7)),
+        ):
+            with self.subTest(name=name):
+                parts.SEEN.clear()
+                parts.RECEIVED.clear()
+                key = self.script(lambda results: AIMessage("done") if results else calls(app.call("add_up", **sent)))
+                await agent.profile(tools=[parts.add_up], hooks=[*hooks, parts.Record()]).run(key)
+                self.assertEqual(parts.SEEN, [("add_up", seen, True)])
+                self.assertEqual(parts.RECEIVED, [received])
 
 
 if __name__ == "__main__":

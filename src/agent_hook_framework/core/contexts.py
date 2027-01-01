@@ -111,5 +111,5 @@ class ToolResponseContext(ToolCallContext):
     result: Any
     result_metadata: dict[str, Any] | None = None
     # The arguments of the call after every before_tool hook. They are not yet converted to the types of the tool, and
-    # defaults that the model left out are absent. Hooks can read them but not change them.
+    # the tool's defaults are not filled in. Hooks can read them but not change them.
     arguments: dict[str, Any] | None = field(default=None, kw_only=True)
