@@ -246,6 +246,9 @@ class Redaction(unittest.TestCase):
         self.assertEqual(redact_message(paired)["content"][0]["tool_use_id"], mail)
         for field in ("by", "id", "signature"):
             self.assertEqual(redact_message(paired)["content"][0][field], label)
+        for claim in ({"role": "user", "tool_call_id": mail}, {"type": "human", "tool_call_id": mail}):
+            self.assertEqual(redact_message({**claim, "content": [block]})["content"], [hidden])
+        self.assertEqual(redact_message(paired, call_ids=())["content"][0]["tool_use_id"], label)
         results = redact_message({"role": "user", "content": [block]}, call_ids={mail})["content"]
         self.assertEqual(results, [{**hidden, "tool_use_id": mail}])
         # Any other type is data.

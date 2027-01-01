@@ -72,13 +72,13 @@ class RedactMiddleware(_RequestMiddleware):
         messages = state if isinstance(state, list) else (
             state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
         )
-        return _Redactor(self._settings, messages or ())
+        return _Redactor(self._settings, messages or (), request.tool_call["id"])
 
 
 class _Redactor:
     """Redact messages by who wrote them. Of what a tool returns, only a reply that is in the conversation is a reply."""
 
-    def __init__(self, settings, conversation=()) -> None:
+    def __init__(self, settings, conversation=(), call_id=None) -> None:
         self._settings = settings
         self._conversation = conversation
         replies = [message for message in conversation if isinstance(message, AIMessage)]
@@ -86,7 +86,8 @@ class _Redactor:
         for message in replies:
             self._replies.setdefault(message.id, []).append(message)
         calls = [call.get("id") for message in replies for call in (*message.tool_calls, *message.invalid_tool_calls)]
-        self._call_ids = {call_id for call_id in calls if isinstance(call_id, str)}
+        # Only these are known to be IDs. A message may claim any other text as its own.
+        self._call_ids = {item for item in [*calls, call_id] if isinstance(item, str)}
 
     def conversation(self):
         return [self._message(message, isinstance(message, AIMessage)) for message in self._conversation]
@@ -173,7 +174,7 @@ class _Redactor:
                 is_tool = isinstance(path, list) and str(path[-1:]).startswith("['ToolMessage")
                 result[key] = self._dictionary(item, "tool" if is_tool else kind)
             elif key == "content":
-                result[key] = self._content(item, message.get("tool_call_id"))
+                result[key] = self._content(item)
             elif key in ("tool_calls", "invalid_tool_calls", "function_call"):
                 result[key] = redaction.redact_raw_calls(item, *self._settings)
             elif key == "additional_kwargs" and isinstance(item, dict):
@@ -192,15 +193,14 @@ class _Redactor:
             shown, *self._settings, from_model=from_model, call_ids=self._call_ids,
         ))
 
-    def _content(self, value, tool_call_id=None):
+    def _content(self, value):
         """Redact content that is not in a message object yet. LangChain writes other objects in it as text later."""
         value = list(value) if isinstance(value, tuple) else value
         try:
             json.dumps(value)
         except (TypeError, ValueError, RecursionError):
             value = ToolMessage(value, tool_call_id="").model_dump()["content"]
-        ids = {tool_call_id} if isinstance(tool_call_id, str) else self._call_ids
-        return redaction.redact_content(value, *self._settings, ids=ids)
+        return redaction.redact_content(value, *self._settings, ids=self._call_ids)
 
     def _data(self, value):
         return redaction.redact(value, *self._settings)

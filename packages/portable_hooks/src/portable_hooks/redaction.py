@@ -170,7 +170,7 @@ def redact_content(
 
 def redact_message(
     message: Mapping[str, Any], kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None, *,
-    from_model: bool | None = None, call_ids: Collection[str] = (),
+    from_model: bool | None = None, call_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Return the fields of a message that may hold personal data, redacted.
 
@@ -178,15 +178,17 @@ def redact_message(
     where present. An author name with personal data is removed, since providers accept only plain names.
 
     ``from_model`` tells whether a model wrote it; see ``redact_content``. Without it, ``role`` and ``type`` decide, so
-    set it for messages that someone else may have written. Give the IDs of the model's calls as ``call_ids`` to keep
-    them in the ``tool_result`` blocks of a user message. A tool message keeps its own ``tool_call_id``.
+    set it for messages that someone else may have written. Blocks may name the calls in ``call_ids``: give the IDs of
+    the model's own calls. Without them, a tool message may name its own ``tool_call_id``, so check where it came from.
     """
     if from_model is None:
         claims = [message[key] for key in ("role", "type") if message.get(key) not in (None, "message")]
         from_model = bool(claims) and all(claim in _MODEL for claim in claims) and not message.get("tool_call_id")
-    ids = {message["tool_call_id"]} if isinstance(message.get("tool_call_id"), str) else set(call_ids)
+    if call_ids is None:
+        own = message.get("tool_call_id")
+        call_ids = {own} if isinstance(own, str) and "tool" in (message.get("role"), message.get("type")) else ()
     changed: dict[str, Any] = {
-        "content": redact_content(message.get("content"), kinds, patterns, from_model=from_model, ids=ids),
+        "content": redact_content(message.get("content"), kinds, patterns, from_model=from_model, ids=call_ids),
     }
     if message.get("name") and redact(message["name"], kinds, patterns) != message["name"]:
         changed["name"] = None
