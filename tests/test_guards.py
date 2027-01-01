@@ -1,13 +1,16 @@
 """The guard around a tool, without any platform."""
 
 import asyncio
+import collections
 import sys
 import traceback
 import unittest
 from pathlib import Path
 
+import pydantic
+
 sys.path.insert(0, str(Path(__file__).parents[1] / "packages" / "portable_hooks" / "src"))
-from portable_hooks import guards
+from portable_hooks import failures, guards
 
 RULES = [{"tool": "pay", "argument": "amount", "max": 100}]
 
@@ -125,6 +128,21 @@ class Results(unittest.TestCase):
             def __str__(self):
                 return "failed"
 
+        class Contact:
+            def __repr__(self):
+                return mail
+
+        class Response(Exception):
+            """Takes its message from an object that it keeps."""
+
+            def __str__(self):
+                return repr(self.response)
+
+        def response():
+            error = Response()
+            error.response = Contact()
+            raise error
+
         class Slots(Exception):
             __slots__ = ("to",)
 
@@ -168,6 +186,14 @@ class Results(unittest.TestCase):
         def broken():
             raise Broken("x")
 
+        def nested():
+            error = RuntimeError({"batch": [ValueError(mail)]})
+            error.details, error.__dict__[mail] = (ValueError(mail), {("tenant", mail): {KeyError(mail)}}), 42
+            raise error
+
+        def with_object():
+            raise RuntimeError("failed", Contact())
+
         def missing_file():
             raise FileNotFoundError(2, "No such file", mail)
 
@@ -178,16 +204,65 @@ class Results(unittest.TestCase):
         for fail, kind in (
             (noted, ValueError), (chained, NotRun), (implicit, TimeoutError), (grouped, ExceptionGroup), (circular, ValueError),
             (slots, Slots), (summary, Summary), (broken, Refused), (missing_file, FileNotFoundError), (parsed, SyntaxError),
+            (nested, RuntimeError), (with_object, RuntimeError), (response, Response),
         ):
             with self.subTest(fail=fail.__name__), self.assertRaises(kind) as caught:
                 wrap(fail)()
             error = found[fail.__name__] = caught.exception
-            shown = [*traceback.format_exception(error), repr(error), str(error.args), str(vars(error))]
+            shown = [*traceback.format_exception(error), repr(error), str(error.args), str({**vars(error), "response": None})]
             self.assertNotIn(mail, "".join(shown))
+        for name, error in found.items():
+            if name not in ("response", "broken"):  # These cannot show anything else as their own class.
+                self.assertNotEqual(type(error).__name__, type(error).__mro__[1].__name__)
+        self.assertEqual([type(item) for item in (found["nested"].args[0]["batch"][0], found["nested"].details[0])], [ValueError] * 2)
         self.assertIsInstance(found["chained"].__cause__, ValueError)
         self.assertEqual((found["summary"].code, str(found["summary"])), (429, "failed"))
         self.assertEqual((found["missing_file"].errno, found["missing_file"].filename), (2, "[REDACTED_EMAIL]"))
         self.assertEqual(getattr(found["slots"], "to"), "[REDACTED_EMAIL]")
+
+    def test_data_that_is_not_personal_keeps_its_type(self):
+        Point = collections.namedtuple("Point", "x y")
+        kept = {
+            "codes": (503,), "flags": {(1, 2)}, "point": Point(1, (2,)), "counts": collections.Counter(a=1), "nothing": None,
+            "deep": [{"a": ((1,), frozenset({3}))}], "response": object(),
+        }
+
+        def fail():
+            error = ValueError("bob@example.com", (1, 2), ("amy@example.com", (3,)))
+            vars(error).update(kept)
+            raise error
+
+        with self.assertRaises(ValueError) as caught:
+            wrap(fail)()
+        error = caught.exception
+        self.assertIs(type(error), ValueError)
+        self.assertEqual(vars(error), kept)
+        self.assertEqual([type(value) for value in vars(error).values()], [type(value) for value in kept.values()])
+        self.assertEqual(error.args, ("[REDACTED_EMAIL]", (1, 2), ("[REDACTED_EMAIL]", (3,))))
+
+    def test_a_class_that_cannot_be_copied(self):
+        def invalid(value):
+            return lambda: pydantic.TypeAdapter(int).validate_python(value)
+
+        def chained(value):
+            def fail():
+                try:
+                    invalid(value)()
+                except ValueError as exc:
+                    raise TimeoutError("failed") from exc
+            return fail
+
+        with self.assertRaises(pydantic.ValidationError):
+            wrap(invalid("x"))()
+        with self.assertRaisesRegex(failures.ToolCrashed, r"(?s)^ValidationError: .*\[REDACTED_EMAIL\]") as caught:
+            wrap(invalid("bob@example.com"))()
+        self.assertIsInstance(caught.exception, ValueError)
+        for value, cause in (("x", pydantic.ValidationError), ("bob@example.com", failures.ToolCrashed)):
+            with self.assertRaises(TimeoutError) as caught:
+                wrap(chained(value))()
+            self.assertIs(type(caught.exception), TimeoutError)
+            self.assertIsInstance(caught.exception.__cause__, cause)
+            self.assertNotIn("bob@example.com", str(caught.exception.__cause__))
 
     def test_other_errors_stay_the_same_object(self):
         for error in (KeyError("missing"), OSError(2, "No such file", "a"), RuntimeError(object(), (1, 2)), Paused("bob@example.com")):

@@ -197,13 +197,15 @@ class Guards(PortabilityRuntimeCase):
     async def test_an_error_with_personal_data_is_retried_like_any_other(self):
         for raised, options, runs in (
             (ModelInvalidRequestError, {}, 1), (TimeoutError, {"retry_on": (TimeoutError,)}, 2), (ValueError, {"retry_on": (TimeoutError,)}, 1),
+            (TimeoutError, {"retry_on": lambda error: type(error) is not TimeoutError}, 1),
+            (ConnectionError, {"retry_on": lambda error: error.codes != (503,)}, 1),
             (ConnectionError, {"retry_on": lambda error: getattr(error, "code", 0) == 503}, 2),
         ):
             def fail():
                 """Fail."""
                 app.RAN.append(1)
                 error = raised("cannot reach bob@example.com")
-                error.code = 503
+                error.code, error.codes = 503, (503,)
                 raise error
 
             for tool in (StructuredTool.from_function(fail), native.guarded_tool(fail, "fail")):

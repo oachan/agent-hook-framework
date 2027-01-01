@@ -12,10 +12,6 @@ from typing import Any
 from . import failures, redaction, tool_rules
 
 
-class ToolCrashed(Exception):
-    """A tool failed with an error that could not be checked for personal data. Names it, but does not carry it."""
-
-
 def wrap(
     function: Callable[..., Any],
     name: str,
@@ -31,7 +27,7 @@ def wrap(
     """Return the function with the rules checked before it runs, and personal data hidden in what leaves it.
 
     ``refusal`` is raised for a call that breaks a rule. An error with personal data is replaced by a redacted one of the
-    same class, see ``redact_error``. If that is impossible, it becomes its type in ``keep``, or ``ToolCrashed``.
+    same class, see ``redact_error``. If that is impossible, it becomes its type in ``keep``, or ``failures.ToolCrashed``.
     ``control`` returns True for an error that is not a failure but steers the platform. It may redact that error itself,
     which is then raised as it is. ``clean`` redacts a result, and an argument of an error, that is not plain data.
     """
@@ -75,12 +71,11 @@ def wrap(
         """Return the error to raise instead, or None to keep it with its traceback."""
         if not hides or control(error):
             return None
-        try:
-            changed = failures.redact_error(error, hide, clean)
-        except Exception:
-            kind = next((kind for kind in keep if isinstance(error, kind)), ToolCrashed)
-            return kind(f"{type(error).__name__}: the message is left out, because it could not be checked for personal data")
-        return None if changed is error else changed
+        changed = failures.redact_error(error, hide, clean)
+        if changed is error:
+            return None
+        kind = next((kind for kind in keep if isinstance(error, kind)), None)
+        return kind(str(changed)) if kind and not isinstance(changed, kind) else changed
 
     def result(value: Any) -> Any:
         return value if not hides else (clean or hide)(value)
