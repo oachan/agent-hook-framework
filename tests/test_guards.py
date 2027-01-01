@@ -326,6 +326,43 @@ class Results(unittest.TestCase):
         frames = [frame.f_code.co_name for frame, _ in traceback.walk_tb(caught.exception.__traceback__)]
         self.assertNotIn("fail", frames)
 
+    def test_a_group_stays_a_group(self):
+        class Batch(ExceptionGroup):
+            pass
+
+        def invalid():
+            try:
+                pydantic.TypeAdapter(int).validate_python("bob@example.com")
+            except ValueError as exc:
+                return exc
+
+        async def together():
+            async def work(error):
+                raise error
+            async with asyncio.TaskGroup() as group:
+                group.create_task(work(invalid()))
+                group.create_task(work(OSError(2, "gone")))
+
+        def raised():
+            member = ValueError("ok")
+            error = Batch("import of bob@example.com", [member, Batch("b", [invalid()])])
+            member.__cause__, error.code, error.__cause__ = error, 503, KeyError("bob@example.com")
+            error.add_note("bob@example.com")
+            raise error
+
+        with self.assertRaises(ExceptionGroup) as caught:
+            asyncio.run(wrap(together)())
+        crashed, gone = caught.exception.exceptions
+        self.assertEqual((type(caught.exception), str(gone)), (ExceptionGroup, str(OSError(2, "gone"))))
+        self.assertIsInstance(crashed, failures.ToolCrashed)
+        with self.assertRaises(Batch) as caught:
+            wrap(raised)()
+        error = caught.exception
+        self.assertEqual((type(error), error.code, error.message), (Batch, 503, "import of [REDACTED_EMAIL]"))
+        self.assertIs(error.exceptions[0].__cause__, error)
+        self.assertEqual(type(error.exceptions[1]), Batch)
+        self.assertNotIn("bob@example.com", "".join(traceback.format_exception(error)) + repr(error) + str(vars(error)))
+
     def test_an_error_that_is_nested_too_deeply(self):
         def fail():
             error = ValueError("bob@example.com")

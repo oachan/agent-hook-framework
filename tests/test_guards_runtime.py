@@ -1,6 +1,8 @@
 """Tools that protect themselves, on ``agent.profile()`` (real Temporal and PostgreSQL) and on ``create_agent``."""
 
 import asyncio
+import datetime
+import decimal
 import os
 import traceback
 import unittest
@@ -13,6 +15,7 @@ if not {"TEMPORAL_ADDRESS", "AGENT_HOOK_STORE"} <= set(os.environ):
 import asyncpg
 import guards_app as app
 import portable_hooks_app
+import pydantic
 import runtime_app
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolRetryMiddleware
@@ -178,6 +181,33 @@ class Guards(PortabilityRuntimeCase):
                     self.assertEqual(content, expected)
                 self.assertIn("[REDACTED_EMAIL]", str(content))
 
+    async def test_langchain_content_blocks_stay_blocks(self):
+        day, price, png = datetime.date(2026, 1, 1), decimal.Decimal("1.50"), b"\x89PNG\r\n\x1a\n\xff0912345678"
+        block = {"type": "text", "text": "ok", "date": day, "more": [{"price": price}]}
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}
+
+        class Hidden(pydantic.BaseModel):
+            to: str = pydantic.Field(repr=False)
+
+        mail, label = "bob@example.com", "[REDACTED_EMAIL]"
+        for value, expected in (
+            ([block, image, "a"], [block, image, "a"]),
+            (({**block, "text": mail},), [{**block, "text": label}]),
+            ([{"type": "json", "error": ValueError(mail), "raw": mail.encode(), "model": Hidden(to=mail)}],
+             [{"type": "json", "error": label, "raw": label, "model": {"to": label}}]),
+        ):
+            plain = StructuredTool.from_function(lambda: value, name="blocks", description="Blocks.")
+
+            def blocks():
+                """Blocks."""
+                return value
+
+            call = {"type": "tool_call", "id": "c", "name": "blocks", "args": {}}
+            with self.subTest(expected=expected):
+                content = native.guarded_tool(blocks, "blocks").invoke(call).content
+                self.assertEqual(content, expected)
+                self.assertEqual(type(content), type(plain.invoke(call).content))
+
     def test_a_message_from_a_tool_does_not_count_as_the_model(self):
         mail = "bob@example.com"
         blocks = [{"type": "thinking", "thinking": mail, "signature": mail}, {"type": "text", "text": "ok", "id": mail}]
@@ -214,9 +244,16 @@ class Guards(PortabilityRuntimeCase):
                 self.assertEqual((content, status), (expected, "error"))
 
     async def test_an_error_with_personal_data_is_retried_like_any_other(self):
+        def Batch(message):
+            try:
+                pydantic.TypeAdapter(int).validate_python("bob@example.com")
+            except ValueError as error:
+                return ExceptionGroup(message, [error])
+
         for raised, options, runs in (
             (ModelInvalidRequestError, {}, 1), (TimeoutError, {"retry_on": (TimeoutError,)}, 2), (ValueError, {"retry_on": (TimeoutError,)}, 1),
             (TimeoutError, {"retry_on": lambda error: "already processed" not in str(error)}, 1),
+            (Batch, {"retry_on": lambda error: not isinstance(error, ExceptionGroup)}, 1),
             (TimeoutError, {"retry_on": lambda error: type(error) is not TimeoutError}, 1),
             (ConnectionError, {"retry_on": lambda error: error.codes != (503,)}, 1),
             (ConnectionError, {"retry_on": lambda error: getattr(error, "code", 0) == 503}, 2),
@@ -238,7 +275,7 @@ class Guards(PortabilityRuntimeCase):
                             ToolRetryMiddleware(max_retries=1, initial_delay=0, jitter=False, on_failure="continue", **options)])
                         try:
                             state = str(await assistant.ainvoke({"messages": [HumanMessage(self.new_script("fail", {}))]}))
-                        except raised as error:
+                        except Exception as error:
                             state = str(error)
                         self.assertEqual(len(app.RAN), runs)
                         self.assertEqual("bob@example.com" in state, "bob" in message and tool is not guarded)

@@ -27,6 +27,13 @@ def redact_error(
         result = scrubber.scrub(error)
     except RecursionError:  # Nested too deeply.
         return scrubber.crashed(error)
+    for item in scrubber.results():
+        for name in ("__cause__", "__context__"):
+            old = getattr(item, name)
+            if old is not None and (new := scrubber.scrub(old)) is not old:
+                suppressed = item.__suppress_context__
+                _set(item, name, new)
+                _set(item, "__suppress_context__", suppressed)
     if scrubber.dirty:
         for item in scrubber.seen:
             if item is not outer:
@@ -51,7 +58,9 @@ class _Scrubber:
             self._results[id(error)] = error
             self.seen.append(error)
             try:
-                self._change(error)
+                if isinstance(error, BaseExceptionGroup):
+                    self._results[id(error)] = self._regroup(error)
+                self._change(self._results[id(error)])
             except RecursionError:  # Going on with the next part would take ever longer.
                 raise
             except Exception:
@@ -59,9 +68,26 @@ class _Scrubber:
                 self._results[id(error)] = self.crashed(error)
         return self._results[id(error)]
 
+    def results(self) -> list[BaseException]:
+        """Return every error that is left, except the one that was there before."""
+        return [self._results[id(error)] for error in self.seen]
+
+    def _regroup(self, error: BaseExceptionGroup) -> BaseExceptionGroup:
+        """Return the group, or one of the same class if it needs another title or member, which are read-only."""
+        title, members = self._clean(error.message), [self.scrub(item) for item in error.exceptions]
+        if title is error.message and all(new is old for new, old in zip(members, error.exceptions)):
+            return error
+        group = BaseExceptionGroup.__new__(type(error), title, members)
+        for name, value in _attributes(error).items():
+            _set(group, name, value)
+        for name in ("__cause__", "__context__", "__suppress_context__"):
+            _set(group, name, getattr(error, name))
+        return group
+
     def _change(self, error: BaseException) -> None:
         """Replace what is not clean. Raises if the class does not allow that."""
-        arguments = [self._clean(item, self._content) for item in error.args]
+        # The arguments of a group are its title and members.
+        arguments = error.args if isinstance(error, BaseExceptionGroup) else [self._clean(item, self._content) for item in error.args]
         if any(new is not old for new, old in zip(arguments, error.args)):
             _set(error, "args", tuple(arguments))
         for name, value in _attributes(error).items():
@@ -70,10 +96,8 @@ class _Scrubber:
             if (label := self._clean(name)) is not name:
                 vars(error)[label] = vars(error).pop(name)
         for name in ("__cause__", "__context__"):
-            if (old := getattr(error, name)) and (new := self.scrub(old)) is not old:
-                suppressed = error.__suppress_context__
-                _set(error, name, new)
-                _set(error, "__suppress_context__", suppressed)
+            if (linked := getattr(error, name)) is not None:
+                self.scrub(linked)  # And set at the end, when all that need another object have one.
 
         if not self._is_safe(error) and type(error).__str__ is BaseException.__str__:
             _set(error, "args", (self._clean(str(error)),))  # An object among the arguments shows it.
@@ -145,6 +169,7 @@ def _attributes(error: BaseException) -> dict[str, Any]:
     for cls in type(error).__mro__:
         for name, item in vars(cls).items():
             if (inspect.ismemberdescriptor(item) or inspect.isgetsetdescriptor(item)) and not name.startswith("__"):
-                if name != "args" and hasattr(error, name):
+                known = name == "args" or cls is BaseExceptionGroup
+                if not known and hasattr(error, name):
                     values[name] = getattr(error, name)
     return values | vars(error)

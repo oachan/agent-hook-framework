@@ -16,7 +16,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.load import dumpd
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage, convert_to_openai_messages
 from langchain_core.tools import StructuredTool, ToolException
-from langchain_core.tools.base import ToolOutputMixin
+from langchain_core.tools.base import TOOL_MESSAGE_BLOCK_TYPES, ToolOutputMixin
 from langgraph.errors import GraphBubbleUp, ParentCommand
 from langgraph.types import Command, Overwrite, Send
 
@@ -420,6 +420,30 @@ def _read_skill(reader: Any, description: str) -> StructuredTool:
     return StructuredTool.from_function(read_skill, name=_skills.name(), description=description, handle_tool_error=True)
 
 
+def _is_block(item: Any) -> bool:
+    """Whether LangChain takes an item of a result for content. It writes a list with any other item as text."""
+    return isinstance(item, str) or isinstance(item, dict) and item.get("type") in TOOL_MESSAGE_BLOCK_TYPES
+
+
+def _map_objects(value: Any, change: Callable[[Any], Any]) -> Any:
+    """Change everything in the data that JSON has no form for."""
+    if isinstance(value, dict):
+        return {key: _map_objects(item, change) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_map_objects(item, change) for item in value]
+    return value if value is None or isinstance(value, (str, int, float)) else change(value)
+
+
+def _check_object(value: Any, redactor: _Redactor) -> Any:
+    """Return the object, or its redacted text if that holds personal data. Bytes that are not text are a file."""
+    try:
+        text = value.decode() if isinstance(value, (bytes, bytearray)) else str(value)
+    except UnicodeDecodeError:
+        return value
+    changed = redactor._data(text)
+    return value if changed == text else changed
+
+
 def guarded_tool(
     function: Callable[..., Any],
     name: str,
@@ -444,6 +468,10 @@ def guarded_tool(
         redactor = _Redactor(settings)
         if kept:
             return redactor.result(value)
+        if isinstance(value, (list, tuple)) and all(_is_block(item) for item in value):
+            # These stay blocks, also with an image as bytes or a date in them.
+            content = ToolMessage(list(value), tool_call_id="").model_dump()["content"]
+            return redactor._content(_map_objects(content, lambda item: _check_object(item, redactor)))
         try:
             json.dumps(value)
         except (TypeError, ValueError, RecursionError):
