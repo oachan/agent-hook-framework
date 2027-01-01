@@ -28,14 +28,20 @@ def _number(data: bytes, start: int, length: int = 4, order: str = "big") -> int
     return int.from_bytes(part, order)
 
 
+def _ends(data: bytes, position: int) -> bool:
+    return not data[position:].strip(b"\0\r\n")
+
+
 def _png(data: bytes) -> bool:
     position = 8
+    if data[12:16] != b"IHDR":
+        return False
     while True:
         end = position + 8 + _number(data, position)
         if _number(data, end) != crc32(data[position + 4:end]):
             return False
         if data[position + 4:position + 8] == b"IEND":
-            return True
+            return _ends(data, end + 4)
         position = end + 4
 
 
@@ -63,7 +69,7 @@ def _gif(data: bytes) -> bool:
         while data[position]:
             position += 1 + data[position]
         position += 1
-    return True
+    return _ends(data, position + 1)
 
 
 def _riff(data: bytes) -> bool:
@@ -72,7 +78,9 @@ def _riff(data: bytes) -> bool:
 
 def _zip(data: bytes) -> bool:
     end = data.rfind(b"PK\x05\x06")
-    return end >= 0 and _number(data, end + 12, order="little") + _number(data, end + 16, order="little") == end
+    return end >= 0 and _number(data, end + 12, order="little") + _number(data, end + 16, order="little") == end and (
+        end + 22 + _number(data, end + 20, 2, "little") == len(data)
+    )
 
 
 def _ogg(data: bytes) -> bool:
@@ -91,7 +99,7 @@ def _mp4(data: bytes) -> bool:
         size = _number(data, position)
         if size == 1:
             size = _number(data, position + 8, 8)
-        elif size == 0:  # Up to the end.
+        elif size == 0 and data[position + 4:position + 8] == b"mdat":  # Up to the end.
             size = len(data) - position
         if size < 8:
             return False

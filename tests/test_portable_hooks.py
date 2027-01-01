@@ -384,6 +384,11 @@ class Redaction(unittest.TestCase):
             {"type": "file", "data": "//server/0912345678/documents/report"}, {"type": "audio", "url": "//server/0912345678/a/b"},
             {"type": "file", "data": "T2dnUwAC-0912345678-report"},
             {"type": "file", "data": "iVBORw0KGgowMDAwSUhEUnh4-0912345678-report"},
+            {"type": "file", "data": "R0lGODlhAQABAAAAADs7-0912345678-report"},
+            {"type": "file", "data": "iVBORw0KGgoAAAAASUVORK5CYII7-0912345678-report"},
+            {"type": "file", "data": "AAAADGZ0eXBpc29tAAAAADs7-0912345678-report"},
+            *({"type": "file", "data": base64.b64encode(whole + bytes(-len(whole) % 3)).decode() + "/0912345678/report"}
+              for whole in FILES.values()),
             {"type": "file", "data": "R0lGODlh-0912345678-report"}, {"type": "file", "data": "/9j/0912345678/customers/list"},
             {"type": "image", "data": "reports_0912345678_quarterly_x"},
             {"type": "file", "url": f"data:text/plain;base64,{note}"},

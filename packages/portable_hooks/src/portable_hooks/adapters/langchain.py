@@ -186,7 +186,7 @@ class _Redactor:
                 result[key] = redaction.redact_message({key: item}, *self._settings).get(key, item)
             else:
                 result[key] = self._data(item)
-        if not {"data", "kwargs"} & result.keys() and kind in ("assistant", "ai", "AIMessageChunk"):
+        if kind in ("assistant", "ai", "AIMessageChunk"):
             known = result.get("response_metadata")
             result["response_metadata"] = {**(known if isinstance(known, dict) else {}), **_ADDED}
         return result

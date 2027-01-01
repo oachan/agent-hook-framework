@@ -309,6 +309,9 @@ class PortableHooks(PortabilityRuntimeCase):
             "raw call": lambda: AIMessage("", additional_kwargs={"tool_calls": [raw]}),
             "dictionary": lambda: {"role": "assistant", "content": "", "tool_calls": [call]},
             "dictionary with a type": lambda: {"type": "ai", "content": "", "tool_calls": [call], "response_metadata": {"a": 1}},
+            "dictionary with other fields": lambda: {
+                "role": "assistant", "content": "x", "data": {"a": 1}, "kwargs": 1, "tool_calls": [raw],
+            },
             "constructor": lambda: dumpd(AIMessage("", tool_calls=[call])),
         }
         for form, reply in replies.items():
