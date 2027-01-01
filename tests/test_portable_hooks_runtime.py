@@ -98,7 +98,7 @@ class PortableHooks(PortabilityRuntimeCase):
                 self.assertEqual((requests, paid), await self.on_langchain(task, middleware))
                 self.assertEqual(len(requests), 4)
                 self.assertEqual(paid, [50] if name in ("rules", "all") else [50, 500])
-                text = str(requests)
+                text = str(requests).replace(task.split(":")[0], "")  # A random key may hold the same digits.
                 self.assertEqual("bob@example.com" in text or "4111" in text or "0912" in text, name not in ("redaction", "all"))
                 last = requests[-1]
                 if name in ("clearing", "all"):
@@ -205,6 +205,15 @@ class PortableHooks(PortabilityRuntimeCase):
             "object with a space that does not break": lambda call_id: {"mail": "\xa0" + secret, "at": datetime(2026, 1, 1)},
             "bytes": lambda call_id: ("信箱" + secret).encode(),
             "domain and name": lambda call_id: "CORP\\" + secret,
+            "data with a signature": lambda call_id: ToolMessage(
+                [{"type": "json", "content": [{"signature": {secret: secret}, "mail": secret}]}], tool_call_id=call_id,
+            ),
+            "data like blocks": lambda call_id: ToolMessage([
+                {"type": "document", "content": [{"type": "text", "id": secret, "signature": secret}]},
+                {"type": "tool_call", "name": {secret: secret}}, {"type": "reasoning", "reasoning": secret},
+                {"type": "tool_result", "tool_use_id": secret, "content": [{"type": "text", "text": secret, "id": secret}]},
+                {"type": "document", "source": {"type": "text", "data": secret}},
+            ], tool_call_id=call_id),
             "message": message,
             "list of messages": lambda call_id: [message(call_id)],
             "command": lambda call_id: Command(update={"messages": [message(call_id)], "note": secret}),
@@ -248,7 +257,7 @@ class PortableHooks(PortabilityRuntimeCase):
                     self.assertNotIn(secret, str([item.model_dump() for item in saved]))
                     [result] = [item for item in saved if item.type == "tool"]
                     self.assertEqual(result.tool_call_id, "c0")
-                    self.assertIn("[REDACTED_EMAIL]", result.content)
+                    self.assertIn("[REDACTED_EMAIL]", str(result.content))
                     if "note" in state:
                         self.assertEqual(state["note"], secret)
 

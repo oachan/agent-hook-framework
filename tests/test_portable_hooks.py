@@ -6,6 +6,7 @@ import sys
 import time
 import unittest
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 
 SOURCE = Path(__file__).parents[1] / "packages" / "portable_hooks" / "src"
@@ -112,7 +113,7 @@ class Redaction(unittest.TestCase):
     def test_identifiers_stay_equal_in_every_form(self):
         rule = ([], {"reference": r"ref-\d+"})
         block = {"type": "tool_use", "id": "ref-1", "name": "ref-2", "input": {"id": "ref-3"}}
-        self.assertEqual(redact_content([block], *rule), [{**block, "input": {"id": "[REDACTED_REFERENCE]"}}])
+        self.assertEqual(redact_content([block], *rule, from_model=True), [{**block, "input": {"id": "[REDACTED_REFERENCE]"}}])
         changed = redact_message({"content": "", "additional_kwargs": {
             "function_call": {"name": "ref-2", "arguments": '{"id": "ref-3"}'}, "note": "ref-4",
             "__openai_function_call_ids__": {"ref-1": "ref-5"},
@@ -171,7 +172,7 @@ class Redaction(unittest.TestCase):
 
     def test_provider_fields_survive(self):
         signed = {"type": "text", "text": "hi", "extras": {"signature": "A123456789"}}
-        self.assertEqual(redact_content([signed]), [signed])
+        self.assertEqual(redact_content([signed], from_model=True), [signed])
         merged = redact_content([
             {"type": "text", "text": "bob@exam", "citations": [1]}, {"type": "text", "text": "ple.com", "citations": None},
         ])
@@ -194,9 +195,10 @@ class Redaction(unittest.TestCase):
         )
         redact('{"to": "bob@example.com", "half": "\\ud83d"}').encode()
 
-    def test_content_blocks_keep_what_the_provider_checks(self):
+    def test_replies_keep_what_the_provider_checks(self):
         signed = {"type": "thinking", "thinking": "bob@example.com", "signature": "s"}
-        self.assertEqual(redact_content([
+        replies = partial(redact_content, from_model=True)
+        self.assertEqual(replies([
             signed, {"type": "text", "text": "bob@example.com "}, "bob@example.com",
             {"type": "tool_use", "id": "bob@example.com", "name": "mail", "input": {"to": "bob@example.com"}},
             {"unknown": "bob@example.com"},
@@ -207,6 +209,73 @@ class Redaction(unittest.TestCase):
             {"unknown": "[REDACTED_EMAIL]"},
             {"type": "file", "file": {"filename": "[REDACTED_EMAIL]", "file_data": "data:,bob@example.com"}},
         ])
+        # Any kind of call and result, also those that are not known yet.
+        rule = ([], {"reference": r"srv-\d+"})
+        for call, answer, key in (
+            ("server_tool_use", "advisor_tool_result", "tool_use_id"), ("tool_search_call", "tool_search_output", "call_id"),
+            ("new_call", "new_output", "call_id"),
+        ):
+            pair = [{"type": call, "id": "srv-1", key: "srv-1"}, {"type": answer, key: "srv-1", "content": [{"type": "x", "id": "srv-1"}]}]
+            self.assertEqual(replies(pair, *rule), pair)
+
+    def test_who_wrote_a_message_decides_what_stays(self):
+        mail, label = "bob@example.com", "[REDACTED_EMAIL]"
+        block = {"type": "tool_result", "tool_use_id": mail, "id": mail, "signature": mail, "content": [{"type": "text", "text": mail}]}
+        clean = [{"type": "text", "text": label}]
+        hidden = {"type": "tool_result", "tool_use_id": label, "id": label, "signature": label, "content": clean}
+        for message, expected in (
+            ({"role": "assistant"}, {**block, "content": clean}),
+            ({"type": "ai"}, {**block, "content": clean}),
+            ({"role": "tool", "tool_call_id": "c"}, hidden),
+            ({"role": "user"}, {**hidden, "tool_use_id": mail, "id": mail}),  # The ID that pairs it with a call.
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(redact_message({**message, "content": [block]})["content"], [expected])
+        self.assertEqual(redact_content([block]), [hidden])
+        # A tool can not pass its message off as a reply.
+        for claim in ({"role": "assistant", "type": "tool"}, {"role": "assistant", "tool_call_id": "c"}):
+            self.assertEqual(redact_message({**claim, "content": [block]})["content"], [hidden])
+        kept = {"type": "non_standard", "value": {"type": "thinking", "thinking": mail, "signature": "s"}}
+        self.assertEqual(redact_content([kept], from_model=True), [kept])
+        # The ID that pairs a result with its call stays in the content too, but nowhere else.
+        paired = {"role": "tool", "tool_call_id": mail, "content": [{**block, "by": mail}]}
+        self.assertEqual(redact_message(paired)["content"][0]["tool_use_id"], mail)
+        self.assertEqual(redact_message(paired)["content"][0]["by"], label)
+
+    def test_media_in_a_tool_result(self):
+        mail, label, data = "bob@example.com", "[REDACTED_EMAIL]", "iVBORw0KGgo/0912345678+" + "AbC9" * 20
+        for block in (
+            {"type": "image", "base64": data, "mime_type": "image/png"}, {"type": "image", "url": f"https://x.test/a.png?by={mail}"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}}, {"type": "file", "file": {"file_id": "file-0912345678"}},
+            {"type": "tool_result", "tool_use_id": "c", "content": [{"type": "image", "base64": data}]},
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(redact_content([block]), [block])
+        wrapped = "\n".join([data[:64], data[64:]]) + "\n"
+        encoded = {"type": "file", "source_type": "base64", "mime_type": "text/plain", "data": data}
+        for block in ({"type": "image", "base64": wrapped}, encoded):
+            self.assertEqual(redact_content([block]), [block])
+        # Text in the place of bytes is checked, even without any punctuation.
+        note = f"Customer Bob Lee phone 0912345678 please call back tomorrow {'and again ' * 5}"
+        for block in (
+            {"type": "file", "data": mail}, {"type": "image", "url": mail}, {"type": "file", "file": {"file_data": f"data:,{mail}"}},
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": note}},
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "0912345678-" * 8}},
+            {"type": "file", "mime_type": "text/plain", "data": "0912345678-" * 8},
+            {"type": "file", "data": note}, {"type": "file", "data": note.replace(" ", "\n")},
+            {"type": "file", "url": f"data:text/plain;base64,{note}"},
+        ):
+            with self.subTest(block=block):
+                changed = str(redact_content([block]))
+                self.assertIn("[REDACTED_", changed)
+                self.assertNotIn(mail, changed)
+                self.assertNotIn("0912345678", changed)
+        started = time.perf_counter()
+        for value in ("a" * 64 + " " * 200000 + "!", ("a" * 64 + "\n") * 5000 + "!", "a" * 400000 + "!"):
+            redact_content([{"type": "image", "data": value}])
+        self.assertLess(time.perf_counter() - started, 5)
 
     def test_own_patterns_and_unsafe_settings(self):
         self.assertEqual(redact("EMP-123 bob@example.com", [], {"employee": r"EMP-\d+"}), "[REDACTED_EMPLOYEE] bob@example.com")
@@ -234,12 +303,99 @@ class Redaction(unittest.TestCase):
         # This may be a line break, so its letter stays.
         self.assertEqual(redact(r"CORP\nancy@example.com"), r"CORP\n[REDACTED_EMAIL]")
 
+    def test_plain_data_in_content_is_not_taken_for_a_provider_block(self):
+        mail, label = "probe@example.com", "[REDACTED_EMAIL]"
+        record = {"signature": {mail: mail}, "mail": mail, "id": mail, "call_id": [mail], "cache_control": {"by": mail}}
+        hidden = {"signature": {label: label}, "mail": label, "id": label, "call_id": [label], "cache_control": {"by": label}}
+        for block, expected in (
+            ({"type": "json", "content": [record]}, {"type": "json", "content": [hidden]}),
+            ({"type": "customer", **record}, {"type": "customer", **hidden}),
+            (record, hidden),
+            *(({"type": kind, **record}, {"type": kind, **hidden}) for kind in ("phone_call", "input_form", "document")),
+            ({"type": "document", "extras": {"id": mail}}, {"type": "document", "extras": {"id": label}}),
+            ({"type": "document", "content": [{"type": "phone_call", **record}]},
+             {"type": "document", "content": [{"type": "phone_call", **hidden}]}),
+            ({"type": {mail: mail}}, {"type": {label: label}}),
+            ({"type": "tool_result", "tool_use_id": mail, "content": [record]},
+             {"type": "tool_result", "tool_use_id": label, "content": [hidden]}),
+            ({"type": "document", "content": [{"type": "text", "id": mail, "signature": "contact:0912345678:xxxxxxxxxxxxxxxx"}]},
+             {"type": "document", "content": [
+                 {"type": "text", "id": label, "signature": "contact:[REDACTED_TW_MOBILE]:xxxxxxxxxxxxxxxx"}]}),
+            ({"type": "tool_call", "name": {mail: mail}}, {"type": "tool_call", "name": {label: label}}),
+            *(({"type": kind, "name": mail, kind: mail}, {"type": kind, "name": label, kind: label})
+              for kind in ("tool_use", "reasoning", "thinking", "function_call_output")),
+            ({"type": "text", "text": "a", "signature": mail}, {"type": "text", "text": "a", "signature": label}),
+            ({"type": "text", "text": "a", "extras": {"signature": {mail: 1}}},
+             {"type": "text", "text": "a", "extras": {"signature": {label: 1}}}),
+            ({"type": "file", "data": "eA==", "by": record}, {"type": "file", "data": "eA==", "by": hidden}),
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(redaction.redact_content([block]), [expected])
+
+    def test_split_text_is_found_in_every_form(self):
+        label = "[REDACTED_EMAIL]"
+        for fields in ({"type": "input_text"}, {"type": "output_text"}, {}):
+            split = [{**fields, "text": "bob@"}, {**fields, "text": "example.com"}]
+            self.assertEqual(redaction.redact_content(split), [{**fields, "text": label}])
+        inner = json.dumps([{"type": "text", "text": "bob@"}, {"type": "text", "text": "example.com"}])
+        for blocks in (["result: ", inner], [inner, " end"], ["a ", inner, " end"]):
+            found = redaction.redact_content(blocks)
+            self.assertEqual(found[blocks.index(inner)], json.dumps([{"type": "text", "text": label}]))
+        # Records in plain data stay separate, whatever they look like.
+        for fields in ({}, {"type": "output_text"}, {"n": 1}):
+            comments = [{**fields, "text": text} for text in ("bob@example.com", "paid 300", "amy@example.com")]
+            hidden = [{**fields, "text": text} for text in (label, "paid 300", label)]
+            self.assertEqual(redact({"comments": comments}), {"comments": hidden})
+            self.assertEqual(json.loads(redaction.redact_content(["a ", json.dumps(comments)])[1]), hidden)
+        data = json.dumps({"r": [{"type": "text", "text": "bob@"}, {"type": "text", "text": "example.com"}], "keep": "data"})
+        self.assertEqual(redaction.redact_content(["a ", data])[1], redact(data))
+
+    def test_json_beside_other_text_may_be_nested_deeply(self):
+        deep = '{"a":' * 600 + "4111111111111111" + "}" * 600
+        self.assertNotIn("4111111111111111", str(redaction.redact_content([deep, "x"])))
+        text = "bob@example.com"
+        for _ in range(10):
+            text = json.dumps([{"type": "text", "text": text}, {"type": "text", "text": "x"}])
+        started = time.perf_counter()
+        self.assertNotIn("bob@example.com", str(redaction.redact_content([text, "x"])))
+        self.assertLess(time.perf_counter() - started, 5)
+
+    def test_merging_blocks_loses_no_entry(self):
+        first, second, label = "probe@example.com", "other@example.com", "[REDACTED_EMAIL]"
+
+        def text(value, **fields):
+            return {"type": "text", "text": value, **fields}
+
+        [merged] = redaction.redact_content([
+            text("bob@exa", **{first: 1, "extras": {first: 1}}), text("mple.com", **{second: 2, "extras": {second: 2}}),
+        ])
+        self.assertEqual(merged, text(label, **{label: 1, f"{label}#2": 2, "extras": {label: 1, f"{label}#2": 2}}))
+        [merged] = redaction.redact_content([text("bob@exa", **{first: 1}), text("mple.com", **{second: None})])
+        self.assertEqual(merged, text(label, **{label: 1, f"{label}#2": None}))
+        data = {first: 1, second: 2, "list": [{first: second, "n": {second: 3, first: 4}}], "a": "{"}
+        for around in (["prefix "], ["prefix ", " suffix"], [json.dumps(data)]):
+            blocks = redaction.redact_content([text(around[0]), text(json.dumps(data)), *map(text, around[1:])])
+            self.assertEqual(json.loads(blocks[1]["text"]), redact(data))
+            self.assertEqual(redact(data)["list"][0]["n"], {label: 3, f"{label}#2": 4})
+        # JSON in text stays valid, and keeps every entry, wherever the text is split.
+        for written in (json.dumps(data), json.dumps(data, indent=1), json.dumps([data, data]), '{"n":4111111111111111.5,"keep":1}'):
+            expected, whole = redact(json.loads(written)), f"prefix [ {written} suffix"
+            for cut in range(len(whole) + 1):
+                blocks = redaction.redact_content([whole[:cut], whole[cut:]])
+                joined = "".join(block if isinstance(block, str) else block["text"] for block in blocks)
+                self.assertEqual((joined[:9], joined[-7:]), ("prefix [ ", " suffix"))
+                self.assertEqual(json.loads(joined[9:-7]), expected, cut)
+        self.assertEqual(redact('{"a": [ {"a": ' * 3), '{"a": [ {"a": ' * 3)
+        # Equal keys in one object are all kept too.
+        repeated = '{"probe@example.com": 1, "probe@example.com": 2}'
+        self.assertEqual(redaction.redact_content(["a ", repeated])[1], redact(repeated))
+
     def test_keys_of_content_blocks_are_covered_too(self):
         mail = "bob@example.com"
         block = {"type": "text", "text": mail, mail: "ok", "amy@example.com": mail, "extras": {mail: mail, "id": mail}}
         self.assertEqual(redaction.redact_content([block]), [{
             "type": "text", "text": "[REDACTED_EMAIL]", "[REDACTED_EMAIL]": "ok", "[REDACTED_EMAIL]#2": "[REDACTED_EMAIL]",
-            "extras": {"[REDACTED_EMAIL]": "[REDACTED_EMAIL]", "id": mail},
+            "extras": {"[REDACTED_EMAIL]": "[REDACTED_EMAIL]", "id": "[REDACTED_EMAIL]"},
         }])
         # A custom pattern does not rename the fields that a provider needs.
         plain = [{"type": "text", "text": "a"}]
@@ -304,6 +460,7 @@ class Clearing(unittest.TestCase):
             {"type": "text", "text": long}, {"type": "output_text", "text": long}, {"text": long}, long,
             {"type": "json", "json": {"k": long}}, {"type": "json", "text": "x", "json": {"k": long}}, {"k": long},
             {"text": "x", "data": {"k": long}}, {"type": "json", "json": [{"type": "file", "name": long}]},
+            {"type": "json", "text": "x", "content": [{"type": "file", "name": long}]},
             {"type": "document", "source": {"type": "text", "data": long}}, {"type": "text-plain", "text": long},
             {"type": "document", "title": long, "source": {"type": "url", "url": long}},
             {"type": "tool_result", "tool_use_id": "c", "content": [{"type": "text", "text": long}, image]},
