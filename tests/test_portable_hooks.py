@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import time
+import tracemalloc
 import unittest
 from copy import deepcopy
 from functools import partial
@@ -297,6 +298,14 @@ class Redaction(unittest.TestCase):
         started = time.perf_counter()
         self.assertNotIn("EMP-", redact(f'log {{"m":"{logged}"}}', patterns={"emp": r"EMP-\d+"}))
         self.assertLess(time.perf_counter() - started, 3)
+        tokens = " ".join(f"TOK-{number:03}" + "a" * 5000 for number in range(25))
+        written = f'log {{"m":"{tokens} {" ".join(map(str, range(40000)))}"}}'
+        tracemalloc.start()
+        try:
+            self.assertNotIn("TOK-", redact(written, patterns={"token": r"TOK-\w+"}))
+            self.assertLess(tracemalloc.get_traced_memory()[1], 100 * len(written))
+        finally:
+            tracemalloc.stop()
         for wrap in (lambda inner: json.dumps({"a": inner}), lambda inner: "a " + json.dumps([text("a@b.co"), text(inner)])):
             value = mail
             for _ in range(12):  # Each level about doubles the length, by its escapes.

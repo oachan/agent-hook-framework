@@ -69,7 +69,7 @@ _MODEL = {"assistant", "ai", "AIMessageChunk"}
 _PROVIDER_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)$|(?:Id|Signature)$|^encrypted_")
 _ARGUMENTS = {"input", "args", "arguments", "parameters", "action"}
 # In valid JSON: a string, with the colon after a key, a brace, or another plain value.
-_JSON_TOKEN = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:)?|[{}]|-?\d[\d.eE+-]*|true|false|null|NaN|-?Infinity')
+_JSON_TOKEN = re.compile(r'("(?:[^"\\]++|\\.)*+")(\s*:)?|[{}]|-?\d[\d.eE+-]*|true|false|null|NaN|-?Infinity')
 _JSON_ESCAPE = re.compile(r"\\+(?:u[0-9a-fA-F]{4}|.)")  # Also of JSON in JSON.
 _LABEL = re.compile(r".*\[REDACTED_[A-Z0-9_]+\].*?(?=#\d+$|$)", re.DOTALL)
 _PROTOCOL_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)_*$")
@@ -653,16 +653,17 @@ def _replacements(
 
 
 def _found_in(text: str, matches: set[str]) -> set[str]:
-    """Return the matches that the text still shows. Reads the text once for many matches of one length."""
+    """Return the matches that the text still shows. Many of one length are looked up by how they start, in one pass."""
     lengths: dict[int, list[str]] = {}
     for match in matches:
-        lengths.setdefault(len(match), []).append(match)
+        lengths.setdefault(min(len(match), 32), []).append(match)
     found = set()
     for length, group in lengths.items():
-        if len(group) < 20:
-            found.update(match for match in group if match in text)
-        else:
-            found.update({text[start:start + length] for start in range(len(text) - length + 1)}.intersection(group))
+        if len(group) >= 20:
+            wanted = {match[:length] for match in group}
+            shown = {part for start in range(len(text) - length + 1) if (part := text[start:start + length]) in wanted}
+            group = [match for match in group if match[:length] in shown]
+        found.update(match for match in group if match in text)
     return found
 
 
