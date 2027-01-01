@@ -4,7 +4,8 @@ import json
 import math
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from functools import partial
 from typing import Any
 
 
@@ -39,11 +40,21 @@ DEFAULT_KINDS = tuple(KINDS)
 
 SIGNED = {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
 MEDIA = {"image", "image_url", "audio", "input_audio", "video", "file"}
-_MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
-FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature", "cache_control"}
-_FIELDS = FIXED | MEDIA | _MEDIA_DATA | {"text", "content", "extras", "name", "input", "output"}  # Never renamed.
 CALLS = {"tool_use", "server_tool_use", "tool_call", "server_tool_call", "function_call"}  # Their name is a tool.
-_JSON_VALUE = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*')  # A string or a number in valid JSON.
+RESULTS = {"tool_result", "search_result"}  # Their content is a list of blocks.
+FIXED = {"type", "id", "call_id", "tool_use_id", "tool_call_id", "signature"}
+_MEDIA_DATA = {"data", "base64", "url", "image_url", "file_data", "file_id"}
+# Never renamed.
+_FIELDS = FIXED | MEDIA | _MEDIA_DATA | {"cache_control", "text", "content", "extras", "name", "input", "output"}
+# An address, an uploaded file, or encoded bytes, maybe in long lines. Anything else in a media field, such as text with
+# spaces, is checked like other data.
+_BASE64 = r"(?:[A-Za-z0-9+/_-]{60,}\r?\n)*[A-Za-z0-9+/_-]*={0,2}\s*"
+_MEDIA_VALUE = re.compile(rf"(?:https?|gs|s3)://\S+|file[-_]\w+|data:[^,\s]*;base64,{_BASE64}|(?=[^\s=]{{60}}){_BASE64}")
+_MODEL = {"assistant", "ai", "AIMessageChunk"}
+_TYPE_NAME = re.compile(r"[a-z][a-z0-9_-]*")
+# In valid JSON: a string, with the colon after a key, a bracket, or a number.
+_JSON_TOKEN = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:)?|[{}]|-?\d[\d.eE+-]*')
+_LABEL = re.compile(r".*\[REDACTED_[A-Z0-9_]+\].*?(?=#\d+$|$)", re.DOTALL)
 _PROTOCOL_KEY = re.compile(r"(?:^|_)(?:ids?|signatures?)_*$")
 
 
@@ -77,14 +88,13 @@ def redact(value: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[s
     if isinstance(value, str):
         if value.lstrip()[:1] in ("{", "[", '"'):
             try:
-                data = json.loads(value, object_pairs_hook=_keep_repeated, parse_float=_Float)
+                data = _read_json(value)
                 changed = redact(data, kinds, patterns)
                 start, end = len(value) - len(value.lstrip()), len(value.rstrip())
                 return value if changed == data else value[:start] + _write_json(changed) + value[end:]
             except (ValueError, RecursionError):
                 pass  # Not JSON, or nested too deeply: check it as text.
-        labels = [(start, end, _label(name)) for start, end, name in _join(_spans(value, kinds, patterns))]
-        return _replace(value, labels, 0, len(value))
+        return _replace(value, _changes(value, kinds, patterns), 0, len(value))
     if type(value) is int or isinstance(value, float) and math.isfinite(value) and value.is_integer():
         if abs(value) >= 10**100:
             return value  # Longer than any supported format, and Python limits how long a number it writes out.
@@ -119,15 +129,21 @@ def _names(value: Mapping[Any, Any], kinds: Sequence[str], patterns: Mapping[str
     return names
 
 
-def redact_content(content: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None) -> Any:
+def redact_content(
+    content: Any, kinds: Sequence[str] = DEFAULT_KINDS, patterns: Mapping[str, str] | None = None, *,
+    from_model: bool = False, ids: Collection[str] = (),
+) -> Any:
     """Redact message content: text, or a list of blocks.
 
-    Signed reasoning, media data, and identifiers pass through, because a provider rejects them when they change.
-    Personal data inside an image, a recording, or an attached file is therefore not covered.
+    Everything is redacted by default, since a tool may return data that looks like any block. Only the bytes and
+    addresses of media, and the given ``ids`` that pair the message with a call, stay.
+
+    ``from_model`` is for replies: their identifiers, signatures, and reasoning came from the provider, which rejects
+    them when they change. Whoever knows where the content came from decides this; its form does not.
     """
     if not isinstance(content, list):
         return redact(content, kinds, patterns)
-    return _redact_blocks(content, _block, kinds, patterns)
+    return _redact_blocks(content, _model_block if from_model else partial(_block, ids=ids), kinds, patterns, in_content=True)
 
 
 def redact_message(
@@ -136,9 +152,17 @@ def redact_message(
     """Return the fields of a message that may hold personal data, redacted.
 
     Uses ``content``, ``name``, ``additional_kwargs``, and the ``args`` in ``tool_calls`` and ``invalid_tool_calls``,
-    where present. Identifiers that pair a call with its result stay the same everywhere. An author name with personal data is removed, since providers accept only plain names.
+    where present. Its ``role`` or ``type`` tells whether a model wrote it; see ``redact_content``. Identifiers that
+    pair a call with its result stay the same everywhere. An author name with personal data is removed, since providers
+    accept only plain names.
     """
-    changed: dict[str, Any] = {"content": redact_content(message.get("content"), kinds, patterns)}
+    role, content, ids = message.get("role") or message.get("type"), message.get("content"), [message.get("tool_call_id")]
+    if message.get("type") == "tool" or message.get("tool_call_id"):
+        role = "tool"  # Whatever role the tool gave its own message.
+    if role != "tool" and isinstance(content, list):  # Anthropic's own form has results in a user message.
+        ids = [block.get("tool_use_id") for block in content if isinstance(block, dict) and block.get("type") == "tool_result"]
+    ids = {item for item in ids if isinstance(item, str)}
+    changed: dict[str, Any] = {"content": redact_content(content, kinds, patterns, from_model=role in _MODEL, ids=ids)}
     if message.get("name") and redact(message["name"], kinds, patterns) != message["name"]:
         changed["name"] = None
     if message.get("additional_kwargs"):
@@ -153,32 +177,71 @@ def redact_message(
     return changed
 
 
-def _block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
-    if not isinstance(block, dict):
+def _block(
+    block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None, ids: Collection[str] = (),
+) -> Any:
+    """Redact a block from a tool or a user."""
+    kind = block.get("type") if isinstance(block, dict) else None
+    if not isinstance(kind, str):
         return redact(block, kinds, patterns)
-    if block.get("type") in SIGNED:
-        return block
-    media, call = block.get("type") in MEDIA, block.get("type") in CALLS
-    result = {}
+    media, result = kind in MEDIA, {}
+    # A text file may hold its text as it is, unless it says that it is encoded.
+    plain = str(block.get("mime_type") or block.get("media_type")).startswith("text/") and block.get("source_type") != "base64"
     for key, item in block.items():
-        if key in FIXED or call and key == "name" or media and key in _MEDIA_DATA and isinstance(item, str):
+        text = item if isinstance(item, str) else ""
+        if key == "type" and _TYPE_NAME.fullmatch(text) or key in FIXED - {"signature"} and text in ids:
             result[key] = item
-        elif key == "content":  # Blocks inside a tool result.
-            result[key] = redact_content(item, kinds, patterns)
-        elif key == "extras" and isinstance(item, dict):  # Where LangChain keeps a provider's own fields.
-            names = _names(item, kinds, patterns)
-            result[key] = {
-                name if name in FIXED else names[name]: value if name in FIXED else redact(value, kinds, patterns)
-                for name, value in item.items()
-            }
-        elif media and isinstance(item, dict):
-            result[key] = _block({**item, "type": block["type"]}, kinds, patterns)
-            if "type" not in item:
-                del result[key]["type"]
-            else:
-                result[key]["type"] = item["type"]
+        elif media and key in _MEDIA_DATA and not (plain and key == "data") and _MEDIA_VALUE.fullmatch(text):
+            result[key] = item
+        elif key == "content" and kind in RESULTS:
+            result[key] = redact_content(item, kinds, patterns, ids=ids)
+        elif isinstance(item, dict) and (media and key in MEDIA or key == "source" and kind in MEDIA | {"document"}):
+            result[key] = _media(item, kind if media else "file", partial(_block, ids=ids), kinds, patterns)
         else:
             result[key] = redact(item, kinds, patterns)
+    return _rename(result, kinds, patterns)
+
+
+def _model_block(block: Any, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> Any:
+    """Redact a block that a provider sent."""
+    kind = block.get("type") if isinstance(block, dict) else None
+    if not isinstance(kind, str):
+        return redact(block, kinds, patterns)
+    if kind in SIGNED:
+        return block
+    media, call, result = kind in MEDIA, kind in CALLS or kind.endswith("_call"), {}
+    for key, item in block.items():
+        if isinstance(item, str) and (key in FIXED or call and key == "name" or media and key in _MEDIA_DATA):
+            result[key] = item
+        elif key == "content":
+            result[key] = redact_content(item, kinds, patterns, from_model=True)
+        elif key == "extras" and isinstance(item, dict):  # Where LangChain keeps a provider's own fields.
+            kept = {name: value for name, value in item.items() if name in FIXED and isinstance(value, str)}
+            rest = {name: redact(value, kinds, patterns) for name, value in item.items()}
+            result[key] = {**_rename(rest, kinds, patterns), **kept}
+        elif kind == "non_standard" and key == "value":  # Where LangChain keeps a provider's own block.
+            result[key] = _model_block(item, kinds, patterns)
+        elif media and isinstance(item, dict):
+            result[key] = _media(item, kind, _model_block, kinds, patterns)
+        else:
+            result[key] = redact(item, kinds, patterns)
+    return _rename(result, kinds, patterns)
+
+
+def _media(
+    item: dict[str, Any], kind: str, redact_one: Callable[..., Any], kinds: Sequence[str], patterns: Mapping[str, str] | None,
+) -> dict[str, Any]:
+    """Redact the part of a media block that holds its data, which may have a type of its own, such as base64."""
+    if item.get("type") == "text":
+        return redact(item, kinds, patterns)
+    result = redact_one({**item, "type": kind}, kinds, patterns)
+    if "type" in item:
+        return {**result, "type": redact(item["type"], kinds, patterns)}
+    del result["type"]
+    return result
+
+
+def _rename(result: dict[Any, Any], kinds: Sequence[str], patterns: Mapping[str, str] | None) -> dict[Any, Any]:
     names = _names(result, kinds, patterns)
     return {key if key in _FIELDS else names[key]: item for key, item in result.items()}
 
@@ -196,9 +259,13 @@ def redact_raw_calls(call: Any, kinds: Sequence[str], patterns: Mapping[str, str
     }
 
 
-def _text(block: Any) -> str | None:
+def _text(block: Any, in_content: bool = False) -> str | None:
+    """Return the text of a text block. In plain data only ``type: text`` counts, since records may look like the rest."""
     if isinstance(block, dict):
-        block = block.get("text") if block.get("type") == "text" else None
+        known = block.get("type") == "text" or in_content and (
+            block.get("type") in ("input_text", "output_text") or block.keys() == {"text"}  # Bedrock gives no type.
+        )
+        block = block.get("text") if known else None
     return block if isinstance(block, str) else None
 
 
@@ -214,45 +281,48 @@ def _is_json(text: str) -> bool:
 
 def _redact_blocks(
     blocks: Sequence[Any], redact_one: Callable[..., Any], kinds: Sequence[str], patterns: Mapping[str, str] | None,
+    in_content: bool = False,
 ) -> list[Any]:
     """Redact each block with ``redact_one``, but the text of consecutive text blocks as one text."""
     result: list[Any] = []
-    run: list[Any] = []
+    run: list[tuple[Any, str]] = []
     for block in blocks:
-        if _text(block) is None:
+        if (text := _text(block, in_content)) is None:
             result += _redact_run(run, redact_one, kinds, patterns)
             run = []
             result.append(redact_one(block, kinds, patterns))
         else:
-            run.append(block)
+            run.append((block, text))
     return result + _redact_run(run, redact_one, kinds, patterns)
 
 
 def _redact_run(
-    run: list[Any], redact_one: Callable[..., Any], kinds: Sequence[str], patterns: Mapping[str, str] | None,
+    run: list[tuple[Any, str]], redact_one: Callable[..., Any], kinds: Sequence[str], patterns: Mapping[str, str] | None,
 ) -> list[Any]:
-    """Redact consecutive text blocks. Only those that share a match, or together form JSON, are merged."""
-    blocks = [redact_one(block, kinds, patterns) for block in run]
+    """Redact consecutive text blocks. Only those that share a match, or a JSON value that changes, are merged."""
     if len(run) < 2:
-        return blocks
-    texts = [_text(block) or "" for block in run]
+        return [redact_one(block, kinds, patterns) for block, _ in run]
+    texts = [text for _, text in run]
+    # The other fields of each block. Its text is redacted once below, since text in text may be nested.
+    blocks = [redact_one({**block, "text": ""}, kinds, patterns) if isinstance(block, dict) else block for block, _ in run]
+
+    def with_text(index: int, text: str) -> Any:
+        return {**blocks[index], "text": text} if isinstance(blocks[index], dict) else text
+
     whole = "".join(texts)
     if _is_json(whole):
         changed = redact(whole, kinds, patterns)
-        return blocks if changed == whole else [_merge(blocks, changed)]
-    # Matches that are visible in one block alone count too, and so do those in the data of a block that is JSON.
-    spans, values, edges = _spans(whole, kinds, patterns), [], [0]
+        return [_merge(blocks, changed)] if changed != whole else [with_text(index, text) for index, text in enumerate(texts)]
+    # Matches that are visible in one block alone count too.
+    alone, edges = [], [0]
     for text in texts:
         start = edges[-1]
-        if _is_json(text):
-            for value in _JSON_VALUE.finditer(text):
-                data = json.loads(value[0], parse_float=_Float)
-                if (changed := redact(data, kinds, patterns)) != data:
-                    values.append((start + value.start(), start + value.end(), _write_json(changed)))
-        else:
-            spans += [(start + first, start + last, name) for first, last, name in _spans(text, kinds, patterns)]
+        if not _is_json(text):
+            alone += [(start + first, start + last, name) for first, last, name in _spans(text, kinds, patterns)]
+        elif text.lstrip()[0] == '"' and (changed := redact(text, kinds, patterns)) != text:
+            alone.append((start, start + len(text), changed))
         edges.append(start + len(text))
-    replacements = _replacements(whole, spans, values)
+    replacements = _changes(whole, kinds, patterns, alone)
     starts = [start for start, _, _ in replacements]
     result, first = [], 0
     for last, edge in enumerate(edges[1:]):
@@ -264,9 +334,91 @@ def _redact_run(
         if last > first:
             result.append(_merge(blocks[first:last + 1], text))
         else:
-            result.append({**blocks[last], "text": text} if isinstance(blocks[last], dict) else text)
+            result.append(with_text(last, text))
         first = last + 1
     return result
+
+
+def _changes(
+    text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None, alone: Iterable[tuple[int, int, str]] = (),
+) -> list[tuple[int, int, str]]:
+    """Find what to replace in text that is not JSON as a whole. JSON values inside it are redacted as data."""
+    parts, values = _json_parts(text), []
+    for start, end in parts:
+        values += [(start + first, start + last, new) for first, last, new in _json_changes(text[start:end], kinds, patterns)]
+    found = _spans(text, kinds, patterns)
+    starts = [start for start, _ in parts]
+    names = {*kinds, *(patterns or {})}
+
+    def in_data(span: tuple[int, int, str]) -> bool:
+        part = bisect_right(starts, span[0]) - 1
+        return part >= 0 and span[1] <= parts[part][1]
+
+    # Data decides on the matches in it, except those of own patterns, which may cover a key with its value.
+    seen = set(found)
+    spans = [span for span in found if span[2] not in KINDS or not in_data(span)]
+    spans += [span for span in alone if span[2] in names and span not in seen]
+    values += [value for value in alone if value[2] not in names and not in_data(value)]
+    return _replacements(text, spans, values)
+
+
+def _json_parts(text: str) -> list[tuple[int, int]]:
+    """Find the objects and lists in text that are valid JSON."""
+    parts, position, budget = [], 0, 10 * len(text) + 10_000
+    while budget > 0 and (opening := _OPENING.search(text, position)):
+        start = position = opening.start()
+        try:
+            _, position = _DECODER.raw_decode(text, start)
+            parts.append((start, position))
+            continue
+        except json.JSONDecodeError as exc:
+            # Text with many brackets would otherwise be read again from each of them.
+            # An error also counts the lines before it.
+            budget -= 10 + (len(text) if exc.msg.startswith("Unterminated") else exc.pos) - start + exc.pos // 100
+        except (ValueError, RecursionError):
+            budget -= 5_000
+        position += 1
+    return parts
+
+
+def _json_changes(text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> list[tuple[int, int, str]]:
+    """Find the strings and numbers to replace in valid JSON. Keys stay distinct in their object, as in ``redact``."""
+    try:
+        data = _read_json(text)
+        if _has_text_blocks(data):  # Their strings are checked together, so the value is written as a whole.
+            changed = redact(data, kinds, patterns)
+            return [] if changed == data else [(0, len(text), _write_json(changed))]
+    except RecursionError:
+        pass
+    changes = []
+    objects: list[list[re.Match[str]]] = []  # The keys of each object that is open.
+    for token in _JSON_TOKEN.finditer(text):
+        if token[0] == "{":
+            objects.append([])
+        elif token[0] == "}":
+            keys = objects.pop()
+            distinct = _keep_repeated([(json.loads(key[1]), None) for key in keys])
+            names = _names(distinct, kinds, patterns)
+            changes += [(*key.span(1), _write_json(names[name])) for key, name in zip(keys, distinct) if names[name] != name]
+        elif token[2]:
+            objects[-1].append(token)
+        else:
+            data = json.loads(token[0], parse_float=_Float)
+            if (changed := redact(data, kinds, patterns)) != data:
+                changes.append((*token.span(), _write_json(changed)))
+    return sorted(changes)
+
+
+def _has_text_blocks(data: Any) -> bool:
+    if isinstance(data, dict):
+        return any(map(_has_text_blocks, data.values()))
+    if not isinstance(data, list):
+        return False
+    return sum(isinstance(item, dict) and _text(item) is not None for item in data) > 0 or any(map(_has_text_blocks, data))
+
+
+def _read_json(text: str) -> Any:
+    return _DECODER.decode(text)
 
 
 def _replacements(
@@ -288,14 +440,32 @@ def _replacements(
 
 
 def _merge(blocks: list[Any], text: str) -> dict[str, Any]:
-    merged: dict[str, Any] = {"type": "text"}
+    fields = [block if isinstance(block, dict) else {"type": "text"} for block in blocks]
+    return {**_merge_fields(fields), "text": text}
+
+
+def _merge_fields(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """The last value of a field counts, but lists are joined, and no entry whose key was redacted is lost."""
+    merged: dict[str, Any] = {}
+    counts: dict[str, int] = {}
+    taken = {key for block in blocks for key in block}
     for block in blocks:
-        for key, item in block.items() if isinstance(block, dict) else ():
-            if item is None and key in merged:
+        for key, item in block.items():
+            old = merged.get(key)
+            if key in merged and isinstance(key, str) and (label := _LABEL.match(key)):
+                base = label[0]
+                while key in taken:
+                    counts[base] = counts.get(base, 1) + 1
+                    key = f"{base}#{counts[base]}"
+                taken.add(key)
+            elif isinstance(item, list) and isinstance(old, list):  # Such as citations.
+                item = old + item
+            elif key == "extras" and isinstance(item, dict) and isinstance(old, dict):
+                item = _merge_fields([old, item])
+            elif item is None and key in merged:
                 continue
-            both_lists = isinstance(item, list) and isinstance(merged.get(key), list)  # Such as citations.
-            merged[key] = merged[key] + item if both_lists else item
-    return {**merged, "text": text}
+            merged[key] = item
+    return merged
 
 
 class _Float(float):
@@ -334,6 +504,10 @@ def _keep_repeated(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             name = f"{key}#{counts[key]}"
         result[name] = item
     return result
+
+
+_OPENING = re.compile(r"""\{(?=\s*["}])|\[(?=\s*["\d\-\[\]{tfnNI])""")
+_DECODER = json.JSONDecoder(object_pairs_hook=_keep_repeated, parse_float=_Float)
 
 
 def _spans(text: str, kinds: Sequence[str], patterns: Mapping[str, str] | None) -> list[tuple[int, int, str]]:

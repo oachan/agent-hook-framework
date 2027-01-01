@@ -50,6 +50,7 @@ class RedactHook:
         data = message["data"]
         # A tool message's name is the tool, not a person.
         shown = {key: value for key, value in data.items() if key != "name"} if message["type"] == "tool" else data
+        shown = {**shown, "type": message["type"]}
         return {**message, "data": {**data, **redaction.redact_message(shown, self.kinds, self.patterns)}}
 
 
