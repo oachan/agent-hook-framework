@@ -1,6 +1,6 @@
 # 把 Harness 功能封裝成能力
 
-對應 [issue #2](https://github.com/oachan/agent-hook-framework/issues/2)。能力是一個普通函式：收設定，回傳 `agent.profile()` 需要的 `hooks` 與 `tools`。使用者只選能力與設定，不必知道內部掛了什麼。
+對應 [issue #2](https://github.com/oachan/agent-hook-framework/issues/2)。能力是一個普通函式：收設定，用 [`capability()`](#定義一個能力) 回傳 `agent.profile()` 需要的 `hooks` 與 `tools`。使用者只選能力與設定，不必知道內部掛了什麼。
 
 ## 使用
 
@@ -18,7 +18,7 @@ audited = agent.profile(**combine(skills("skills"), hooks=[Audit()], tools=[look
 
 - 同時要掛自己的 Hook 或 Tool 時用 `combine()`。Python 不允許 `**skills(...)` 與 `hooks=[...]` 並用，會直接報錯。
 - 執行順序是各能力依傳入順序，最後才是自己的 Hook。想讓自己的 Hook 先執行，可把 `{"hooks": [Audit()]}` 放在第一個參數。
-- 兩份能力帶有同名 Tool 時，`agent.profile()` 會拒絕，不會覆蓋。需要多個技能來源時，請先合成一份 `Skills`。
+- 組合有問題時，`combine()` 會拋出 `agent.ProfileError` 並指出能力名稱，見[組合時的檢查](#組合時的檢查)。需要多個技能來源時，請先合成一份 `Skills`。
 - `agent.profile(skills=[...])` 是另一個功能：它把指引全文直接放進每次請求。
 
 可執行範例（先照[技能實驗](skills-experiment.md#試跑)啟動服務與 Worker）：
@@ -28,6 +28,77 @@ uv run --no-sync python -m agent_hook_framework.examples.on_demand_skills.two_ag
 ```
 
 兩個 Agent 都有名為 `order_summary` 的技能，但各自回答不同的識別碼。
+
+## 定義一個能力
+
+```python
+from dataclasses import dataclass
+
+from agent_hook_framework import agent
+from agent_hook_framework.capabilities import Capability, capability
+
+
+@agent.hook("payment.limit", stage="check")
+@dataclass(frozen=True)
+class PaymentLimit:
+    limit: int = 100
+    applies_to = ("pay",)  # 只處理這些 Tool，沒有型別標註，所以不是設定
+
+    async def before_tool(self, context):
+        if context.tool_name == "pay" and context.arguments["amount"] > self.limit:
+            raise agent.ToolError(f"單筆上限是 {self.limit}")
+
+
+@agent.tool("pay")
+def pay(amount: int) -> str:
+    """付款。"""
+    ...
+
+
+def payment(limit: int = 100) -> Capability:
+    return capability(
+        "payment", hooks=[PaymentLimit(limit)], tools=[pay],
+        needs=["before_tool.call:read", "before_tool.call:refuse", "agent.tools:register"],
+    )
+```
+
+| 欄位 | 用途 |
+| --- | --- |
+| 名稱 | 出現在錯誤訊息，讓使用者知道是哪個能力 |
+| `hooks`、`tools` | 只需要一半時，省略另一半 |
+| `needs` | 缺少就無法運作的平台權限，名稱見 [`needs.py`](../packages/portable_hooks/src/portable_hooks/needs.py) |
+
+直接回傳 `{"hooks": [...], "tools": [...]}` 的寫法仍可使用，但錯誤訊息只會顯示位置（例如 `capabilities[0]`），也無法檢查權限。
+
+### 標示 Hook 的角色
+
+有 `before_tool` 的 Hook 可以用 `stage` 說明它做什麼。執行順序必須是改寫、檢查、直接回應：
+
+| `stage` | 做什麼 | 放錯的後果 |
+| --- | --- | --- |
+| `"rewrite"` | 修改參數 | 排在檢查後面時，改寫後的參數沒有再檢查 |
+| `"check"` | 可能拒絕呼叫 | 排在直接回應後面時，檢查會被跳過 |
+| `"answer"` | 不執行 Tool，直接給結果，例如快取 | 應排在最後 |
+
+- 一個 Hook 同時改寫又檢查時，請拆成兩個。
+- 只處理部分 Tool 時，用 `applies_to` 列出名稱，可以是類別屬性或 property。不同 Tool 的 Hook 之間不比較順序。沒有寫就視為處理所有 Tool。
+- `applies_to` 只用來檢查順序，不會自動過濾呼叫，`before_tool` 裡仍要自己判斷。會把呼叫改到另一個 Tool 的 Hook，兩個名稱都要列出。
+- **沒有標示 `stage` 的 Hook 不檢查順序。** 標示錯誤也無法察覺，重要的權限仍要在 Tool 或後端檢查。
+
+### 組合時的檢查
+
+| 情況 | 錯誤訊息 |
+| --- | --- |
+| 快取排在付款上限前面 | `payment must come before cache: ...` |
+| 兩個能力提供同名 Tool | `guides and skills both provide the tool 'read_skill'; keep one` |
+| 同一個能力用相同設定掛兩次 | `cache is mounted twice; keep one` |
+| 平台缺少權限 | `payment cannot be enabled; the platform does not offer before_tool.call:refuse` |
+
+順序錯誤時只報錯，不會自動重排，因此程式寫的順序就是執行順序。Hook 直接交給 `agent.profile()` 時也會檢查順序，訊息以 `hooks[0]` 這類位置表示。
+
+權限只在傳入平台的清單時檢查：`combine(payment(), offered=PLATFORM)`。清單要由人確認，見[缺少權限時拒絕啟用](portable-hooks.md#缺少權限時拒絕啟用)。本專案的 `agent.profile()` 提供所有權限，不必傳入。直接傳入的 `hooks` 與沒有名稱的能力沒有宣告權限，不在檢查範圍。
+
+這些檢查假設平台會依清單順序執行 Hook。正式平台尚未確認，見[平台 Hook 最低需求](platform-hooks.md#hook-最低需求)。
 
 ## Skills 能力說明
 
@@ -57,7 +128,7 @@ uv run --no-sync python -m agent_hook_framework.examples.on_demand_skills.two_ag
 
 1. 列出原本 middleware 的行為，逐項問：是改寫模型看到的內容，還是要執行動作？前者放 Hook，後者放 Tool。
 2. Hook 與 Tool 寫成 frozen dataclass，設定只放純資料。
-3. 用一個函式收設定，由同一份資料產生 Hook 與 Tool，避免兩邊不一致。只需要一半時，另一半不必回傳。
+3. 用一個函式收設定，由同一份資料產生 Hook 與 Tool，避免兩邊不一致，再用 [`capability()`](#定義一個能力) 寫明名稱與需要的權限。
 4. 權限由 Tool 自己檢查，不依賴 Hook 是否掛上。會保存資料時，存與取都用 [`run_id`](usage.md#分開每次任務的資料) 區分。
 5. 與手動掛載及原生行為各對照一次。
 

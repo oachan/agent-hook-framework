@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import agent
-from .capabilities import Capability
+from .capabilities import Capability, capability
 from .core import ModelRequestContext, ToolResponseContext
 
 logger = logging.getLogger(__name__)
@@ -112,7 +112,10 @@ def skills(source: Skills | str | Path, *, only: Sequence[str] | None = None) ->
         chosen = Skills.from_directory(source, only=only)
     else:
         chosen = source if only is None else source.select(*only)
-    return {"hooks": [chosen.catalog_hook()], "tools": [chosen.read_tool()]}
+    return capability(
+        "skills", hooks=[chosen.catalog_hook()], tools=[chosen.read_tool()],
+        needs=["before_model.system_prompt:modify", "before_model.tools:read", "agent.tools:register"],
+    )
 
 
 @agent.tool(READ_SKILL, idempotent=True)
@@ -169,8 +172,8 @@ class SkillCatalogHook:
         object.__setattr__(self, "skills", dict(self.skills))
 
     async def before_model(self, context: ModelRequestContext) -> ModelRequestContext | None:
-        text = self.text(_tool_name(schema) for schema in context.tools)
-        return replace(context, system_message=_append_text(context.system_message, text)) if text else None
+        text = self.text(context.tool_names)
+        return context.append_system_text(text) if text else None
 
     def text(self, tools: Iterable[str | None]) -> str:
         """Return the catalog for a request that offers these tools. It is empty when there are no skills."""
@@ -221,22 +224,6 @@ class FilterResultHook:
             items = [self._filter(item) for item in value]
             return tuple(items) if isinstance(value, tuple) else items
         return value
-
-
-def _append_text(message: dict[str, Any] | None, text: str) -> dict[str, Any]:
-    if message is None:
-        return {"type": "system", "data": {"content": text}}
-    content = message["data"]["content"]
-    if isinstance(content, str):
-        content = f"{content}\n\n{text}" if content else text
-    else:
-        content = [*content, {"type": "text", "text": f"\n\n{text}"}]
-    return {**message, "data": {**message["data"], "content": content}}
-
-
-def _tool_name(schema: dict[str, Any]) -> str | None:
-    function = schema.get("function")
-    return function.get("name") if isinstance(function, dict) else schema.get("name")
 
 
 def _is_linked(file: Path) -> bool:

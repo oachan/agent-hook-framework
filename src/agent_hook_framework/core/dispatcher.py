@@ -71,12 +71,17 @@ class HookDispatcher:
                 # Checked here, while it is still known which hook answered.
                 json.dumps(answer.result, allow_nan=False)
                 metadata = {**(answer.result_metadata or {}), "tool_executed": False}
-                return replace(answer, tool_name=current.tool_name, result_metadata=metadata)
+                return replace(answer, tool_name=current.tool_name, arguments=current.arguments, result_metadata=metadata)
             current = answer
         return deepcopy(context) if current is context else current
 
     async def after_tool(self, context: ToolResponseContext) -> ToolResponseContext:
-        return await self._dispatch(context, self._after_tool, ToolResponseContext, "after_tool")
+        response = await self._dispatch(context, self._after_tool, ToolResponseContext, "after_tool")
+        if response.arguments is None:  # The hook built its own response.
+            return replace(response, arguments=context.arguments)
+        if response.arguments != context.arguments:
+            raise ValueError("after_tool cannot change the arguments; the call is already over")
+        return response
 
     @staticmethod
     async def _dispatch(

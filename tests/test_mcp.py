@@ -80,7 +80,7 @@ class DiscoveryTests(McpTestCase):
 
     async def test_equal_names_are_rejected_unless_a_prefix_separates_them(self):
         first, second = await mcp_tools(self.writer), await mcp_tools(self.reader)
-        with self.assertRaisesRegex(agent.ProfileError, "repeats 'lookup_order'"):
+        with self.assertRaisesRegex(agent.ProfileError, "both provide the tool 'lookup_order'"):
             agent.profile(**combine(first, second))
         spec = agent.profile(**combine(first, await mcp_tools(self.reader, only=["lookup_order"], prefix="ro_"))).spec
         self.assertEqual([tool["name"] for tool in spec["tools"]], ["lookup_order", "get_receipt", "cancel_order", "ro_lookup_order"])

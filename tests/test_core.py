@@ -286,6 +286,48 @@ class ToolHookTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(TypeError, "after_tool must return ToolResponseContext"):
             await HookDispatcher([WrongType()]).after_tool(response)
 
+    async def test_after_tool_reads_the_final_arguments_but_cannot_change_them(self):
+        class Refuse:
+            async def before_tool(self, context):
+                raise ToolError("no")
+
+        class Answer:
+            async def before_tool(self, context):
+                return ToolResponseContext("mine", **identity)
+
+        class Replace:
+            async def after_tool(self, context):
+                return ToolResponseContext("new", **identity)
+
+        class Forge:
+            async def after_tool(self, context):
+                return replace(context, arguments={"page": 1})
+
+        class Observe:
+            async def after_tool(self, context):
+                context.arguments["page"] = 1
+
+        identity = self.identity
+        request = ToolRequestContext({"page": 2}, **identity)
+        for hook in (Refuse(), Answer()):
+            self.assertEqual((await HookDispatcher([hook]).before_tool(request)).arguments, {"page": 2})
+        response = request.respond("old")
+        for hook in (Replace(), Observe()):
+            self.assertEqual((await HookDispatcher([hook]).after_tool(response)).arguments, {"page": 2})
+        with self.assertRaisesRegex(ValueError, "after_tool cannot change the arguments"):
+            await HookDispatcher([Forge()]).after_tool(response)
+
+    async def test_request_helpers_cover_both_schema_and_prompt_forms(self):
+        request = ModelRequestContext("m", {}, (), tools=({"type": "function", "function": {"name": "a"}}, {"name": "b"}, {}))
+        self.assertEqual(request.tool_names, ("a", "b"))
+        once = request.append_system_text("one")
+        self.assertEqual(once.system_message["data"]["content"], "one")
+        self.assertEqual(once.append_system_text("two").system_message["data"]["content"], "one\n\ntwo")
+        blocks = replace(request, system_message={"type": "system", "data": {"content": [{"type": "text", "text": "one"}]}})
+        self.assertEqual(blocks.append_system_text("two").system_message["data"]["content"][1:], [{"type": "text", "text": "\n\ntwo"}])
+        self.assertEqual(len(blocks.system_message["data"]["content"]), 1)
+        self.assertIsNone(request.system_message)
+
     async def test_concurrent_tool_calls_isolate_shared_input_and_output(self):
         class AddCallId:
             async def before_tool(self, context):
