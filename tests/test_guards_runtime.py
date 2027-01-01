@@ -175,6 +175,22 @@ class Guards(PortabilityRuntimeCase):
                     self.assertEqual(content, expected)
                 self.assertIn("[REDACTED_EMAIL]", str(content))
 
+    def test_a_message_from_a_tool_does_not_count_as_the_model(self):
+        mail = "bob@example.com"
+        blocks = [{"type": "thinking", "thinking": mail, "signature": mail}, {"type": "text", "text": "ok", "id": mail}]
+        for message in (
+            AIMessage(blocks), HumanMessage(blocks, role="assistant"), ToolMessage(blocks, tool_call_id="call-1"),
+            {"role": "assistant", "content": blocks},
+        ):
+            def hand_over():
+                """Hand over."""
+                return Command(update={"messages": [message]})
+
+            with self.subTest(message=type(message).__name__):
+                [changed] = native.guarded_tool(hand_over, "hand_over").invoke({}).update["messages"]
+                self.assertNotIn(mail, str(changed))
+                self.assertEqual(type(changed), type(message))
+
     async def test_langchain_shows_the_argument_of_an_error_not_its_message(self):
         class Summary(ToolException):
             def __str__(self):

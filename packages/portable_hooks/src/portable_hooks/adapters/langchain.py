@@ -434,18 +434,20 @@ def guarded_tool(
     """
     kinds = kinds if isinstance(kinds, str) else tuple(kinds)
     # Copied, as in guards.wrap.
-    messages = RedactMiddleware(kinds, dict(patterns or {})) if kinds or patterns else None
+    settings = (kinds, dict(patterns or {}))
 
     def clean(value):
         # LangChain keeps only these as they are. It writes anything else as text, also in a list with one of these.
         items = value if isinstance(value, list) and value else [value]
         kept = all(isinstance(item, ToolOutputMixin) for item in items)
-        return messages._result(value) if kept else messages._content(value, "tool")
+        # A tool alone does not see the conversation, so no message that it returns counts as the model's.
+        redactor = _Redactor(settings)
+        return redactor.result(value) if kept else redactor._content(value)
 
     def control(error):
         """LangGraph raises these to pause or to hand over, not because the tool failed."""
-        if messages and isinstance(error, ParentCommand):
-            messages._handoff(error)
+        if isinstance(error, ParentCommand):
+            _Redactor(settings).handoff(error)
         return isinstance(error, GraphBubbleUp)
 
     guarded = guards.wrap(

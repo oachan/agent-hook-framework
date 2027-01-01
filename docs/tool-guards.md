@@ -90,15 +90,8 @@ LangChain 從 `portable_hooks.adapters.langchain` 匯入同名函式，放進 `c
 - LangGraph 的 `interrupt()` 會把內容原樣交給接收者，不遮蔽。
 - 個資格式與遮蔽範圍的限制和 [`RedactHook`](portable-hooks.md#行為與限制) 相同。
 - LangChain 的 `guarded_tool()` 只接受函式，不接受已經建立的 Tool。
-
-遮蔽規則目前還有已知漏遮，會由 [#22](https://github.com/oachan/agent-hook-framework/issues/22#issuecomment-8264704114) 的後續 PR 修正。這一層沿用同一份規則，所以下列情況現在會留下原文：
-
-- **兩邊都會**：文字裡先有大量沒有結尾的 `[` 或 `{`，後面才出現 JSON，而且其中的 Email 以跳脫字元書寫（例如 `probe\u0040example.com`）。
-- **只在 LangChain**：Tool 回傳區塊清單或 `ToolMessage`，個資寫在區塊的 `type`（例如 `contact_0912345678`），或寫在檔案區塊的 `data` 而且外形像檔案代號或編碼資料。
-- **只在 LangChain**：Tool 透過 `Command` 加入 `AIMessage`，或標示 `role="assistant"` 的 `HumanMessage`，個資寫在推理區塊或區塊的 `id` 裡。
-- **只在 LangChain**：Tool 自行產生的訊息帶有配對識別（例如 `tool_call_id`），個資寫在相同值的識別欄位裡。
-
-另外，JSON 分成相鄰的文字區塊，而且卡號格式的數字跨過分界時，遮蔽後的 JSON 可能無效。
+- LangChain 的 `guarded_tool()` 看不到對話，所以 Tool 交回的模型回覆一律遮蔽，並標成不是模型寫的。推理內容若含個資，改寫後簽章可能失效。需要原樣交回對話中既有的回覆時，改用 `RedactMiddleware`。
+- 少見的遮蔽問題列在 [#43](https://github.com/oachan/agent-hook-framework/issues/43)。
 
 與 `ToolRulesHook` 的差異：Hook 看到模型原本寫的參數，沒有提供或型別不對就拒絕。Tool 內的檢查看到框架轉換型別並補上預設值之後的參數，值符合規則就會執行。例如 `amount: int` 收到 `"50"` 時，只用 Tool 內的檢查會執行，同時掛上 `ToolRulesHook` 則會拒絕。
 
