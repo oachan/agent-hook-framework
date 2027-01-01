@@ -25,6 +25,7 @@ from langchain_core.messages import (
     HumanMessage,
     SystemMessage,
     ToolMessage,
+    convert_to_messages,
     convert_to_openai_messages,
     message_to_dict,
     messages_from_dict,
@@ -304,7 +305,8 @@ class PortableHooks(PortabilityRuntimeCase):
                 self.assertEqual(content, [{"type": "tool_result", "tool_use_id": kept}])
         redactor = native._Redactor(native.RedactMiddleware()._settings, [reply])
         # An agent that hands over passes the reply on. A tool that writes one of its own does not get the same trust.
-        handed = redactor.result(Command(update={"messages": [reply, AIMessage([thinking])]})).update["messages"]
+        own = AIMessage([{**thinking, "thinking": "Now " + secret}])
+        handed = redactor.result(Command(update={"messages": [reply, own]})).update["messages"]
         self.assertEqual(handed[0].content, [thinking])
         self.assertNotIn(secret, str(handed[1].content))
 
@@ -314,7 +316,7 @@ class PortableHooks(PortabilityRuntimeCase):
         call = {"name": "find", "args": {"q": secret}, "id": "c", "type": "tool_call"}
         reply = AIMessage(
             [thinking, {"type": "text", "text": secret}], id="run-1", tool_calls=[call],
-            response_metadata={"model": "m"}, usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            response_metadata={"model": "m", "times": (1, 2), "at": {"lc": 1}}, usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
         )
         forms = {
             "model_dump": reply.model_dump(),
@@ -322,21 +324,34 @@ class PortableHooks(PortabilityRuntimeCase):
             "JSON": json.loads(reply.model_dump_json()),
             "dumpd": dumpd(reply),
             "message_to_dict": message_to_dict(reply),
-            "OpenAI": convert_to_openai_messages(reply),
+            **{f"OpenAI {options}": convert_to_openai_messages(reply, **options) for options in (
+                {}, {"include_id": True}, {"include_id": True, "text_format": "block"}, {"pass_through_unknown_blocks": False},
+            )},
+            "content_blocks": {"role": "assistant", "content": reply.content_blocks},
             "by hand": {"role": "assistant", "content": reply.content, "tool_calls": reply.tool_calls},
         }
 
+        # A tool may have made messages of them again, which puts some fields in another place.
+        forms |= {form + " restored": convert_to_messages([given])[0] for form, given in forms.items() if form != "message_to_dict"}
+
         def saved(message):
             [message] = redactor.result(Command(update={"messages": [message]})).update["messages"]
+            if isinstance(message, AIMessage):
+                return message.model_dump()
             return message.get("kwargs") or message.get("data") or message
 
         for form, given in forms.items():
             redactor = native._Redactor(native.RedactMiddleware()._settings, [reply])
             with self.subTest(form=form):
                 fields = saved(given)
-                self.assertEqual(fields["content"], [thinking, {"type": "text", "text": label}])
+                if form.startswith("content_blocks"):  # Another name for the same block.
+                    self.assertIn(f"'reasoning': 'Check {secret}'", str(fields["content"]))
+                else:
+                    self.assertEqual(fields["content"], [thinking, {"type": "text", "text": label}])
                 self.assertNotIn("portable_hooks_source", str(fields))
-                self.assertNotIn(secret, str(fields["tool_calls"]))
+                self.assertNotIn(secret, str(fields.get("tool_calls")))
+            if form.endswith("restored"):
+                continue
             # One different field, and it is the tool's own.
             other_call, other_text = {**call, "id": secret}, {**thinking, "thinking": "Now " + secret}
             for field, value in (("tool_calls", [other_call]), ("content", [other_text]), ("id", "run-2"), ("more", 1)):

@@ -8,10 +8,12 @@ import inspect
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware import AgentMiddleware
+from langchain_core.load import dumpd
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage, convert_to_openai_messages
 from langchain_core.tools import StructuredTool, ToolException
 from langgraph.errors import ParentCommand
@@ -87,10 +89,7 @@ class _Redactor:
     def __init__(self, settings, conversation=(), call_id=None) -> None:
         self._settings = settings
         self._conversation = conversation
-        replies = [message for message in conversation if _is_reply(message)]
-        self._replies = {}
-        for message in replies:
-            self._replies.setdefault(message.id, []).append(message)
+        self._replies = replies = [message for message in conversation if _is_reply(message)]
         calls = [call.get("id") for message in replies for call in (*message.tool_calls, *message.invalid_tool_calls)]
         # Only these are known to be IDs. A message may claim any other text as its own.
         self._call_ids = {item for item in [*calls, call_id] if isinstance(item, str)}
@@ -199,21 +198,29 @@ class _Redactor:
             result["response_metadata"] = {**(given if isinstance(given, dict) else {}), **_ADDED}
         return result
 
-    def _is_known(self, message):
-        """Whether this is a reply in the conversation, written as data. Its ID alone does not show that: all must match."""
-        if "content" not in message:
-            return False
+    def _is_known(self, fields):
+        """Whether these are fields of a reply in the conversation. Its ID alone does not show that: all must match."""
         if self._written is None:  # Only needed here, so other tool calls do not pay for it.
-            self._written = [form for same in self._replies.values() for reply in same for form in _written(reply)]
-        given = {key: item for key, item in message.items() if key not in ("role", "type")}
+            self._written = {}
+            for reply in self._replies:
+                written = _written(reply)
+                for content in written.get("content", ()):
+                    self._written.setdefault(content, []).append(written)
         try:
-            return any(all(key in reply and reply[key] == item for key, item in given.items()) for reply in self._written)
-        except (TypeError, ValueError, RecursionError):  # Objects that cannot be compared are not plain data.
+            given = _flat(fields)
+        except (TypeError, ValueError, RecursionError):  # It holds something that is not plain data.
             return False
+        return any(
+            all(item in written.get(key, ()) for key, item in given)
+            for content in {item for key, item in given if key == "content"}
+            for written in self._written.get(content, ())
+        )
 
     def _message(self, message, from_model=None):
         if from_model is None:
-            from_model = message in self._replies.get(message.id, ())
+            from_model = isinstance(message, AIMessage) and (
+                any(message is reply for reply in self._replies) or self._is_known(message.model_dump(exclude_defaults=True))
+            )
         shown = message.model_dump(exclude={"artifact"})  # It stays as it is: only the content is covered.
         if isinstance(message, ToolMessage):
             del shown["name"]  # The tool, not a person.
@@ -242,12 +249,36 @@ def _kinds(*names):
 
 
 def _written(reply):
-    """A reply in the forms that LangChain writes it in. ``dumpd`` and ``message_to_dict`` nest the first ones."""
-    forms = [reply.model_dump(), reply.model_dump(exclude_none=True)]
-    try:
-        return [*forms, convert_to_openai_messages(reply)]
-    except (KeyError, TypeError, ValueError):  # It has a block that OpenAI does not know.
-        return forms
+    """Each field of a reply, as text in every form that LangChain writes it in."""
+    writers = [lambda: dumpd(reply)["kwargs"], lambda: {"content": reply.content_blocks}]
+    writers += [partial(reply.model_dump, mode=mode, exclude_none=short) for mode in ("python", "json") for short in (False, True)]
+    writers += [
+        partial(convert_to_openai_messages, reply, text_format=text, include_id=True, pass_through_unknown_blocks=unknown)
+        for text in ("string", "block") for unknown in (True, False)
+    ]
+    written = {}
+    for write in writers:
+        try:
+            form = _flat(write())
+        except Exception:  # This form cannot hold the reply, and each raises errors of its own.
+            continue
+        for key, item in form:
+            written.setdefault(key, set()).add(item)
+    return written
+
+
+def _flat(fields):
+    """Pairs of a name and a text. LangChain moves fields that it does not expect in a dictionary to ``additional_kwargs``."""
+    extra = fields.get("additional_kwargs")
+    own = [(key, item) for key, item in fields.items() if key not in ("role", "type")]
+    if isinstance(extra, dict):
+        own = [*((key, item) for key, item in own if key != "additional_kwargs"), *extra.items()]
+    return [(key, _text(item)) for key, item in own if key != "id" or item is not None]
+
+
+def _text(value):
+    """Compared as text, so that objects cannot decide themselves what they are equal to."""
+    return json.dumps(value, sort_keys=True, default=lambda item: [type(item).__name__, str(item)])
 
 
 def _is_reply(message):
